@@ -1,6 +1,6 @@
 //! Ponto de entrada. Só inicia o log e chama `run`; a composição fica na biblioteca.
 
-use whatsapp_agent_bridge::{application::error::AppError, run};
+use messaging_agent_bridge::{application::error::AppError, run};
 
 #[tokio::main]
 async fn main() -> Result<(), AppError> {

@@ -35,7 +35,7 @@ Copie `apps/api/.env.example` e ajuste. Variáveis:
 ## Desenvolvimento
 
 ```powershell
-cargo build -p whatsapp-agent-bridge
+cargo build -p messaging-agent-bridge
 cargo test
 cargo clippy --all-targets -- -D warnings
 ```

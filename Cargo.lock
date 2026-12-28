@@ -1027,6 +1027,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "messaging-agent-bridge"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "qrcode",
+ "serde",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "whatsapp-rust",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2157,20 +2171,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
-]
-
-[[package]]
-name = "whatsapp-agent-bridge"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "qrcode",
- "serde",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "whatsapp-rust",
 ]
 
 [[package]]

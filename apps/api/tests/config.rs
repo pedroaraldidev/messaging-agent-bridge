@@ -1,4 +1,4 @@
-use whatsapp_agent_bridge::infra::config::{Config, Mode};
+use messaging_agent_bridge::infra::config::{Config, Mode};
 
 #[test]
 fn parses_modes_from_outside_the_crate() {
