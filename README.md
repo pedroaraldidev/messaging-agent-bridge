@@ -11,6 +11,7 @@ Hoje tem o WhatsApp; a ideia é adicionar outros canais (ex.: Instagram) no mesm
 - `cli`: pareia o número mostrando o QR no terminal. Com `send <chat> <texto>`, envia uma mensagem e sai.
 - `worker`: mantém a sessão ativa e registra as mensagens recebidas.
 - `http` (padrão): API local para os agentes.
+- `connector` (argumento, não `MODE`): conector do Orca Messenger Relay, que fala JSON-RPC por stdin/stdout. Ver [connectors/orca](connectors/orca/README.md).
 
 ## API local (`MODE=http`)
 

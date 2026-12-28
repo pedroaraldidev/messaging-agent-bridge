@@ -48,6 +48,12 @@ impl WhatsAppRustSession {
             incoming,
         }
     }
+
+    /// Escolhe outra pasta para a mídia recebida (o conector usa a `inboxDir` do relay).
+    pub fn with_media_dir(mut self, media_dir: PathBuf) -> Self {
+        self.media_dir = media_dir;
+        self
+    }
 }
 
 /// Texto de uma mensagem normal ou de uma resposta com citação.
@@ -80,9 +86,13 @@ async fn forward(tx: &broadcast::Sender<IncomingMessage>, ctx: &MessageContext, 
         return;
     };
     // Sem assinante, o envio falha; é esperado quando ninguém está ouvindo.
+    let push_name = ctx.info.push_name.to_string();
     let _ = tx.send(IncomingMessage {
+        id: ctx.info.id.to_string(),
         chat,
         sender: ctx.info.source.sender.to_string(),
+        sender_name: (!push_name.is_empty()).then_some(push_name),
+        timestamp: ctx.info.timestamp.as_secs(),
         content,
     });
 }

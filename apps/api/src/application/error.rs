@@ -5,6 +5,8 @@ use std::fmt;
 pub enum AppError {
     Config(String),
     Whatsapp(String),
+    /// Falha de entrada/saída do conector (stdin/stdout com o Orca Messenger Relay).
+    Connector(String),
 }
 
 impl fmt::Display for AppError {
@@ -12,6 +14,7 @@ impl fmt::Display for AppError {
         match self {
             AppError::Config(msg) => write!(f, "configuração inválida: {msg}"),
             AppError::Whatsapp(msg) => write!(f, "falha no WhatsApp: {msg}"),
+            AppError::Connector(msg) => write!(f, "falha no conector: {msg}"),
         }
     }
 }
