@@ -1,0 +1,20 @@
+[package]
+name = "whatsapp-agent-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "UNLICENSED"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+axum = "0.8"
+qrcode = "0.14"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs", "net", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+whatsapp-rust = { version = "0.8", default-features = false, features = ["sqlite-storage", "sqlite-storage-bundled", "tokio-transport", "tokio-runtime", "tokio-native", "ureq-client"] }
+
+[lints.rust]
+unsafe_code = "forbid"

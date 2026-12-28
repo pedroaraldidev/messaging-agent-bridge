@@ -1,0 +1,39 @@
+use std::path::PathBuf;
+
+/// Mensagem recebida, sem detalhes do protocolo do WhatsApp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingMessage {
+    /// Conversa onde a mensagem chegou (número ou grupo).
+    pub chat: String,
+    /// Quem enviou dentro da conversa (em grupo, é o participante).
+    pub sender: String,
+    pub content: Content,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Content {
+    Text(String),
+    Media(Media),
+}
+
+/// Mídia recebida. O arquivo fica em disco; `path` é `None` se o download falhou.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Media {
+    pub kind: MediaKind,
+    pub mime_type: Option<String>,
+    pub caption: Option<String>,
+    pub file_name: Option<String>,
+    pub path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Video,
+    /// Áudio enviado como arquivo.
+    Audio,
+    /// Nota de voz (PTT).
+    Voice,
+    Document,
+    Sticker,
+}

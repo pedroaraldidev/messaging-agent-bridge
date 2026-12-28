@@ -1,0 +1,4 @@
+# Workspace do monorepo, como o pnpm workspace do atlas-idp (`apps/api`, e depois `apps/web`).
+[workspace]
+resolver = "3"
+members = ["apps/api"]

@@ -1,0 +1,22 @@
+use async_trait::async_trait;
+use tokio::sync::broadcast;
+
+use crate::application::error::AppError;
+use crate::domain::message::IncomingMessage;
+use crate::domain::session::SessionSnapshot;
+
+/// Porta para a sessão do WhatsApp. A implementação com whatsapp-rust fica em `infra`.
+#[async_trait]
+pub trait WhatsAppSessionPort: Send + Sync {
+    /// Inicia a conexão (carrega a sessão salva ou começa a pareação). Não espera o pareamento.
+    async fn connect(&self) -> Result<(), AppError>;
+
+    /// Estado atual da sessão e o QR a mostrar, se estiver pareando.
+    async fn snapshot(&self) -> Result<SessionSnapshot, AppError>;
+
+    /// Assina as mensagens recebidas a partir de agora.
+    fn incoming(&self) -> broadcast::Receiver<IncomingMessage>;
+
+    /// Envia um texto para a conversa `chat` (o mesmo identificador que chega em `IncomingMessage`).
+    async fn send_text(&self, chat: &str, text: &str) -> Result<(), AppError>;
+}

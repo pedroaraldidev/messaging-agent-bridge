@@ -1,0 +1,296 @@
+//! Modo `http` (`MODE=http`). API local para os agentes: estado da sessão, mensagens recebidas
+//! e envio de texto. Exige `API_TOKEN` e escuta só em localhost por padrão (`HTTP_BIND`).
+//! Mantém a sessão do WhatsApp ativa, como o modo `worker`.
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Query, Request, State};
+use axum::http::{StatusCode, header::AUTHORIZATION};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+use crate::adapters::connection::wait_until_connected;
+use crate::application::error::AppError;
+use crate::application::use_cases::connect_session::ConnectSessionUseCase;
+use crate::application::use_cases::get_session_status::GetSessionStatusUseCase;
+use crate::application::use_cases::receive_messages::ReceiveMessagesUseCase;
+use crate::application::use_cases::send_text::SendTextUseCase;
+use crate::domain::message::{Content, IncomingMessage, Media, MediaKind};
+use crate::domain::session::SessionState;
+use crate::infra::config::Config;
+use crate::infra::whatsapp::WhatsAppRustSession;
+
+/// Quantas mensagens recentes ficam na memória para os agentes lerem.
+const INBOX_CAPACITY: usize = 200;
+const DEFAULT_LIMIT: usize = 50;
+
+#[derive(Clone)]
+struct AppState {
+    status: Arc<GetSessionStatusUseCase<WhatsAppRustSession>>,
+    send: Arc<SendTextUseCase<WhatsAppRustSession>>,
+    inbox: Arc<Mutex<VecDeque<IncomingMessage>>>,
+    token: Arc<str>,
+}
+
+pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
+    let token = config
+        .api_token
+        .clone()
+        .ok_or_else(|| AppError::Config("API_TOKEN é obrigatório no modo http".into()))?;
+
+    let session = Arc::new(WhatsAppRustSession::new(config.whatsapp_session_db.clone()));
+    let connect = ConnectSessionUseCase::new(Arc::clone(&session));
+    let status = GetSessionStatusUseCase::new(Arc::clone(&session));
+    let receive = ReceiveMessagesUseCase::new(Arc::clone(&session));
+    let send = SendTextUseCase::new(Arc::clone(&session));
+
+    // Assina antes de conectar, para não perder mensagens que chegam logo na conexão.
+    let incoming = receive.execute();
+    connect.execute().await?;
+    wait_until_connected(&status).await?;
+
+    let inbox = Arc::new(Mutex::new(VecDeque::with_capacity(INBOX_CAPACITY)));
+    tokio::spawn(collect(incoming, Arc::clone(&inbox)));
+
+    let state = AppState {
+        status: Arc::new(status),
+        send: Arc::new(send),
+        inbox,
+        token: Arc::from(token),
+    };
+    let listener = tokio::net::TcpListener::bind(config.http_bind)
+        .await
+        .map_err(|e| {
+            AppError::Config(format!(
+                "não foi possível ouvir em {}: {e}",
+                config.http_bind
+            ))
+        })?;
+    tracing::info!(bind = %config.http_bind, "API local pronta");
+
+    axum::serve(listener, router(state))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .map_err(|e| AppError::Config(format!("servidor HTTP: {e}")))
+}
+
+/// Guarda as mensagens recebidas na caixa em memória, descartando as mais antigas.
+async fn collect(
+    mut incoming: broadcast::Receiver<IncomingMessage>,
+    inbox: Arc<Mutex<VecDeque<IncomingMessage>>>,
+) {
+    loop {
+        match incoming.recv().await {
+            Ok(message) => {
+                if let Ok(mut queue) = inbox.lock() {
+                    if queue.len() == INBOX_CAPACITY {
+                        queue.pop_front();
+                    }
+                    queue.push_back(message);
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
+fn router(state: AppState) -> Router {
+    let protected = Router::new()
+        .route("/session", get(session))
+        .route("/messages", get(messages).post(send_message))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
+
+    Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .merge(protected)
+        .with_state(state)
+}
+
+/// Exige `Authorization: Bearer <API_TOKEN>` nas rotas protegidas.
+async fn require_token(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let presented = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if presented == Some(&*state.token) {
+        next.run(request).await
+    } else {
+        StatusCode::UNAUTHORIZED.into_response()
+    }
+}
+
+#[derive(Serialize)]
+struct SessionBody {
+    state: &'static str,
+}
+
+async fn session(State(state): State<AppState>) -> Result<Json<SessionBody>, ApiError> {
+    let snapshot = state.status.execute().await?;
+    let label = match snapshot.state {
+        SessionState::Connected => "connected",
+        SessionState::AwaitingPairing => "awaiting_pairing",
+        SessionState::Disconnected => "disconnected",
+    };
+    Ok(Json(SessionBody { state: label }))
+}
+
+#[derive(Deserialize)]
+struct MessagesQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct MessageBody {
+    chat: String,
+    sender: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media: Option<MediaBody>,
+}
+
+#[derive(Serialize)]
+struct MediaBody {
+    kind: &'static str,
+    mime_type: Option<String>,
+    caption: Option<String>,
+    file_name: Option<String>,
+    /// Caminho local do arquivo salvo; `None` se o download falhou.
+    path: Option<String>,
+}
+
+impl From<&IncomingMessage> for MessageBody {
+    fn from(message: &IncomingMessage) -> Self {
+        let (text, media) = match &message.content {
+            Content::Text(text) => (Some(text.clone()), None),
+            Content::Media(media) => (None, Some(MediaBody::from(media))),
+        };
+        Self {
+            chat: message.chat.clone(),
+            sender: message.sender.clone(),
+            text,
+            media,
+        }
+    }
+}
+
+impl From<&Media> for MediaBody {
+    fn from(media: &Media) -> Self {
+        Self {
+            kind: kind_label(media.kind),
+            mime_type: media.mime_type.clone(),
+            caption: media.caption.clone(),
+            file_name: media.file_name.clone(),
+            path: media.path.as_deref().map(path_text),
+        }
+    }
+}
+
+fn kind_label(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Image => "image",
+        MediaKind::Video => "video",
+        MediaKind::Audio => "audio",
+        MediaKind::Voice => "voice",
+        MediaKind::Document => "document",
+        MediaKind::Sticker => "sticker",
+    }
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+async fn messages(
+    State(state): State<AppState>,
+    Query(query): Query<MessagesQuery>,
+) -> Result<Json<Vec<MessageBody>>, ApiError> {
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_LIMIT)
+        .clamp(1, INBOX_CAPACITY);
+    let queue = state
+        .inbox
+        .lock()
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "caixa indisponível"))?;
+    let skip = queue.len().saturating_sub(limit);
+    let body = queue.iter().skip(skip).map(MessageBody::from).collect();
+    Ok(Json(body))
+}
+
+#[derive(Deserialize)]
+struct SendBody {
+    chat: String,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct SentBody {
+    status: &'static str,
+}
+
+async fn send_message(
+    State(state): State<AppState>,
+    Json(body): Json<SendBody>,
+) -> Result<Json<SentBody>, ApiError> {
+    if body.text.trim().is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "mensagem vazia"));
+    }
+    if !state.status.execute().await?.state.can_send() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "sessão não conectada"));
+    }
+    state
+        .send
+        .execute(&body.chat, &body.text)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(SentBody { status: "sent" }))
+}
+
+/// Erro da API: código HTTP e mensagem em `{"error": ...}`.
+struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<AppError> for ApiError {
+    fn from(error: AppError) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+    }
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: String,
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(ErrorBody {
+                error: self.message,
+            }),
+        )
+            .into_response()
+    }
+}
