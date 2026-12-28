@@ -2,5 +2,6 @@
 
 pub mod cli;
 pub mod connection;
+pub mod connector;
 pub mod http;
 pub mod worker;

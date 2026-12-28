@@ -1,0 +1,28 @@
+{
+  "manifestVersion": 1,
+  "id": "messaging-agent-bridge",
+  "name": "messaging-agent-bridge",
+  "description": "Ponte para WhatsApp: recebe mensagens de contatos permitidos e envia as respostas do agente.",
+  "version": "0.1.0",
+  "homepage": "https://github.com/pedroaraldidev/messaging-agent-bridge",
+  "channel": "whatsapp",
+  "icon": {
+    "path": "M4 4h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H9l-5 4V5a1 1 0 0 1 1-1z",
+    "color": "#2b6cb0"
+  },
+  "command": [
+    "messaging-agent-bridge",
+    "connector"
+  ],
+  "people": {
+    "label": "Número",
+    "hint": "Com código do país e DDD, só números",
+    "placeholder": "5511999999999",
+    "format": "digits"
+  },
+  "loginSteps": [
+    "Abra o WhatsApp no celular do número do bot.",
+    "Vá em Aparelhos conectados e toque em Conectar um aparelho.",
+    "Aponte a câmera para o QR code que aparece aqui."
+  ]
+}

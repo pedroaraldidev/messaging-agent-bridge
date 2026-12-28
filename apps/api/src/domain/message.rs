@@ -3,10 +3,16 @@ use std::path::PathBuf;
 /// Mensagem recebida, sem detalhes do protocolo do WhatsApp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingMessage {
+    /// Identificador da mensagem na plataforma.
+    pub id: String,
     /// Conversa onde a mensagem chegou (número ou grupo).
     pub chat: String,
     /// Quem enviou dentro da conversa (em grupo, é o participante).
     pub sender: String,
+    /// Nome que o remetente mostra no WhatsApp, se houver.
+    pub sender_name: Option<String>,
+    /// Momento do envio, em segundos desde a época Unix.
+    pub timestamp: i64,
     pub content: Content,
 }
 
