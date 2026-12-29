@@ -28,12 +28,43 @@ const PROBE_TIMEOUT_MS = 2_000
 
 type Context = { orca: OrcaWorkerApi; dataDir: string; supervisor: Supervisor }
 
+/** O que o worker usa do sistema. Os testes trocam por versões falsas. */
+export type Deps = {
+  platform: string
+  env: Record<string, string | undefined>
+  homedir: () => string
+  spawn: (command: string, args: string[], env: Record<string, string>, log: (line: string) => void) => Child
+  fetch: typeof fetch
+  restrictToUser: (file: string) => Promise<void>
+  randomHex: () => string
+  setInterval: (fn: () => void, ms: number) => unknown
+  clearInterval: (handle: unknown) => void
+}
+
+export const realDeps: Deps = {
+  platform: process.platform,
+  env: process.env,
+  homedir,
+  spawn: spawnBridge,
+  fetch: (input, init) => fetch(input, init),
+  restrictToUser,
+  randomHex: () => randomBytes(32).toString('hex'),
+  setInterval: (fn, ms) => setInterval(fn, ms),
+  clearInterval: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
+}
+
+let deps: Deps = realDeps
 let context: Context | null = null
+
+/** Troca as dependências (só para testes). */
+export function useDeps(next: Deps): void {
+  deps = next
+}
 
 export default function activate(orca: OrcaWorkerApi): void {
   const log = (line: string) => orca.log(line)
-  const dataDir = dataDirFor(process.platform, process.env, homedir())
-  const supervisor = new Supervisor((command, args, env) => spawnBridge(command, args, env, log), log)
+  const dataDir = dataDirFor(deps.platform, deps.env, deps.homedir())
+  const supervisor = new Supervisor((command, args, env) => deps.spawn(command, args, env, log), log)
   context = { orca, dataDir, supervisor }
 
   orca.panels.handle('bridge.status', (async () => statusView()) as never)
@@ -54,12 +85,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   // O item da barra de status faz o Orca manter este worker vivo enquanto o plugin estiver
   // ativo (sem ele, o worker é encerrado por ociosidade e o bridge morre junto). Aqui ele também
   // mostra o estado da sessão.
-  statusTimer = setInterval(() => void refreshStatusBar(), STATUS_POLL_MS)
+  statusTimer = deps.setInterval(() => void refreshStatusBar(), STATUS_POLL_MS)
   void refreshStatusBar()
 }
 
 export async function deactivate(): Promise<void> {
-  if (statusTimer !== null) clearInterval(statusTimer)
+  if (statusTimer !== null) deps.clearInterval(statusTimer)
   statusTimer = null
   context?.supervisor.stop()
   context = null
@@ -67,9 +98,9 @@ export async function deactivate(): Promise<void> {
 
 const STATUS_POLL_MS = 15_000
 const STATUS_ITEM = 'bridge'
-let statusTimer: ReturnType<typeof setInterval> | null = null
+let statusTimer: unknown = null
 
-async function refreshStatusBar(): Promise<void> {
+export async function refreshStatusBar(): Promise<void> {
   if (context === null) return
   const { orca, supervisor } = context
   try {
@@ -205,7 +236,7 @@ async function deleteKnowledge(): Promise<unknown> {
 /** Estado da sessão segundo a API do bridge, ou `null` se ela não responde. */
 async function probeSession(bind: string, apiToken: string): Promise<string | null> {
   try {
-    const response = await fetch(`http://${bind}/session`, {
+    const response = await deps.fetch(`http://${bind}/session`, {
       headers: { Authorization: `Bearer ${apiToken}` },
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
     })
@@ -219,7 +250,7 @@ async function probeSession(bind: string, apiToken: string): Promise<string | nu
 
 async function fetchQr(bind: string, apiToken: string): Promise<string | null> {
   try {
-    const response = await fetch(`http://${bind}/pairing`, {
+    const response = await deps.fetch(`http://${bind}/pairing`, {
       headers: { Authorization: `Bearer ${apiToken}` },
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
     })
@@ -236,7 +267,7 @@ function baseEnv(): Record<string, string> {
   const keep = ['PATH', 'SystemRoot', 'HOME', 'USERPROFILE', 'LOCALAPPDATA']
   const env: Record<string, string> = {}
   for (const name of keep) {
-    const value = process.env[name]
+    const value = deps.env[name]
     if (value !== undefined) env[name] = value
   }
   return env
@@ -253,12 +284,12 @@ async function writeTokenFile(dataDir: string, token: string): Promise<void> {
   await mkdir(dataDir, { recursive: true })
   await writeFile(file, token, { mode: 0o600 })
   await chmod(file, 0o600)
-  if (process.platform === 'win32') await restrictToUser(file)
+  if (deps.platform === 'win32') await deps.restrictToUser(file)
   current().orca.log(`token da API gravado em ${file}`)
 }
 
 /** Tira a herança de permissões e deixa só o usuário atual com acesso ao arquivo. */
-function restrictToUser(file: string): Promise<void> {
+export function restrictToUser(file: string): Promise<void> {
   const user = userInfo().username
   return new Promise((resolve, reject) => {
     execFile('icacls', [file, '/inheritance:r', '/grant:r', `${user}:F`], { windowsHide: true }, (err) =>
@@ -268,7 +299,7 @@ function restrictToUser(file: string): Promise<void> {
 }
 
 async function createSecret(orca: OrcaWorkerApi, key: string): Promise<string> {
-  const value = randomBytes(32).toString('hex')
+  const value = deps.randomHex()
   await orca.secrets.set(key, value)
   return value
 }
@@ -282,7 +313,7 @@ async function readSettings(file: string): Promise<unknown> {
   }
 }
 
-function spawnBridge(
+export function spawnBridge(
   command: string,
   args: string[],
   env: Record<string, string>,

@@ -81,9 +81,9 @@ export class Supervisor {
     this.child = child;
     child.onExit((code) => {
       // Ignora a saída de um processo que já foi substituído ou parado.
+      // stop() zera o filho antes de matá-lo, então isto também cobre a saída depois de parar.
       if (this.child !== child) return;
       this.child = null;
-      if (this.launch === null) return;
 
       if (this.clock.now() - this.startedAt >= RESET_AFTER_MS) this.attempt = 0;
       const delay = backoffDelay(this.attempt);

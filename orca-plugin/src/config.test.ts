@@ -132,3 +132,29 @@ test('base de conhecimento: desligada por padrão e só vai ao ambiente quando l
   assert.equal(bridgeEnv(normalizeSettings({ knowledgeBase: true }), secrets).KNOWLEDGE_DIR, '/data/knowledge')
   assert.equal(knowledgeDirFor('/data'), path.join('/data', 'knowledge'))
 })
+
+test('configuração malformada: valores fora do formato viram padrão ou erro claro', () => {
+  assert.deepEqual(normalizeSettings(null), DEFAULT_SETTINGS)
+  assert.deepEqual(normalizeSettings('texto'), DEFAULT_SETTINGS)
+  assert.throws(() => normalizeSettings({ routes: [null] }), /http/)
+  assert.throws(() => normalizeSettings({ routes: [{ numbers: ['5511999000002'] }] }), /http/)
+  assert.throws(() => normalizeSettings({ routes: [{ webhookUrl: 'https://bot/hook', numbers: 'x' }] }), /pelo menos um número/)
+  assert.throws(() => normalizeSettings({ routes: [{ webhookUrl: 'https://bot/hook', numbers: [] }] }), /pelo menos um número/)
+  // Formato antigo: sem lista de números e com "qualquer número".
+  assert.deepEqual(normalizeSettings({ webhookUrl: 'https://bot/hook', allowedNumbers: 'x', allowAnyone: true }).routes, [
+    { webhookUrl: 'https://bot/hook', numbers: ['*'] },
+  ])
+})
+
+test('pasta de dados no Windows sem LOCALAPPDATA cai em AppData\Local do usuário', () => {
+  assert.equal(
+    dataDirFor('win32', {}, 'C:\Users\ana'),
+    path.win32.join('C:\Users\ana', 'AppData', 'Local', 'messaging-agent-bridge'),
+  )
+})
+
+test('formato antigo sem "qualquer número" usa só a lista', () => {
+  assert.deepEqual(normalizeSettings({ webhookUrl: 'https://bot/hook', allowedNumbers: ['+55 11 99900-0002'] }).routes, [
+    { webhookUrl: 'https://bot/hook', numbers: ['5511999000002'] },
+  ])
+})

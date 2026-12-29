@@ -1,0 +1,401 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { afterEach, beforeEach, test } from 'node:test'
+import type { Child } from './supervisor.ts'
+import activate, {
+  deactivate,
+  type Deps,
+  realDeps,
+  refreshStatusBar,
+  restrictToUser,
+  spawnBridge,
+  useDeps,
+} from './worker.ts'
+
+type Handler = (input?: unknown) => Promise<unknown>
+
+/** Orca falso: guarda handlers, segredos, chamadas ao host e o log. */
+function fakeOrca(options: { secretsGet?: (key: string) => Promise<string | null>; hostCall?: () => Promise<unknown> } = {}) {
+  const handlers = new Map<string, Handler>()
+  const secrets = new Map<string, string>()
+  const logs: string[] = []
+  const hostCalls: unknown[] = []
+  const orca = {
+    logs,
+    log: (line: string) => logs.push(line),
+    panels: { handle: (name: string, fn: Handler) => handlers.set(name, fn) },
+    secrets: {
+      get: options.secretsGet ?? (async (key: string) => secrets.get(key) ?? null),
+      set: async (key: string, value: string) => void secrets.set(key, value),
+      delete: async (key: string) => void secrets.delete(key),
+    },
+    host: {
+      call:
+        options.hostCall ??
+        (async (method: string, params: unknown) => {
+          hostCalls.push({ method, params })
+          return { ok: true }
+        }),
+    },
+  }
+  return { orca: orca as never, handlers, secrets, logs, hostCalls }
+}
+
+type Spawned = { command: string; env: Record<string, string>; killed: boolean; exit?: (code: number | null) => void }
+
+let dir: string
+let spawned: Spawned[]
+let restricted: string[]
+let intervals: { fn: () => void; cleared: boolean }[]
+let fetchImpl: (url: string) => Promise<Response>
+
+function deps(overrides: Partial<Deps> = {}): Deps {
+  return {
+    platform: 'win32',
+    env: { LOCALAPPDATA: dir, PATH: '/bin', HOME: undefined },
+    homedir: () => dir,
+    spawn: (command, _args, env): Child => {
+      const child: Spawned = { command, env, killed: false }
+      spawned.push(child)
+      return {
+        kill: () => {
+          child.killed = true
+        },
+        onExit: (listener) => {
+          child.exit = listener
+        },
+      }
+    },
+    fetch: ((url: string) => fetchImpl(url)) as typeof fetch,
+    restrictToUser: async (file) => void restricted.push(file),
+    randomHex: () => 'a'.repeat(64),
+    setInterval: (fn) => {
+      const timer = { fn, cleared: false }
+      intervals.push(timer)
+      return timer
+    },
+    clearInterval: (handle) => {
+      ;(handle as { cleared: boolean }).cleared = true
+    },
+    ...overrides,
+  }
+}
+
+const dataDir = () => path.join(dir, 'messaging-agent-bridge')
+const settingsPath = () => path.join(dataDir(), 'settings.json')
+/** Espera o início assíncrono do worker terminar (o bridge subiu ou o erro foi logado). */
+async function flush(logs?: string[]) {
+  const before = spawned.length
+  for (let i = 0; i < 200; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    if (spawned.length > before) break
+    if (logs?.some((l) => l.startsWith('o bridge não iniciou'))) break
+  }
+  await new Promise((resolve) => setTimeout(resolve, 30))
+}
+
+beforeEach(async () => {
+  dir = await mkdtemp(path.join(tmpdir(), 'mab-worker-'))
+  spawned = []
+  restricted = []
+  intervals = []
+  fetchImpl = async () => {
+    throw new Error('sem rede')
+  }
+})
+
+afterEach(async () => {
+  await deactivate()
+  useDeps(realDeps)
+  await rm(dir, { recursive: true, force: true })
+})
+
+test('ativa: cria o token, grava o arquivo restrito, sobe o bridge e liga a barra de status', async () => {
+  useDeps(deps())
+  const { orca, handlers, secrets, logs, hostCalls } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+
+  assert.equal(secrets.get('apiToken'), 'a'.repeat(64))
+  const tokenFile = path.join(dataDir(), 'api-token')
+  assert.equal(await readFile(tokenFile, 'utf8'), 'a'.repeat(64))
+  assert.deepEqual(restricted, [tokenFile])
+  assert.ok(logs.some((l) => l.includes('sem rotas de bot')))
+  assert.ok(logs.some((l) => l.includes('token da API gravado')))
+  assert.ok(!logs.some((l) => l.includes('a'.repeat(64))), 'o token nunca vai para o log')
+
+  assert.equal(spawned.length, 1)
+  assert.equal(spawned[0].command, 'messaging-agent-bridge')
+  assert.equal(spawned[0].env.PATH, '/bin')
+  assert.equal(spawned[0].env.HOME, undefined)
+  assert.equal(spawned[0].env.KNOWLEDGE_DIR, undefined)
+  // A primeira atualização roda antes de o bridge subir.
+  assert.equal((hostCalls[0] as { params: { text: string } }).params.text, 'WhatsApp: parado')
+
+  assert.equal(handlers.size, 6)
+
+  // O timer da barra de status chama a atualização de novo; desativar para tudo.
+  intervals[0].fn()
+  await flush()
+  assert.equal(hostCalls.length, 2)
+  assert.equal((hostCalls[1] as { params: { text: string } }).params.text, 'WhatsApp: iniciando')
+  await deactivate()
+  assert.equal(intervals[0].cleared, true)
+  assert.equal(spawned[0].killed, true)
+  await refreshStatusBar() // sem contexto: não faz nada
+  await deactivate() // de novo, sem timer
+  await assert.rejects(handlers.get('bridge.status')!(), /não está ativo/)
+})
+
+test('não regrava o arquivo do token igual e não usa icacls fora do Windows', async () => {
+  await mkdir(dataDir(), { recursive: true })
+  await writeFile(path.join(dataDir(), 'api-token'), 'b'.repeat(64))
+  useDeps(deps({ platform: 'linux', env: { XDG_DATA_HOME: dir } }))
+  const { orca, secrets, logs } = fakeOrca()
+  secrets.set('apiToken', 'b'.repeat(64))
+  activate(orca)
+  await flush(logsOf(orca))
+  assert.ok(!logs.some((l) => l.includes('token da API gravado')))
+
+  // Token novo: grava, sem icacls.
+  secrets.set('apiToken', 'c'.repeat(64))
+  await fakeOrcaStart(orca)
+  assert.equal(await readFile(path.join(dataDir(), 'api-token'), 'utf8'), 'c'.repeat(64))
+  assert.deepEqual(restricted, [])
+})
+
+function logsOf(orca: never): string[] {
+  return (orca as unknown as { logs?: string[] }).logs ?? []
+}
+
+async function fakeOrcaStart(orca: never) {
+  // Reativa para rodar startBridge de novo com o mesmo Orca.
+  await deactivate()
+  activate(orca)
+  await flush(logsOf(orca))
+}
+
+test('falha ao restringir o arquivo vira log, e o bridge sobe mesmo assim', async () => {
+  useDeps(deps({ restrictToUser: async () => Promise.reject(new Error('icacls falhou: x')) }))
+  const { orca, logs } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  assert.ok(logs.some((l) => l.includes('não foi possível gravar o arquivo do token: icacls falhou: x')))
+  assert.equal(spawned.length, 1)
+})
+
+test('erro ao iniciar vira log, inclusive erro que não é Error', async () => {
+  useDeps(deps())
+  const { orca, logs } = fakeOrca({ secretsGet: async () => Promise.reject('cofre fechado') })
+  activate(orca)
+  await flush(logsOf(orca))
+  assert.ok(logs.some((l) => l === 'o bridge não iniciou: cofre fechado'))
+})
+
+test('a barra de status ignora erros do host', async () => {
+  useDeps(deps())
+  const { orca } = fakeOrca({ hostCall: async () => Promise.reject(new Error('sem barra')) })
+  activate(orca)
+  await flush(logsOf(orca))
+  await refreshStatusBar()
+})
+
+test('status com sessão pareando mostra o QR; respostas ruins viram null', async () => {
+  useDeps(deps())
+  const { orca, handlers } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+
+  fetchImpl = async (url) =>
+    url.endsWith('/session')
+      ? Response.json({ state: 'awaiting_pairing' })
+      : new Response('<svg>qr</svg>')
+  let view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.equal(view.session, 'awaiting_pairing')
+  assert.equal(view.qrSvg, '<svg>qr</svg>')
+  assert.equal(view.running, true)
+  assert.equal(view.hasWebhookToken, false)
+  assert.equal(view.knowledgeChats, 0)
+  assert.deepEqual(view.settings, { routes: '', sendIntervalSecs: 20, sendJitterSecs: 20, knowledgeBase: false })
+
+  fetchImpl = async (url) =>
+    url.endsWith('/session') ? Response.json({ state: 'awaiting_pairing' }) : new Response('nada')
+  view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.equal(view.qrSvg, null)
+
+  fetchImpl = async (url) =>
+    url.endsWith('/session') ? Response.json({ state: 'awaiting_pairing' }) : new Response('', { status: 500 })
+  view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.equal(view.qrSvg, null)
+
+  fetchImpl = async (url) => {
+    if (url.endsWith('/session')) return Response.json({ state: 'awaiting_pairing' })
+    throw new Error('caiu')
+  }
+  view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.equal(view.qrSvg, null)
+
+  fetchImpl = async () => Response.json({ state: 42 })
+  view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.equal(view.session, null)
+
+  fetchImpl = async () => new Response('', { status: 401 })
+  view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.equal(view.session, null)
+  assert.equal(view.qrSvg, null)
+})
+
+test('status sem token da API não consulta a sessão', async () => {
+  useDeps(deps())
+  const { orca, handlers, secrets } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  secrets.delete('apiToken')
+  await refreshStatusBar()
+  const view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.equal(view.session, null)
+})
+
+test('settings.json inválido: o status mostra o erro em vez de quebrar', async () => {
+  await mkdir(dataDir(), { recursive: true })
+  await writeFile(settingsPath(), '{ quebrado')
+  useDeps(deps())
+  const { orca, handlers, logs } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  assert.ok(logs.some((l) => l.startsWith('o bridge não iniciou:')))
+  const view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.equal(typeof view.error, 'string')
+  assert.equal(view.session, null)
+})
+
+test('salvar configuração grava, reinicia o bridge e passa a pasta da base quando ligada', async () => {
+  useDeps(deps())
+  const { orca, handlers, logs } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+
+  await handlers.get('bridge.saveSettings')!({
+    routes: 'https://bot/hook | 5511999000002',
+    sendIntervalSecs: '0',
+    sendJitterSecs: 5,
+    knowledgeBase: true,
+  })
+  const saved = JSON.parse(await readFile(settingsPath(), 'utf8'))
+  assert.deepEqual(saved.routes, [{ webhookUrl: 'https://bot/hook', numbers: ['5511999000002'] }])
+  assert.equal(saved.sendIntervalSecs, 0)
+  assert.equal(saved.sendJitterSecs, 5)
+  assert.equal(saved.knowledgeBase, true)
+  assert.ok(logs.some((l) => l.includes('1 rota(s) de bot')))
+  const last = spawned.at(-1)!
+  assert.equal(last.env.KNOWLEDGE_DIR, path.join(dataDir(), 'knowledge'))
+  assert.equal(last.env.SEND_INTERVAL_SECS, '0')
+
+  // Campos ausentes mantêm o que estava salvo.
+  await handlers.get('bridge.saveSettings')!({ routes: 'https://bot/hook | 5511999000002' })
+  const kept = JSON.parse(await readFile(settingsPath(), 'utf8'))
+  assert.equal(kept.knowledgeBase, true)
+  assert.equal(kept.sendJitterSecs, 5)
+
+  await assert.rejects(handlers.get('bridge.saveSettings')!({ routes: 'sem barra' }), /URL do webhook/)
+  // Corpo que não é objeto: grava sem rotas (o bridge sobe para parear).
+  await handlers.get('bridge.saveSettings')!('nada')
+  assert.deepEqual(JSON.parse(await readFile(settingsPath(), 'utf8')).routes, [])
+})
+
+test('token do webhook: salvar e remover', async () => {
+  useDeps(deps())
+  const { orca, handlers, secrets } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  let view = (await handlers.get('bridge.saveWebhookToken')!({ token: '  segredo ' })) as Record<string, unknown>
+  assert.equal(secrets.get('webhookToken'), 'segredo')
+  assert.equal(view.hasWebhookToken, true)
+  assert.equal(spawned.at(-1)!.env.WEBHOOK_TOKEN, 'segredo')
+  view = (await handlers.get('bridge.saveWebhookToken')!({ token: '' })) as Record<string, unknown>
+  assert.equal(secrets.has('webhookToken'), false)
+  assert.equal(view.hasWebhookToken, false)
+})
+
+test('iniciar e parar pelo painel', async () => {
+  useDeps(deps())
+  const { orca, handlers } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  let view = (await handlers.get('bridge.stop')!()) as Record<string, unknown>
+  assert.equal(view.running, false)
+  view = (await handlers.get('bridge.start')!()) as Record<string, unknown>
+  assert.equal(view.running, true)
+})
+
+test('base de conhecimento: conta conversas e só apaga com a opção desligada', async () => {
+  const knowledge = path.join(dataDir(), 'knowledge')
+  await mkdir(knowledge, { recursive: true })
+  await writeFile(path.join(knowledge, 'a.jsonl'), '{}\n')
+  await writeFile(path.join(knowledge, 'b.jsonl'), '{}\n')
+  await writeFile(path.join(knowledge, 'nota.txt'), 'x')
+  await writeFile(settingsPath(), JSON.stringify({ knowledgeBase: true }))
+  useDeps(deps())
+  const { orca, handlers, logs } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+
+  let view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.equal(view.knowledgeChats, 2)
+  await assert.rejects(handlers.get('bridge.deleteKnowledge')!(), /desligue a base/)
+
+  await writeFile(settingsPath(), JSON.stringify({ knowledgeBase: false }))
+  view = (await handlers.get('bridge.deleteKnowledge')!()) as Record<string, unknown>
+  assert.equal(view.knowledgeChats, 0)
+  await assert.rejects(stat(knowledge))
+  assert.ok(logs.includes('base de conhecimento apagada'))
+})
+
+test('readSettings repassa erros que não são de arquivo ausente', async () => {
+  // Uma pasta no lugar do settings.json: ler falha com EISDIR (ou EPERM no Windows).
+  await mkdir(settingsPath(), { recursive: true })
+  useDeps(deps())
+  const { orca, handlers, logs } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  assert.ok(logs.some((l) => l.startsWith('o bridge não iniciou:')))
+  const view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.equal(typeof view.error, 'string')
+})
+
+test('spawnBridge repassa a saída linha a linha e avisa a saída do processo', async () => {
+  const logs: string[] = []
+  const child = spawnBridge(process.execPath, ['-e', 'console.log("um\\n\\ndois"); console.error("tres")'], { PATH: '' }, (l) => logs.push(l))
+  const code = await new Promise<number | null>((resolve) => child.onExit(resolve))
+  assert.equal(code, 0)
+  assert.deepEqual(logs.sort(), ['dois', 'tres', 'um'])
+
+  const sleeper = spawnBridge(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {}, () => undefined)
+  const exited = new Promise<number | null>((resolve) => sleeper.onExit(resolve))
+  sleeper.kill()
+  await exited
+})
+
+test('restrictToUser roda o icacls e rejeita quando ele falha', async () => {
+  const file = path.join(dir, 'arquivo')
+  await writeFile(file, 'x')
+  if (process.platform === 'win32') {
+    await restrictToUser(file)
+  }
+  await assert.rejects(restrictToUser(path.join(dir, 'nao-existe', 'arquivo')), /icacls falhou/)
+})
+
+test('as dependências reais funcionam', async () => {
+  assert.match(realDeps.randomHex(), /^[0-9a-f]{64}$/)
+  assert.equal(typeof realDeps.homedir(), 'string')
+  let ran = false
+  const timer = realDeps.setInterval(() => {
+    ran = true
+  }, 1)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  realDeps.clearInterval(timer)
+  assert.equal(ran, true)
+  await assert.rejects(realDeps.fetch('http://127.0.0.1:1/'))
+})
