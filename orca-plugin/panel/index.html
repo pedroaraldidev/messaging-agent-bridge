@@ -53,7 +53,8 @@
     .error { color: #dc2626; margin: 8px 0; white-space: pre-wrap; }
     .notice { font-size: 12px; opacity: 0.7; margin: 6px 0 0; }
     .warn { color: #b45309; font-size: 12px; margin: 6px 0; }
-    .card { border: 1px solid rgba(127, 127, 127, 0.4); border-radius: 8px; padding: 10px; margin: 10px 0; }
+    .card { border: 1px solid rgba(127, 127, 127, 0.4); border-radius: 8px; padding: 10px; margin: 10px 0; overflow-wrap: anywhere; }
+    .url { font-family: ui-monospace, Consolas, monospace; font-size: 11px; opacity: 0.7; margin: 4px 0; }
     .card-head { display: flex; justify-content: space-between; align-items: center; }
     .card-head button { margin: 0; }
     .steps { display: flex; gap: 6px; font-size: 12px; opacity: 0.7; margin-bottom: 8px; }
@@ -282,12 +283,12 @@
         h('p', {}, 'Confira antes de salvar. Ao salvar, o bridge é reiniciado com essa configuração.'),
         ...state.draft.map((bot, index) => h('div', { class: 'card' },
           h('strong', {}, `Bot ${index + 1}`),
-          h('div', { class: 'notice' }, bot.url.trim()),
+          h('div', { class: 'url' }, bot.url.trim()),
           h('div', {}, bot.anyone ? 'Atende: qualquer número' : `Atende: ${digitsOf(bot.numbers).join(', ')}`),
         )),
-        state.draft.some((bot) => bot.anyone)
-          ? h('p', { class: 'warn' }, 'Há um bot aberto a qualquer número. Confirme que é isso mesmo.')
-          : null,
+        ...(state.draft.some((bot) => bot.anyone)
+          ? [h('p', { class: 'warn' }, 'Há um bot aberto a qualquer número. Confirme que é isso mesmo.')]
+          : []),
         h('div', { class: 'row' },
           h('button', { type: 'button', onclick: () => { state.step = 'bots'; renderWizard(); } }, 'Voltar'),
           h('button', { class: 'primary', type: 'button', disabled: state.busy, onclick: saveWizard }, 'Salvar e iniciar'),
@@ -362,6 +363,8 @@
 
       $('running-dot').className = 'dot ' + (state.running ? 'ok' : 'off');
       $('running-text').textContent = state.running ? 'Bridge rodando' : 'Bridge parado';
+      $('start').disabled = state.running;
+      $('stop').disabled = !state.running;
 
       const labels = {
         connected: ['ok', 'WhatsApp conectado'],
