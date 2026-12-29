@@ -20,6 +20,7 @@ use crate::application::use_cases::connect_session::ConnectSessionUseCase;
 use crate::application::use_cases::forward_to_webhook::{Audience, ForwardToWebhookUseCase, Route};
 use crate::application::use_cases::get_session_status::GetSessionStatusUseCase;
 use crate::application::use_cases::receive_messages::ReceiveMessagesUseCase;
+use crate::application::use_cases::send_pacer::SendPacer;
 use crate::application::use_cases::send_text::SendTextUseCase;
 use crate::domain::message::{Content, IncomingMessage, Media, MediaKind};
 use crate::domain::session::SessionState;
@@ -40,6 +41,7 @@ struct AppState {
     status: Arc<GetSessionStatusUseCase<WhatsAppRustSession>>,
     send: Arc<SendTextUseCase<WhatsAppRustSession>>,
     inbox: Arc<Mutex<VecDeque<IncomingMessage>>>,
+    pacer: Arc<SendPacer>,
     token: Arc<str>,
 }
 
@@ -62,7 +64,13 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
     connect.execute().await?;
 
     let inbox = Arc::new(Mutex::new(VecDeque::with_capacity(INBOX_CAPACITY)));
-    tokio::spawn(collect(incoming, Arc::clone(&inbox)));
+    let pacer = Arc::new(SendPacer::new(config.send_pacing));
+    tracing::info!(
+        min_secs = config.send_pacing.min.as_secs(),
+        jitter_secs = config.send_pacing.jitter.as_secs(),
+        "intervalo entre envios a números diferentes"
+    );
+    tokio::spawn(collect(incoming, Arc::clone(&inbox), Arc::clone(&pacer)));
 
     let mut routes = Vec::new();
     for route in &config.webhook_routes {
@@ -110,6 +118,7 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         status: Arc::new(status),
         send: Arc::new(send),
         inbox,
+        pacer,
         token: Arc::from(token),
     };
     let listener = tokio::net::TcpListener::bind(config.http_bind)
@@ -134,10 +143,12 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
 async fn collect(
     mut incoming: broadcast::Receiver<IncomingMessage>,
     inbox: Arc<Mutex<VecDeque<IncomingMessage>>>,
+    pacer: Arc<SendPacer>,
 ) {
     loop {
         match incoming.recv().await {
             Ok(message) => {
+                pacer.remember(&message);
                 if let Ok(mut queue) = inbox.lock() {
                     if queue.len() == INBOX_CAPACITY {
                         queue.pop_front();
@@ -310,6 +321,8 @@ async fn send_message(
     if !state.status.execute().await?.state.can_send() {
         return Err(ApiError::new(StatusCode::CONFLICT, "sessão não conectada"));
     }
+    // Números novos entram na fila do intervalo; quem já escreveu para o bot responde na hora.
+    state.pacer.wait_turn(&body.chat).await;
     state
         .send
         .execute(&body.chat, &body.text)

@@ -110,6 +110,18 @@
   </section>
 
   <details>
+    <summary>Pausa entre envios pela API</summary>
+    <form id="pacing">
+      <p class="notice">Envios a números diferentes esperam essa pausa, mais uma variação aleatória, para reduzir o risco de banimento. Respostas a quem já escreveu saem na hora. Zero desliga.</p>
+      <label for="sendIntervalSecs">Pausa mínima (segundos)</label>
+      <input id="sendIntervalSecs" type="number" min="0" max="86400" step="1" />
+      <label for="sendJitterSecs">Variação aleatória (segundos)</label>
+      <input id="sendJitterSecs" type="number" min="0" max="86400" step="1" />
+      <button class="primary" type="submit">Salvar pausa</button>
+    </form>
+  </details>
+
+  <details>
     <summary>Token do webhook (opcional)</summary>
     <form id="token">
       <label for="webhookToken">Token enviado a todos os bots</label>
@@ -352,7 +364,13 @@
       state.session = view.session || null;
       state.hasWebhookToken = !!view.hasWebhookToken;
 
-      if (view.settings) state.savedRoutes = view.settings.routes;
+      if (view.settings) {
+        state.savedRoutes = view.settings.routes;
+        // Não sobrescreve o que a pessoa está digitando.
+        for (const id of ['sendIntervalSecs', 'sendJitterSecs']) {
+          if (document.activeElement !== $(id) && typeof view.settings[id] === 'number') $(id).value = String(view.settings[id]);
+        }
+      }
       const bots = parseRoutes(state.savedRoutes);
       $('routes-summary').textContent = bots.length === 0
         ? 'Nenhum bot configurado ainda.'
@@ -431,6 +449,15 @@
       const token = $('webhookToken').value;
       $('webhookToken').value = '';
       act(() => call('bridge.saveWebhookToken', { token }));
+    });
+
+    $('pacing').addEventListener('submit', (event) => {
+      event.preventDefault();
+      act(() => call('bridge.saveSettings', {
+        routes: state.savedRoutes,
+        sendIntervalSecs: $('sendIntervalSecs').value,
+        sendJitterSecs: $('sendJitterSecs').value,
+      }));
     });
 
     $('clear-token').addEventListener('click', () => {

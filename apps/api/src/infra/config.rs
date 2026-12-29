@@ -1,12 +1,17 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::application::error::AppError;
+use crate::application::use_cases::send_pacer::PacerConfig;
 use crate::domain::chat::phone_digits;
 
 const DEFAULT_SESSION_DB: &str = "data/whatsapp-session.db";
 /// Só localhost por padrão: quem alcança a API pode mandar mensagens pelo número.
 const DEFAULT_HTTP_BIND: &str = "127.0.0.1:8080";
+/// Padrão do intervalo entre envios a números diferentes: 20 s mais até 20 s aleatórios.
+pub const DEFAULT_SEND_INTERVAL_SECS: u64 = 20;
+pub const DEFAULT_SEND_JITTER_SECS: u64 = 20;
 
 /// Modo de execução, escolhido por `MODE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +38,8 @@ pub struct Config {
     pub allowed_numbers: Vec<String>,
     /// Libera o webhook para qualquer número (`ALLOW_ANYONE=true`). Desligado por padrão.
     pub allow_anyone: bool,
+    /// Intervalo entre envios a números diferentes (`SEND_INTERVAL_SECS`, `SEND_JITTER_SECS`).
+    pub send_pacing: PacerConfig,
     /// Rotas de webhook (`WEBHOOK_ROUTES`): cada bot com os seus números.
     pub webhook_routes: Vec<RouteConfig>,
 }
@@ -77,6 +84,13 @@ impl Config {
             Some(json) => parse_routes(&json)?,
             None => Vec::new(),
         };
+        config.send_pacing = PacerConfig {
+            min: Duration::from_secs(seconds_var(
+                "SEND_INTERVAL_SECS",
+                DEFAULT_SEND_INTERVAL_SECS,
+            )?),
+            jitter: Duration::from_secs(seconds_var("SEND_JITTER_SECS", DEFAULT_SEND_JITTER_SECS)?),
+        };
         Ok(config)
     }
 
@@ -99,9 +113,30 @@ impl Config {
             webhook_token: None,
             allowed_numbers: Vec::new(),
             allow_anyone: false,
+            send_pacing: PacerConfig {
+                min: Duration::from_secs(DEFAULT_SEND_INTERVAL_SECS),
+                jitter: Duration::from_secs(DEFAULT_SEND_JITTER_SECS),
+            },
             webhook_routes: Vec::new(),
         })
     }
+}
+
+/// Segundos inteiros (zero vale) de uma variável; ausente usa `default`.
+fn seconds_var(name: &str, default: u64) -> Result<u64, AppError> {
+    match non_empty_var(name) {
+        Some(value) => parse_seconds(name, &value),
+        None => Ok(default),
+    }
+}
+
+pub fn parse_seconds(name: &str, value: &str) -> Result<u64, AppError> {
+    value
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|secs| *secs <= 24 * 3600)
+        .ok_or_else(|| AppError::Config(format!("{name} inválido: use segundos de 0 a 86400")))
 }
 
 #[derive(serde::Deserialize)]
