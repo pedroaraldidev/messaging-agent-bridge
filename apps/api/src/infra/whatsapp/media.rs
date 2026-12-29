@@ -19,7 +19,7 @@ struct Details {
 
 /// Mídia da mensagem, se houver. Mensagens sem mídia devolvem `None`.
 pub async fn media_of(ctx: &MessageContext, media_dir: &Path) -> Option<Media> {
-    let message = &*ctx.message;
+    let message = super::base_message(&ctx.message);
 
     if let Some(image) = message.image_message.as_option() {
         let details = Details {

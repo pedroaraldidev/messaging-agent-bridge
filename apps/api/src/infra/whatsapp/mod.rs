@@ -83,11 +83,122 @@ impl WhatsAppRustSession {
 
 /// Texto de uma mensagem normal ou de uma resposta com citação.
 fn text_of(message: &wa::Message) -> Option<String> {
+    let message = base_message(message);
     // Campos ausentes viram valor padrão (`None`) pelo Deref de `MessageField`.
     message
         .conversation
         .clone()
         .or_else(|| message.extended_text_message.text.clone())
+}
+
+/// Mensagem de verdade dentro dos envelopes do WhatsApp: enviada de outro aparelho deste
+/// número, temporária, de visualização única, documento com legenda e edição. Sem envelope,
+/// devolve a própria mensagem.
+pub fn base_message(mut message: &wa::Message) -> &wa::Message {
+    // Poucos níveis bastam; o limite evita laço com uma mensagem malformada.
+    for _ in 0..5 {
+        let inner = message
+            .device_sent_message
+            .as_option()
+            .and_then(|w| w.message.as_option())
+            .or_else(|| {
+                message
+                    .ephemeral_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                message
+                    .view_once_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                message
+                    .view_once_message_v2
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                message
+                    .document_with_caption_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                message
+                    .edited_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            // Edição: o texto novo vem em protocol_message.edited_message.
+            .or_else(|| {
+                message
+                    .protocol_message
+                    .as_option()
+                    .and_then(|p| p.edited_message.as_option())
+            });
+        match inner {
+            Some(inner) => message = inner,
+            None => break,
+        }
+    }
+    message
+}
+
+/// Tipos presentes numa mensagem (só os nomes, sem conteúdo), para o log das ignoradas.
+fn message_kinds(message: &wa::Message) -> Vec<&'static str> {
+    let mut kinds = Vec::new();
+    if message.conversation.is_some() {
+        kinds.push("conversation");
+    }
+    macro_rules! present {
+        ($($field:ident),* $(,)?) => {
+            $(
+                if message.$field.as_option().is_some() {
+                    kinds.push(stringify!($field));
+                }
+            )*
+        };
+    }
+    present!(
+        extended_text_message,
+        image_message,
+        video_message,
+        audio_message,
+        document_message,
+        sticker_message,
+        reaction_message,
+        enc_reaction_message,
+        protocol_message,
+        ephemeral_message,
+        view_once_message,
+        view_once_message_v2,
+        device_sent_message,
+        edited_message,
+        document_with_caption_message,
+        poll_creation_message,
+        poll_creation_message_v3,
+        poll_update_message,
+        location_message,
+        live_location_message,
+        contact_message,
+        contacts_array_message,
+        sender_key_distribution_message,
+        message_context_info,
+        album_message,
+        associated_child_message,
+        ptv_message,
+        event_message,
+        pin_in_chat_message,
+        keep_in_chat_message,
+        group_status_message_v2,
+        template_message,
+        interactive_message,
+        buttons_response_message,
+        list_response_message,
+    );
+    kinds
 }
 
 /// Conteúdo útil da mensagem: mídia tem prioridade; senão, texto. Outros tipos são ignorados.
@@ -146,7 +257,11 @@ async fn forward(
         return;
     }
     let Some(content) = content_of(ctx, media_dir).await else {
-        tracing::info!(id = %ctx.info.id, "ignorada: sem texto nem mídia suportada");
+        tracing::info!(
+            id = %ctx.info.id,
+            kinds = ?message_kinds(&ctx.message),
+            "ignorada: sem texto nem mídia suportada"
+        );
         return;
     };
     let sender_phone = sender_phone(ctx).await;
@@ -196,6 +311,7 @@ async fn sender_phone(ctx: &MessageContext) -> Option<String> {
 
 /// Texto que vale guardar na base: o da mensagem ou a legenda da mídia.
 fn knowledge_text(message: &wa::Message) -> Option<String> {
+    let message = base_message(message);
     text_of(message)
         .or_else(|| message.image_message.caption.clone())
         .or_else(|| message.video_message.caption.clone())
@@ -602,6 +718,38 @@ mod tests {
         assert_eq!(entries[0].source, Source::History);
         assert!(entries[1].from_me);
         assert_eq!(entries[1].sender, "me");
+    }
+
+    #[test]
+    fn reads_text_inside_wrappers() {
+        let mut inner = wa::Message::default();
+        inner.conversation = Some("temporária".to_string());
+
+        let mut ephemeral = wa::message::FutureProofMessage::default();
+        ephemeral.message = inner.clone().into();
+        let mut wrapped = wa::Message::default();
+        wrapped.ephemeral_message = ephemeral.into();
+        assert_eq!(text_of(&wrapped), Some("temporária".to_string()));
+
+        // Enviada de outro aparelho deste número, com a temporária dentro.
+        let mut sent = wa::message::DeviceSentMessage::default();
+        sent.message = wrapped.clone().into();
+        let mut from_phone = wa::Message::default();
+        from_phone.device_sent_message = sent.into();
+        assert_eq!(text_of(&from_phone), Some("temporária".to_string()));
+        assert_eq!(knowledge_text(&from_phone), Some("temporária".to_string()));
+
+        // Legenda de imagem de visualização única.
+        let mut image = wa::message::ImageMessage::default();
+        image.caption = Some("olha".to_string());
+        let mut picture = wa::Message::default();
+        picture.image_message = image.into();
+        let mut once = wa::message::FutureProofMessage::default();
+        once.message = picture.into();
+        let mut view_once = wa::Message::default();
+        view_once.view_once_message_v2 = once.into();
+        assert_eq!(knowledge_text(&view_once), Some("olha".to_string()));
+        assert!(message_kinds(&view_once).contains(&"view_once_message_v2"));
     }
 
     #[test]
