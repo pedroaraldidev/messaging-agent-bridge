@@ -150,6 +150,9 @@
       <form id="ig-token">
         <label for="igToken">Token de acesso do Instagram</label>
         <input id="igToken" type="password" autocomplete="off" placeholder="IGAA… ou EAA…" />
+        <label for="igUserId">ID da conta do Instagram (para token EAA…)</label>
+        <input id="igUserId" inputmode="numeric" autocomplete="off" placeholder="17841400000000000" />
+        <p class="notice">No painel da Meta, em "2. Gerar tokens de acesso", aparece ao lado da conta. Com token <code>IGAA…</code> não precisa. Campo vazio mantém o que já está salvo.</p>
         <p class="notice">Fica num arquivo só seu neste computador e não é mostrado de volta. Aceita os dois tipos de token da Meta: <code>IGAA…</code> (login do Instagram, renovado sozinho pelo bridge) e <code>EAA…</code> (login do Facebook ou unificado; quando vencer, gere outro e salve aqui).</p>
         <button class="primary" type="submit">Salvar token</button>
         <button id="ig-clear" type="button">Remover</button>
@@ -577,6 +580,7 @@
       }
       $('ig-dot').className = 'dot ' + tone;
       $('ig-text').textContent = text;
+      if (!state.igUserIdDirty) $('igUserId').value = view.instagramUserId || '';
       $('ig-clear').disabled = !state.hasInstagramToken;
       $('ig-submit').disabled = !state.hasInstagramToken;
 
@@ -643,13 +647,17 @@
     $('ig-token').addEventListener('submit', (event) => {
       event.preventDefault();
       const token = $('igToken').value;
-      $('igToken').value = '';
-      if (token.trim() === '') {
-        showError('Cole o token antes de salvar.');
+      const userId = $('igUserId').value;
+      if (token.trim() === '' && userId.trim() === '') {
+        showError('Cole o token (e, se for EAA…, o ID da conta) antes de salvar.');
         return;
       }
-      act(() => call('instagram.saveToken', { token }));
+      state.igUserIdDirty = false;
+      $('igToken').value = '';
+      act(() => call('instagram.saveToken', { token, userId }));
     });
+
+    $('igUserId').addEventListener('input', () => { state.igUserIdDirty = true; });
 
     $('ig-clear').addEventListener('click', () => {
       act(() => call('instagram.saveToken', { token: '' }));

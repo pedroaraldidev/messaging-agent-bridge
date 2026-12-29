@@ -217,7 +217,7 @@ impl GraphInstagram {
             .find_map(|page| text_of(&page["instagram_business_account"]["id"]))
             .ok_or_else(|| {
                 AppError::Instagram(
-                    "o token do Facebook não mostra nenhuma conta do Instagram ligada a uma Página: ligue a conta profissional a uma Página do Facebook e gere o token com pages_show_list, instagram_basic e instagram_content_publish".into(),
+                    "o token do Facebook não mostra nenhuma conta do Instagram ligada a uma Página: informe o ID da conta do Instagram no painel (aparece no painel da Meta, em Gerar tokens de acesso), ou gere o token com pages_show_list e uma Página ligada à conta".into(),
                 )
             })
     }

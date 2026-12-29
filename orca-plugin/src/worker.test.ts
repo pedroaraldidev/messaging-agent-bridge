@@ -547,3 +547,27 @@ test('status lista os canais do bridge; respostas ruins viram null', async () =>
   view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
   assert.equal(view.channels, null)
 })
+
+test('instagram: ID da conta salvo junto, mantido ao trocar o token e mostrado no status', async () => {
+  useDeps(deps())
+  const { orca, handlers } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  const file = path.join(dataDir(), 'instagram-token.json')
+
+  await assert.rejects(handlers.get('instagram.saveToken')!({ userId: '17841400000000000' }), /salve o token antes/)
+
+  let view = (await handlers.get('instagram.saveToken')!({ token: 'EAA1', userId: '17841400000000000' })) as Record<string, unknown>
+  assert.equal(view.instagramUserId, '17841400000000000')
+  // Token novo sem ID: o ID fica.
+  await handlers.get('instagram.saveToken')!({ token: 'EAA2', userId: '' })
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { token: 'EAA2', savedAt: 1_700_000_000, userId: '17841400000000000' })
+  // Só o ID: o token fica.
+  view = (await handlers.get('instagram.saveToken')!({ token: '', userId: '17841400000000001' })) as Record<string, unknown>
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).token, 'EAA2')
+  assert.equal(view.instagramUserId, '17841400000000001')
+  await assert.rejects(handlers.get('instagram.saveToken')!({ token: 'EAA3', userId: 'abc' }), /só números/)
+
+  view = (await handlers.get('instagram.saveToken')!({ token: '' })) as Record<string, unknown>
+  assert.equal(view.instagramUserId, null)
+})

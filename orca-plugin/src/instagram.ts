@@ -22,9 +22,35 @@ export function instagramTokenFileFor(dataDir: string): string {
   return path.join(dataDir, 'instagram-token.json')
 }
 
-/** Conteúdo do arquivo do token. `savedAt` diz ao bridge quando renovar. */
-export function tokenFileContent(token: string, nowSecs: number): string {
-  return `${JSON.stringify({ token, savedAt: nowSecs })}\n`
+/**
+ * Conteúdo do arquivo do token. `savedAt` diz ao bridge quando renovar. `userId` é o ID da conta
+ * do Instagram, necessário com token do Facebook (`EAA…`) sem Página ligada.
+ */
+export function tokenFileContent(token: string, nowSecs: number, userId: string | null = null): string {
+  const content: Record<string, unknown> = { token, savedAt: nowSecs }
+  if (userId !== null) content.userId = userId
+  return `${JSON.stringify(content)}\n`
+}
+
+/** Lê token e ID da conta de um arquivo do token, ou `null` se não der. */
+export function parseTokenFile(text: string): { token: string; userId: string | null } | null {
+  try {
+    const data = JSON.parse(text) as Record<string, unknown>
+    if (typeof data.token !== 'string' || data.token === '') return null
+    return { token: data.token, userId: typeof data.userId === 'string' ? data.userId : null }
+  } catch {
+    return null
+  }
+}
+
+/** ID da conta do Instagram vindo do painel: só números. Vazio ou ausente é `null`. */
+export function instagramUserId(input: unknown): string | null {
+  const raw = objectOf(input).userId
+  if (raw === undefined || raw === null) return null
+  const id = String(raw).trim()
+  if (id === '') return null
+  if (!/^\d{5,30}$/.test(id)) throw new Error('o ID da conta do Instagram tem só números')
+  return id
 }
 
 /** Valida o post vindo do painel. Mídias: lista ou texto com uma URL por linha. */

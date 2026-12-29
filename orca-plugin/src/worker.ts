@@ -17,7 +17,14 @@ import {
   seconds,
   type Settings,
 } from './config.ts'
-import { instagramTokenFileFor, postId, postRequest, tokenFileContent } from './instagram.ts'
+import {
+  instagramTokenFileFor,
+  instagramUserId,
+  parseTokenFile,
+  postId,
+  postRequest,
+  tokenFileContent,
+} from './instagram.ts'
 import { statusLook } from './status.ts'
 import { Supervisor, type Child } from './supervisor.ts'
 
@@ -228,6 +235,7 @@ async function statusView(): Promise<unknown> {
       instagram: settings.channels.instagram.enabled,
     },
     hasInstagramToken: await exists(instagramTokenFileFor(current().dataDir)),
+    instagramUserId: parseTokenFile(await readFile(instagramTokenFileFor(current().dataDir), 'utf8').catch(() => ''))?.userId ?? null,
     channels: session === null || apiToken === null ? null : await fetchChannels(settings.bind, apiToken),
     knowledgeChats: await knowledgeChats(),
     session,
@@ -241,16 +249,24 @@ async function statusView(): Promise<unknown> {
  */
 async function saveInstagramToken(input: unknown): Promise<unknown> {
   const { orca, dataDir } = current()
-  const token = stringOf(objectOf(input).token)
+  let token = stringOf(objectOf(input).token)
+  const userId = instagramUserId(input)
   const file = instagramTokenFileFor(dataDir)
-  if (token === null) {
+  if (token === null && userId === null) {
     await rm(file, { force: true })
     orca.log('token do Instagram removido')
     return statusView()
   }
+  // Campo vazio mantém o que já está salvo (token novo não apaga o ID, e vice-versa).
+  const saved = parseTokenFile(await readFile(file, 'utf8').catch(() => ''))
+  if (token === null) {
+    if (saved === null) throw new Error('salve o token antes do ID da conta')
+    token = saved.token
+  }
   if (/\s/.test(token)) throw new Error('o token não pode ter espaços: cole só o token')
+  const id = userId ?? saved?.userId ?? null
   await mkdir(dataDir, { recursive: true })
-  await writeFile(file, tokenFileContent(token, Math.floor(deps.now() / 1000)), { mode: 0o600 })
+  await writeFile(file, tokenFileContent(token, Math.floor(deps.now() / 1000), id), { mode: 0o600 })
   await chmod(file, 0o600)
   if (deps.platform === 'win32') await deps.restrictToUser(file)
   orca.log('token do Instagram salvo')
