@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use async_trait::async_trait;
 use tokio::sync::broadcast;
 
@@ -93,6 +95,37 @@ pub trait InstagramPort: Send + Sync {
     /// Renova o token de longa duração quando estiver na hora. `now` em segundos Unix.
     async fn refresh_token(&self, _now: i64) -> Result<(), AppError> {
         Ok(())
+    }
+}
+
+/// Arquivos locais entregues numa URL pública temporária, enquanto o `MediaShare` existir. É assim
+/// que uma foto desta máquina chega ao Instagram, que só aceita foto por URL.
+#[async_trait]
+pub trait PublicMediaPort: Send + Sync {
+    /// Abre o acesso público aos arquivos e só responde depois de conferir que os links abrem.
+    async fn share(&self, files: &[PathBuf]) -> Result<MediaShare, AppError>;
+}
+
+/// Links públicos de arquivos locais. Ao ser descartado, fecha o acesso (o túnel e os links).
+pub struct MediaShare {
+    urls: Vec<(PathBuf, String)>,
+    _guard: Box<dyn Send + Sync>,
+}
+
+impl MediaShare {
+    pub fn new(urls: Vec<(PathBuf, String)>, guard: Box<dyn Send + Sync>) -> Self {
+        Self {
+            urls,
+            _guard: guard,
+        }
+    }
+
+    /// Link público do arquivo `path`.
+    pub fn url_for(&self, path: &Path) -> Option<&str> {
+        self.urls
+            .iter()
+            .find(|(file, _)| file == path)
+            .map(|(_, url)| url.as_str())
     }
 }
 

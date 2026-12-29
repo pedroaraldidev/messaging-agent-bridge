@@ -12,10 +12,11 @@
 //! em 60 dias; o bridge o renova sozinho a cada 7 dias e grava o novo no mesmo arquivo. O token
 //! nunca vai para o log nem para as mensagens de erro.
 
+pub mod media_host;
 pub mod store;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -26,7 +27,7 @@ use serde_json::{Value, json};
 use crate::application::error::AppError;
 use crate::application::ports::{ChannelPort, InstagramPort};
 use crate::domain::channel::{ChannelKind, ChannelState, ChannelStatus, Feature};
-use crate::domain::instagram::{ContainerRequest, ContainerState, InstagramAccount};
+use crate::domain::instagram::{ContainerRequest, ContainerState, InstagramAccount, Source};
 use crate::infra::whatsapp::unix_now;
 
 const GRAPH_BASE: &str = "https://graph.instagram.com";
@@ -34,6 +35,8 @@ const FACEBOOK_BASE: &str = "https://graph.facebook.com";
 /// Versão da Graph API usada nas chamadas.
 pub const GRAPH_VERSION: &str = "v24.0";
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// Envio de vídeo direto para a Meta.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Renova o token quando a última renovação (ou o salvamento) passou disto.
 const REFRESH_AFTER_SECS: i64 = 7 * 86_400;
 /// Depois de uma tentativa de renovação, espera isto antes de tentar de novo.
@@ -66,6 +69,8 @@ pub struct GraphInstagram {
     /// Base para tokens do Facebook (`EAA...`).
     facebook_base: String,
     agent: ureq::Agent,
+    /// Para enviar vídeos, que podem levar minutos.
+    upload_agent: ureq::Agent,
     /// Id da conta profissional, descoberto na primeira chamada. Vale para o token atual.
     user_id: Mutex<Option<(String, String)>>,
     account_cache: Mutex<Option<(i64, InstagramAccount)>>,
@@ -88,11 +93,18 @@ impl GraphInstagram {
             .max_redirects(0)
             .build()
             .into();
+        let upload_agent = ureq::Agent::config_builder()
+            .timeout_global(Some(UPLOAD_TIMEOUT))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .build()
+            .into();
         Self {
             token_file,
             facebook_base: base.clone(),
             base,
             agent,
+            upload_agent,
             user_id: Mutex::new(None),
             account_cache: Mutex::new(None),
             last_refresh_try: Mutex::new(i64::MIN / 2),
@@ -235,6 +247,57 @@ impl GraphInstagram {
         Ok(id)
     }
 
+    /// Envia um vídeo local para o endereço de upload que a Meta devolveu ao criar o contêiner.
+    async fn upload(&self, uri: &str, path: &Path) -> Result<(), AppError> {
+        // O token vai junto: só para os servidores de upload da Meta (ou a base dos testes).
+        let trusted = [
+            "https://rupload.facebook.com/",
+            "https://rupload.instagram.com/",
+        ]
+        .iter()
+        .any(|host| uri.starts_with(host))
+            || (!self.base.starts_with("https://") && uri.starts_with(&self.base));
+        if !trusted {
+            return Err(AppError::Instagram(
+                "a API não devolveu um endereço de upload da Meta".into(),
+            ));
+        }
+        let token = self.token()?;
+        let file = fs::File::open(path).map_err(|e| {
+            AppError::Instagram(format!(
+                "não foi possível abrir {}: {}",
+                path.display(),
+                e.kind()
+            ))
+        })?;
+        let size = file
+            .metadata()
+            .map(|m| m.len())
+            .map_err(|_| AppError::Instagram(format!("não foi possível ler {}", path.display())))?;
+        let agent = self.upload_agent.clone();
+        let uri = uri.to_string();
+        let answer = tokio::task::spawn_blocking(move || {
+            read_response(
+                agent
+                    .post(&uri)
+                    .header("Authorization", format!("OAuth {token}"))
+                    .header("offset", "0")
+                    .header("file_size", size.to_string())
+                    .send(file),
+            )
+        })
+        .await
+        .map_err(|_| AppError::Instagram("envio do vídeo interrompido".into()))??;
+        if answer["success"].as_bool() == Some(false) {
+            let message = answer["message"].as_str().unwrap_or("sem detalhe");
+            return Err(AppError::Instagram(format!(
+                "a Meta recusou o vídeo: {message}"
+            )));
+        }
+        tracing::info!(bytes = size, "vídeo enviado direto para a Meta");
+        Ok(())
+    }
+
     fn lock_user(&self) -> std::sync::MutexGuard<'_, Option<(String, String)>> {
         self.user_id.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -252,21 +315,60 @@ impl GraphInstagram {
                 }
                 with_caption(body, caption)
             }
-            ContainerRequest::CarouselVideo { url } => {
-                json!({ "media_type": "VIDEO", "video_url": url, "is_carousel_item": true })
-            }
-            ContainerRequest::Reel { url, caption } => {
-                with_caption(json!({ "media_type": "REELS", "video_url": url }), caption)
-            }
-            ContainerRequest::Story { url, video } => {
-                let field = if *video { "video_url" } else { "image_url" };
-                json!({ "media_type": "STORIES", field: url })
+            ContainerRequest::CarouselVideo { source } => with_video(
+                json!({ "media_type": "VIDEO", "is_carousel_item": true }),
+                source,
+            ),
+            ContainerRequest::Reel { source, caption } => with_caption(
+                with_video(json!({ "media_type": "REELS" }), source),
+                caption,
+            ),
+            ContainerRequest::Story { source, video } => {
+                let body = json!({ "media_type": "STORIES" });
+                match (video, source) {
+                    (true, _) => with_video(body, source),
+                    (false, Source::Url(url)) => with_field(body, "image_url", url),
+                    (false, Source::File(path)) => {
+                        with_field(body, "image_url", &path.display().to_string())
+                    }
+                }
             }
             ContainerRequest::Carousel { children, caption } => with_caption(
                 json!({ "media_type": "CAROUSEL", "children": children.join(",") }),
                 caption,
             ),
         }
+    }
+}
+
+/// Vídeo por URL, ou envio do arquivo direto à Meta (`upload_type=resumable`).
+fn with_video(body: Value, source: &Source) -> Value {
+    match source {
+        Source::Url(url) => with_field(body, "video_url", url),
+        Source::File(_) => with_field(body, "upload_type", "resumable"),
+    }
+}
+
+fn with_field(mut body: Value, field: &str, value: &str) -> Value {
+    body[field] = json!(value);
+    body
+}
+
+/// Arquivo a enviar depois de criar o contêiner (vídeo local).
+fn upload_file(request: &ContainerRequest) -> Option<&PathBuf> {
+    match request {
+        ContainerRequest::CarouselVideo {
+            source: Source::File(path),
+        }
+        | ContainerRequest::Reel {
+            source: Source::File(path),
+            ..
+        }
+        | ContainerRequest::Story {
+            source: Source::File(path),
+            video: true,
+        } => Some(path),
+        _ => None,
     }
 }
 
@@ -374,8 +476,13 @@ impl InstagramPort for GraphInstagram {
                 Some(Self::container_body(request)),
             )
             .await?;
-        text_of(&created["id"])
-            .ok_or_else(|| AppError::Instagram("a API não devolveu o id do contêiner".into()))
+        let id = text_of(&created["id"])
+            .ok_or_else(|| AppError::Instagram("a API não devolveu o id do contêiner".into()))?;
+        if let Some(path) = upload_file(request) {
+            let uri = created["uri"].as_str().unwrap_or_default().to_string();
+            self.upload(&uri, path).await?;
+        }
+        Ok(id)
     }
 
     async fn container_state(&self, id: &str) -> Result<ContainerState, AppError> {
@@ -562,8 +669,10 @@ mod tests {
             )
             .route(
                 "/v24.0/1784/media",
-                post(|State(seen): State<Seen>, Json(body): Json<Value>| async move {
+                post(|State(seen): State<Seen>, headers: HeaderMap, Json(body): Json<Value>| async move {
                     let bad = body["image_url"].as_str().is_some_and(|u| u.contains("bad"));
+                    let resumable = body["upload_type"] == "resumable";
+                    let elsewhere = body["caption"] == "fora";
                     seen.lock().unwrap().push(body);
                     if bad {
                         return (
@@ -571,7 +680,29 @@ mod tests {
                             Json(json!({"error": {"message": "x", "error_user_msg": "Formato de mídia não suportado", "code": 9004}})),
                         );
                     }
+                    if resumable {
+                        let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or_default();
+                        let uri = if elsewhere {
+                            "https://outro.example/upload/C9".to_string()
+                        } else {
+                            format!("http://{host}/rupload/C9")
+                        };
+                        return (StatusCode::OK, Json(json!({"id": "C9", "uri": uri})));
+                    }
                     (StatusCode::OK, Json(json!({"id": "C9"})))
+                }),
+            )
+            .route(
+                "/rupload/{id}",
+                post(|State(seen): State<Seen>, headers: HeaderMap, body: axum::body::Bytes| async move {
+                    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+                    seen.lock().unwrap().push(json!({
+                        "auth": header("authorization"),
+                        "offset": header("offset"),
+                        "file_size": header("file_size"),
+                        "bytes": body.len(),
+                    }));
+                    Json(json!({"success": body.len() > 3, "message": "vídeo curto demais"}))
                 }),
             )
             .route(
@@ -813,33 +944,109 @@ mod tests {
         assert_eq!(real.facebook_base, FACEBOOK_BASE);
     }
 
+    #[tokio::test]
+    async fn local_videos_are_uploaded_straight_to_meta() {
+        let (base, seen) = fake_graph().await;
+        let path = token_path("upload", Some("T1"));
+        let video = path.with_file_name("clipe.mp4");
+        fs::write(&video, b"video-bytes").unwrap();
+        let ig = GraphInstagram::with_base(path, base);
+        let reel = ContainerRequest::Reel {
+            source: Source::File(video.clone()),
+            caption: Some("oi".into()),
+        };
+        assert_eq!(ig.create_container(&reel).await.unwrap(), "C9");
+        {
+            let bodies = seen.lock().unwrap();
+            assert_eq!(
+                bodies[0],
+                json!({"media_type": "REELS", "upload_type": "resumable", "caption": "oi"})
+            );
+            assert_eq!(
+                bodies[1],
+                json!({"auth": "OAuth T1", "offset": "0", "file_size": "11", "bytes": 11})
+            );
+        }
+
+        // A Meta recusou o arquivo.
+        fs::write(&video, b"abc").unwrap();
+        let error = ig.create_container(&reel).await.unwrap_err().to_string();
+        assert!(error.contains("vídeo curto demais"), "{error}");
+
+        // Endereço de upload fora da Meta: o token não vai.
+        let elsewhere = ContainerRequest::Reel {
+            source: Source::File(video.clone()),
+            caption: Some("fora".into()),
+        };
+        let uploads = |seen: &Seen| {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|b| b.get("auth").is_some())
+                .count()
+        };
+        let before = uploads(&seen);
+        let error = ig
+            .create_container(&elsewhere)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("endereço de upload"), "{error}");
+        assert_eq!(uploads(&seen), before);
+
+        // Arquivo sumiu.
+        fs::remove_file(&video).unwrap();
+        let error = ig.create_container(&reel).await.unwrap_err().to_string();
+        assert!(error.contains("não foi possível abrir"), "{error}");
+    }
+
     #[test]
     fn container_bodies_follow_the_graph_api() {
         let body = GraphInstagram::container_body;
+        let url = || Source::Url("u".into());
+        let file = || Source::File(PathBuf::from("/v.mp4"));
         assert_eq!(
-            body(&ContainerRequest::CarouselVideo { url: "u".into() }),
+            body(&ContainerRequest::CarouselVideo { source: url() }),
             json!({"media_type": "VIDEO", "video_url": "u", "is_carousel_item": true})
         );
         assert_eq!(
+            body(&ContainerRequest::CarouselVideo { source: file() }),
+            json!({"media_type": "VIDEO", "upload_type": "resumable", "is_carousel_item": true})
+        );
+        assert_eq!(
             body(&ContainerRequest::Reel {
-                url: "u".into(),
+                source: url(),
                 caption: None
             }),
             json!({"media_type": "REELS", "video_url": "u"})
         );
         assert_eq!(
             body(&ContainerRequest::Story {
-                url: "u".into(),
+                source: url(),
                 video: false
             }),
             json!({"media_type": "STORIES", "image_url": "u"})
         );
         assert_eq!(
             body(&ContainerRequest::Story {
-                url: "u".into(),
+                source: url(),
                 video: true
             }),
             json!({"media_type": "STORIES", "video_url": "u"})
+        );
+        assert_eq!(
+            body(&ContainerRequest::Story {
+                source: file(),
+                video: true
+            }),
+            json!({"media_type": "STORIES", "upload_type": "resumable"})
+        );
+        assert!(
+            upload_file(&ContainerRequest::Story {
+                source: file(),
+                video: false
+            })
+            .is_none()
         );
         assert_eq!(
             body(&ContainerRequest::Carousel {

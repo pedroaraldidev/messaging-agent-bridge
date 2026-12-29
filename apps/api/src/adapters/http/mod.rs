@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::{Query, Request, State};
 use axum::http::{StatusCode, header::AUTHORIZATION, header::CONTENT_TYPE};
@@ -35,6 +36,7 @@ use crate::domain::message::{Content, IncomingMessage, Media, MediaKind};
 use crate::domain::session::SessionState;
 use crate::infra::config::Config;
 use crate::infra::instagram::GraphInstagram;
+use crate::infra::instagram::media_host::TunnelMediaHost;
 use crate::infra::instagram::store::JsonPostStore;
 use crate::infra::webhook::HttpWebhook;
 use crate::infra::whatsapp::{WhatsAppRustSession, unix_now};
@@ -165,11 +167,19 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         Some(token_file) => {
             let graph = Arc::new(GraphInstagram::new(token_file.clone()));
             let store = JsonPostStore::new(token_file.with_file_name("instagram-posts.json"));
-            let posts = Arc::new(InstagramPostsUseCase::new(
-                Arc::clone(&graph),
-                store,
-                std::time::Duration::from_secs(5),
-            ));
+            let mut posts =
+                InstagramPostsUseCase::new(Arc::clone(&graph), store, Duration::from_secs(5));
+            let tunnels = &config.instagram_media_tunnels;
+            if tunnels.is_empty() {
+                tracing::info!("fotos locais desligadas: só URLs https:// no Instagram");
+            } else {
+                let data_dir = token_file.parent().unwrap_or(Path::new("."));
+                let host = TunnelMediaHost::start(data_dir, tunnels.clone()).await?;
+                let names: Vec<&str> = tunnels.iter().map(|t| t.name()).collect();
+                tracing::info!(tunnels = %names.join(","), "fotos locais entregues por link público temporário");
+                posts = posts.with_media_host(host);
+            }
+            let posts = Arc::new(posts);
             tracing::info!(
                 token = posts.configured(),
                 "canal Instagram ligado (publicar e agendar)"

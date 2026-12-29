@@ -16,7 +16,7 @@ O painel "Messaging Agent Bridge" mostra se o bridge está rodando e o estado do
 - **Token do webhook:** opcional, guardado nos segredos do plugin. Vale para todas as rotas.
 - Botões para iniciar e parar o bridge.
 - **Canais:** o estado de cada canal ligado (de `GET /channels`).
-- **Instagram:** liga o canal, salva o token (e o ID da conta, para token `EAA…`) e lista os posts com o estado, o erro ou o link, com botões para publicar já, tentar de novo e cancelar. Quem cria os posts é a IA, pela API local (`POST /instagram/posts`, ver o README do repositório); o painel não tem formulário de post.
+- **Instagram:** liga o canal, salva o token (e o ID da conta, para token `EAA…`) e lista os posts com o estado, o erro ou o link, com botões para publicar já, tentar de novo e cancelar. Quem cria os posts é a IA, pela API local (`POST /instagram/posts`, ver o README do repositório); o painel não tem formulário de post. A IA pode mandar a mídia como URL `https://` ou como caminho de arquivo nesta máquina; o bridge entrega o arquivo sozinho (vídeo direto para a Meta, foto por um túnel temporário sem cadastro).
 
 O painel tem um guia de como copiar a URL do webhook do bot no Orca e outro de como gerar o token do Instagram.
 

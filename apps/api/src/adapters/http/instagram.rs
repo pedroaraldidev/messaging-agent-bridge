@@ -108,6 +108,34 @@ fn media(kind: PostKind, input: Vec<MediaInput>) -> Vec<MediaItem> {
         .collect()
 }
 
+/// Confere os arquivos locais antes de agendar: existem, e foto é JPEG (o Instagram só aceita
+/// JPEG). URLs passam direto.
+fn checked(media: Vec<MediaItem>) -> Result<Vec<MediaItem>, ApiError> {
+    for item in &media {
+        let Some(path) = item.local_path().filter(|p| p.is_absolute()) else {
+            continue;
+        };
+        let bad = |message: String| ApiError::new(StatusCode::BAD_REQUEST, message);
+        if !path.is_file() {
+            return Err(bad(format!("arquivo não encontrado: {}", path.display())));
+        }
+        if !item.video {
+            let mut head = [0u8; 3];
+            let jpeg = std::fs::File::open(path)
+                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+                .is_ok()
+                && head == [0xFF, 0xD8, 0xFF];
+            if !jpeg {
+                return Err(bad(format!(
+                    "a foto precisa ser JPEG (o Instagram só aceita JPEG): {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(media)
+}
+
 fn looks_like_video(url: &str) -> bool {
     let path = url
         .split(['?', '#'])
@@ -192,7 +220,7 @@ async fn create(
     let posts = posts(&state)?;
     let new = NewPost {
         kind: body.kind,
-        media: media(body.kind, body.media),
+        media: checked(media(body.kind, body.media))?,
         caption: body.caption,
         scheduled_at: time(body.scheduled_at)?,
     };
@@ -211,7 +239,7 @@ async fn update(
     let kind = posts.get(&id).map_err(post_error)?.kind;
     let changes = PostChanges {
         caption: body.caption,
-        media: body.media.map(|m| media(kind, m)),
+        media: body.media.map(|m| checked(media(kind, m))).transpose()?,
         scheduled_at: time(body.scheduled_at)?,
     };
     posts
@@ -270,6 +298,48 @@ mod tests {
         assert!(items[2].video);
         let reel = media(PostKind::Reel, vec![MediaInput::Url("https://x/v".into())]);
         assert!(reel[0].video);
+    }
+
+    #[test]
+    fn local_files_must_exist_and_photos_must_be_jpeg() {
+        let dir = std::env::temp_dir().join(format!("ig-checked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jpeg = dir.join("a.jpg");
+        std::fs::write(&jpeg, b"\xFF\xD8\xFF\xE0resto").unwrap();
+        let png = dir.join("b.png");
+        std::fs::write(&png, b"\x89PNG").unwrap();
+        let item = |path: &std::path::Path, video: bool| MediaItem {
+            url: path.to_string_lossy().into_owned(),
+            video,
+        };
+
+        assert!(checked(vec![item(&jpeg, false), item(&png, true)]).is_ok());
+        assert!(
+            checked(vec![MediaItem {
+                url: "https://x/a.gif".into(),
+                video: false
+            }])
+            .is_ok()
+        );
+        let error = checked(vec![item(&png, false)]).err().unwrap();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert!(error.message.contains("JPEG"), "{}", error.message);
+        let error = checked(vec![item(&dir.join("sumiu.jpg"), false)])
+            .err()
+            .unwrap();
+        assert!(
+            error.message.contains("não encontrado"),
+            "{}",
+            error.message
+        );
+        // Caminho relativo fica para a validação do post, com a mensagem dela.
+        assert!(
+            checked(vec![MediaItem {
+                url: "a.jpg".into(),
+                video: false
+            }])
+            .is_ok()
+        );
     }
 
     #[test]

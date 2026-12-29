@@ -5,16 +5,17 @@
 //! API do Instagram não agenda sozinha.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::Notify;
 
-use crate::application::ports::{InstagramPort, PostRepository};
+use crate::application::ports::{InstagramPort, MediaShare, PostRepository, PublicMediaPort};
 use crate::domain::instagram::{
     ContainerRequest, ContainerState, InstagramAccount, MediaItem, Post, PostKind, PostStatus,
-    validate,
+    Source, validate,
 };
 
 /// De quanto em quanto tempo o agendador olha a fila, se nada o acordar antes.
@@ -86,6 +87,8 @@ pub struct InstagramPostsUseCase<P: InstagramPort, R: PostRepository> {
     /// Uma rodada de publicação por vez.
     running: tokio::sync::Mutex<()>,
     seq: AtomicU64,
+    /// Entrega fotos locais numa URL pública na hora de publicar. Sem ele, foto local falha.
+    media_host: Option<Arc<dyn PublicMediaPort>>,
 }
 
 impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
@@ -113,7 +116,14 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
             wake: Notify::new(),
             running: tokio::sync::Mutex::new(()),
             seq: AtomicU64::new(0),
+            media_host: None,
         }
+    }
+
+    /// Liga a entrega de fotos locais (arquivo desta máquina) por URL pública temporária.
+    pub fn with_media_host(mut self, host: Arc<dyn PublicMediaPort>) -> Self {
+        self.media_host = Some(host);
+        self
     }
 
     pub fn configured(&self) -> bool {
@@ -293,19 +303,25 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
 
     async fn publish(&self, post: &Post) -> Result<(String, Option<String>), String> {
         let caption = (!post.caption.is_empty()).then(|| post.caption.clone());
+        // Fotos locais precisam de URL pública; o acesso fica aberto até o fim desta publicação.
+        let share = self.share_local_photos(post).await?;
         let first = &post.media[0];
         let request = match post.kind {
             PostKind::Image => ContainerRequest::Image {
-                url: first.url.clone(),
+                url: photo_url(first, share.as_ref())?,
                 caption,
                 carousel_item: false,
             },
             PostKind::Reel => ContainerRequest::Reel {
-                url: first.url.clone(),
+                source: video_source(first),
                 caption,
             },
             PostKind::Story => ContainerRequest::Story {
-                url: first.url.clone(),
+                source: if first.video {
+                    video_source(first)
+                } else {
+                    Source::Url(photo_url(first, share.as_ref())?)
+                },
                 video: first.video,
             },
             PostKind::Carousel => {
@@ -313,11 +329,11 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
                 for item in &post.media {
                     let child = if item.video {
                         ContainerRequest::CarouselVideo {
-                            url: item.url.clone(),
+                            source: video_source(item),
                         }
                     } else {
                         ContainerRequest::Image {
-                            url: item.url.clone(),
+                            url: photo_url(item, share.as_ref())?,
                             caption: None,
                             carousel_item: true,
                         }
@@ -336,9 +352,30 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
             .publish(&container)
             .await
             .map_err(|e| e.to_string())?;
+        drop(share);
         // Sem o link, o post já saiu: não é falha.
         let permalink = self.api.permalink(&media_id).await.ok().flatten();
         Ok((media_id, permalink))
+    }
+
+    /// Abre o acesso público às fotos locais do post. `None` quando todas são URLs.
+    async fn share_local_photos(&self, post: &Post) -> Result<Option<MediaShare>, String> {
+        let files: Vec<PathBuf> = post
+            .media
+            .iter()
+            .filter(|item| !item.video)
+            .filter_map(|item| item.local_path().map(Path::to_path_buf))
+            .collect();
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let host = self.media_host.as_ref().ok_or(
+            "foto local precisa de URL pública, e a entrega de arquivos locais está desligada",
+        )?;
+        host.share(&files)
+            .await
+            .map(Some)
+            .map_err(|e| e.to_string())
     }
 
     async fn container(&self, request: &ContainerRequest) -> Result<String, String> {
@@ -421,6 +458,25 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Post>> {
         self.posts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// URL de uma foto: a própria, ou o link público do arquivo local.
+fn photo_url(item: &MediaItem, share: Option<&MediaShare>) -> Result<String, String> {
+    match item.local_path() {
+        None => Ok(item.url.clone()),
+        Some(path) => share
+            .and_then(|s| s.url_for(path))
+            .map(str::to_string)
+            .ok_or_else(|| format!("sem link público para {}", path.display())),
+    }
+}
+
+/// Vídeo local vai direto para a Meta; vídeo com URL, pela URL.
+fn video_source(item: &MediaItem) -> Source {
+    match item.local_path() {
+        Some(path) => Source::File(path.to_path_buf()),
+        None => Source::Url(item.url.clone()),
     }
 }
 
@@ -876,6 +932,153 @@ mod tests {
         // O post recusado não fica na fila.
         assert_eq!(posts.run_due(1).await, 0);
         assert_eq!(posts.list().len(), 1);
+    }
+
+    /// Host de mídia falso: devolve `https://tunel/<nome>` e conta quantos acessos ficaram abertos.
+    struct FakeHost {
+        open: Arc<std::sync::atomic::AtomicUsize>,
+        fail: bool,
+    }
+
+    struct Closer(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for Closer {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl PublicMediaPort for FakeHost {
+        async fn share(&self, files: &[PathBuf]) -> Result<MediaShare, AppError> {
+            if self.fail {
+                return Err(AppError::Instagram("nenhum túnel abriu".into()));
+            }
+            self.open.fetch_add(1, Ordering::SeqCst);
+            let urls = files
+                .iter()
+                .map(|f| {
+                    let name = f.file_name().unwrap().to_string_lossy();
+                    (f.clone(), format!("https://tunel/{name}"))
+                })
+                .collect();
+            Ok(MediaShare::new(
+                urls,
+                Box::new(Closer(Arc::clone(&self.open))),
+            ))
+        }
+    }
+
+    fn local(name: &str, video: bool) -> MediaItem {
+        MediaItem {
+            url: std::env::temp_dir()
+                .join(name)
+                .to_string_lossy()
+                .into_owned(),
+            video,
+        }
+    }
+
+    #[tokio::test]
+    async fn local_photos_use_a_temporary_public_link_and_local_videos_go_as_files() {
+        let api = Arc::new(FakeApi::default());
+        let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let posts = InstagramPostsUseCase::new(
+            Arc::clone(&api),
+            Arc::new(MemoryRepo::default()),
+            Duration::ZERO,
+        )
+        .with_media_host(Arc::new(FakeHost {
+            open: Arc::clone(&open),
+            fail: false,
+        }));
+        posts
+            .create(
+                NewPost {
+                    kind: PostKind::Carousel,
+                    media: vec![local("arte.jpg", false), local("clipe.mp4", true)],
+                    caption: "oi".into(),
+                    scheduled_at: None,
+                },
+                1,
+            )
+            .unwrap();
+        posts
+            .create(
+                NewPost {
+                    kind: PostKind::Story,
+                    media: vec![local("story.jpg", false)],
+                    caption: String::new(),
+                    scheduled_at: None,
+                },
+                1,
+            )
+            .unwrap();
+        assert_eq!(posts.run_due(1).await, 2);
+        let calls = api.calls.lock().unwrap();
+        assert!(
+            calls[0].contains("url: \"https://tunel/arte.jpg\""),
+            "{calls:?}"
+        );
+        assert!(calls[1].contains("source: File("), "{calls:?}");
+        assert!(calls[1].contains("clipe.mp4"), "{calls:?}");
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains("Url(\"https://tunel/story.jpg\")")),
+            "{calls:?}"
+        );
+        // O acesso público fecha ao fim de cada publicação.
+        assert_eq!(open.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn local_photo_fails_clearly_without_a_media_host_or_tunnel() {
+        let (_api, _repo, posts) = setup(FakeApi::default());
+        let post = posts
+            .create(
+                NewPost {
+                    kind: PostKind::Image,
+                    media: vec![local("arte.jpg", false)],
+                    caption: String::new(),
+                    scheduled_at: None,
+                },
+                1,
+            )
+            .unwrap();
+        posts.run_due(1).await;
+        assert!(matches!(
+            posts.get(&post.id).unwrap().status,
+            PostStatus::Failed { error } if error.contains("arquivos locais está desligada")
+        ));
+
+        let posts = InstagramPostsUseCase::new(
+            Arc::new(FakeApi::default()),
+            Arc::new(MemoryRepo::default()),
+            Duration::ZERO,
+        )
+        .with_media_host(Arc::new(FakeHost {
+            open: Arc::default(),
+            fail: true,
+        }));
+        let post = posts
+            .create(
+                NewPost {
+                    kind: PostKind::Image,
+                    media: vec![local("arte.jpg", false)],
+                    caption: String::new(),
+                    scheduled_at: None,
+                },
+                1,
+            )
+            .unwrap();
+        posts.run_due(1).await;
+        assert!(matches!(
+            posts.get(&post.id).unwrap().status,
+            PostStatus::Failed { error } if error.contains("nenhum túnel abriu")
+        ));
+        let share = MediaShare::new(Vec::new(), Box::new(()));
+        assert!(photo_url(&local("x.jpg", false), Some(&share)).is_err());
     }
 
     #[tokio::test]

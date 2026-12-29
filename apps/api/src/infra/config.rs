@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::application::error::AppError;
 use crate::application::use_cases::send_pacer::PacerConfig;
 use crate::domain::chat::phone_digits;
+use crate::infra::instagram::media_host::Tunnel;
 
 const DEFAULT_SESSION_DB: &str = "data/whatsapp-session.db";
 /// Só localhost por padrão: quem alcança a API pode mandar mensagens pelo número.
@@ -50,6 +51,9 @@ pub struct Config {
     /// Arquivo com o token do Instagram (`INSTAGRAM_TOKEN_FILE`). Presente: o canal do Instagram
     /// fica ligado; o arquivo pode ainda não existir (aí o canal aparece sem configurar).
     pub instagram_token_file: Option<PathBuf>,
+    /// Túneis para entregar fotos locais ao Instagram (`INSTAGRAM_MEDIA_TUNNELS`, padrão
+    /// `cloudflared,pinggy`; `off` desliga e aí só valem URLs `https://`).
+    pub instagram_media_tunnels: Vec<Tunnel>,
 }
 
 /// Um bot e quem ele atende. `anyone` vem de `"*"` na lista de números.
@@ -103,6 +107,10 @@ impl Config {
         config.mark_read_on_reply =
             non_empty_var("MARK_READ_ON_REPLY").is_none_or(|value| !is_off(&value));
         config.instagram_token_file = non_empty_var("INSTAGRAM_TOKEN_FILE").map(PathBuf::from);
+        if let Ok(list) = std::env::var("INSTAGRAM_MEDIA_TUNNELS") {
+            config.instagram_media_tunnels = Tunnel::parse_list(&list)
+                .map_err(|e| AppError::Config(format!("INSTAGRAM_MEDIA_TUNNELS: {e}")))?;
+        }
         Ok(config)
     }
 
@@ -133,6 +141,7 @@ impl Config {
             knowledge_dir: None,
             mark_read_on_reply: true,
             instagram_token_file: None,
+            instagram_media_tunnels: vec![Tunnel::Cloudflared, Tunnel::Pinggy],
         })
     }
 }
@@ -255,6 +264,10 @@ mod tests {
     fn webhook_is_off_and_nothing_is_allowed_by_default() {
         let config = Config::parse(None).unwrap();
         assert_eq!(config.instagram_token_file, None);
+        assert_eq!(
+            config.instagram_media_tunnels,
+            vec![Tunnel::Cloudflared, Tunnel::Pinggy]
+        );
         assert_eq!(config.webhook_url, None);
         assert!(config.allowed_numbers.is_empty());
     }

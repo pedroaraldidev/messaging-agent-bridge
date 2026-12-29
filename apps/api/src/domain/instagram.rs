@@ -1,5 +1,7 @@
 //! Publicações do Instagram: tipos de post, as regras da Meta para cada um e o estado do post.
 
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 /// Limites da API de publicação do Instagram.
@@ -22,12 +24,28 @@ pub enum PostKind {
     Story,
 }
 
-/// Uma mídia do post, numa URL pública que o Instagram baixa na hora de publicar.
+/// Uma mídia do post: uma URL pública `https://` que o Instagram baixa na hora de publicar, ou o
+/// caminho completo de um arquivo nesta máquina (o bridge entrega o arquivo na hora).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaItem {
     pub url: String,
     #[serde(default)]
     pub video: bool,
+}
+
+impl MediaItem {
+    /// Caminho do arquivo nesta máquina, quando a mídia não é uma URL.
+    pub fn local_path(&self) -> Option<&Path> {
+        let url = self.url.as_str();
+        (!url.starts_with("https://") && !url.starts_with("http://")).then(|| Path::new(url))
+    }
+}
+
+/// De onde o Instagram pega um vídeo: de uma URL pública ou de um arquivo enviado direto à Meta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    Url(String),
+    File(PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,17 +113,13 @@ pub enum ContainerRequest {
         carousel_item: bool,
     },
     /// Vídeo dentro de um carrossel.
-    CarouselVideo {
-        url: String,
-    },
+    CarouselVideo { source: Source },
     Reel {
-        url: String,
+        source: Source,
         caption: Option<String>,
     },
-    Story {
-        url: String,
-        video: bool,
-    },
+    /// Story com foto (sempre por URL) ou vídeo.
+    Story { source: Source, video: bool },
     Carousel {
         children: Vec<String>,
         caption: Option<String>,
@@ -127,9 +141,12 @@ pub fn validate(kind: PostKind, media: &[MediaItem], caption: &str) -> Result<()
     if media.is_empty() {
         return Err("informe pelo menos uma mídia".into());
     }
-    if let Some(item) = media.iter().find(|m| !m.url.starts_with("https://")) {
+    if let Some(item) = media
+        .iter()
+        .find(|m| !m.url.starts_with("https://") && !m.local_path().is_some_and(Path::is_absolute))
+    {
         return Err(format!(
-            "a mídia precisa estar numa URL pública https:// (recebi {})",
+            "a mídia precisa ser uma URL pública https:// ou o caminho completo de um arquivo nesta máquina (recebi {})",
             short(&item.url)
         ));
     }
@@ -346,9 +363,15 @@ mod tests {
     }
 
     #[test]
-    fn media_must_be_public_https() {
-        let error = validate(PostKind::Image, &[photo("C:\\fotos\\a.jpg")], "").unwrap_err();
-        assert!(error.contains("https://"), "{error}");
+    fn media_is_a_public_https_url_or_a_full_local_path() {
+        let local = std::env::temp_dir().join("a.jpg");
+        let local = local.to_string_lossy();
+        assert!(validate(PostKind::Image, &[photo(&local)], "").is_ok());
+        assert_eq!(photo(&local).local_path(), Some(Path::new(&*local)));
+        assert_eq!(photo("https://x/a.jpg").local_path(), None);
+        let error = validate(PostKind::Image, &[photo("fotos/a.jpg")], "").unwrap_err();
+        assert!(error.contains("caminho completo"), "{error}");
+        assert!(validate(PostKind::Image, &[photo("http://x/a.jpg")], "").is_err());
         let long = format!("http://{}", "a".repeat(100));
         assert!(
             validate(PostKind::Image, &[photo(&long)], "")
