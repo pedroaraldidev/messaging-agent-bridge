@@ -18,12 +18,14 @@ use tokio::sync::broadcast;
 use crate::adapters::connection::wait_until_connected;
 use crate::application::error::AppError;
 use crate::application::use_cases::connect_session::ConnectSessionUseCase;
+use crate::application::use_cases::forward_to_webhook::ForwardToWebhookUseCase;
 use crate::application::use_cases::get_session_status::GetSessionStatusUseCase;
 use crate::application::use_cases::receive_messages::ReceiveMessagesUseCase;
 use crate::application::use_cases::send_text::SendTextUseCase;
 use crate::domain::message::{Content, IncomingMessage, Media, MediaKind};
 use crate::domain::session::SessionState;
 use crate::infra::config::Config;
+use crate::infra::webhook::HttpWebhook;
 use crate::infra::whatsapp::WhatsAppRustSession;
 
 /// Quantas mensagens recentes ficam na memória para os agentes lerem.
@@ -52,11 +54,24 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
 
     // Assina antes de conectar, para não perder mensagens que chegam logo na conexão.
     let incoming = receive.execute();
+    let to_webhook = receive.execute();
     connect.execute().await?;
     wait_until_connected(&status).await?;
 
     let inbox = Arc::new(Mutex::new(VecDeque::with_capacity(INBOX_CAPACITY)));
     tokio::spawn(collect(incoming, Arc::clone(&inbox)));
+
+    if let Some(url) = config.webhook_url.clone() {
+        if config.allowed_numbers.is_empty() {
+            tracing::warn!(
+                "WEBHOOK_URL definido sem ALLOWED_NUMBERS: nenhuma mensagem vai ao webhook"
+            );
+        }
+        let webhook = Arc::new(HttpWebhook::new(url, config.webhook_token.clone()));
+        let forward = ForwardToWebhookUseCase::new(webhook, config.allowed_numbers.clone());
+        tokio::spawn(forward.run(to_webhook));
+        tracing::info!("mensagens permitidas são enviadas ao webhook");
+    }
 
     let state = AppState {
         status: Arc::new(status),
