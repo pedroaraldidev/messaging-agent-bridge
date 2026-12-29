@@ -38,8 +38,8 @@ mod tests {
             Ok(self.0.clone())
         }
 
-        async fn send_text(&self, _chat: &str, _text: &str) -> Result<(), AppError> {
-            Ok(())
+        async fn send_text(&self, _chat: &str, _text: &str) -> Result<String, AppError> {
+            Ok("ID1".into())
         }
 
         fn incoming(

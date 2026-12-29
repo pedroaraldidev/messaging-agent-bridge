@@ -249,8 +249,8 @@ mod tests {
             broadcast::channel(1).1
         }
 
-        async fn send_text(&self, _chat: &str, _text: &str) -> Result<(), AppError> {
-            Ok(())
+        async fn send_text(&self, _chat: &str, _text: &str) -> Result<String, AppError> {
+            Ok("ID1".into())
         }
 
         async fn mark_read(

@@ -13,7 +13,7 @@ impl<P: WhatsAppSessionPort> SendTextUseCase<P> {
         Self { session }
     }
 
-    pub async fn execute(&self, chat: &str, text: &str) -> Result<(), AppError> {
+    pub async fn execute(&self, chat: &str, text: &str) -> Result<String, AppError> {
         if text.trim().is_empty() {
             return Err(AppError::Whatsapp("mensagem vazia".into()));
         }
@@ -57,8 +57,8 @@ mod tests {
             broadcast::channel(1).1
         }
 
-        async fn send_text(&self, _chat: &str, _text: &str) -> Result<(), AppError> {
-            Ok(())
+        async fn send_text(&self, _chat: &str, _text: &str) -> Result<String, AppError> {
+            Ok("ID1".into())
         }
     }
 

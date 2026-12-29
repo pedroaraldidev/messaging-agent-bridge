@@ -230,7 +230,7 @@ impl Connector {
         }
 
         match session.send_text(chat, text).await {
-            Ok(()) => protocol::result(id, json!({})),
+            Ok(_) => protocol::result(id, json!({})),
             Err(e) => {
                 tracing::warn!("envio falhou: {e}");
                 protocol::error(id, protocol::ERR_FAILED, "failed", "envio falhou")

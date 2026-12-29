@@ -15,16 +15,19 @@ use whatsapp_rust::wacore::store::device::default_history_sync_config;
 use whatsapp_rust::wacore::types::events::{Event, EventKind};
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
-use whatsapp_rust::{AppStateResyncMode, Jid, SendRequest, UploadOptions, WAPatchName};
+use whatsapp_rust::{
+    AppStateResyncMode, EditOptions, Jid, RevokeType, SendRequest, UploadOptions, WAPatchName,
+};
 
 use crate::application::error::AppError;
 use crate::application::ports::WhatsAppSessionPort;
 use crate::domain::chat::phone_digits;
 use crate::domain::contact::Contact;
-use crate::domain::message::{Content, IncomingMessage, OutgoingImage};
+use crate::domain::message::{Content, IncomingMessage, OutgoingImage, SentKind, SentMessage};
 use crate::domain::session::{SessionSnapshot, SessionState};
 use crate::infra::contacts::ContactBook;
 use crate::infra::knowledge::{KnowledgeEntry, KnowledgeStore, Source};
+use crate::infra::sent_log::SentLog;
 
 /// Aparece no celular como "Chrome (Windows)".
 const DEVICE_OS: &str = "Windows";
@@ -45,6 +48,8 @@ pub struct WhatsAppRustSession {
     knowledge: Option<Arc<KnowledgeStore>>,
     /// Nomes para a busca de contatos, em `contacts.json` ao lado da sessão.
     contacts: Arc<ContactBook>,
+    /// Mensagens enviadas pelo bridge, em `sent-messages.json` ao lado da sessão.
+    sent: Arc<SentLog>,
 }
 
 /// Dias de histórico pedidos na pareação com a base de conhecimento ligada (o WhatsApp corta no
@@ -55,6 +60,7 @@ impl WhatsAppRustSession {
     pub fn new(db_path: PathBuf) -> Self {
         let (incoming, _) = broadcast::channel(INCOMING_CAPACITY);
         let contacts = Arc::new(ContactBook::open(db_path.with_file_name("contacts.json")));
+        let sent = Arc::new(SentLog::open(db_path.with_file_name("sent-messages.json")));
         Self {
             media_dir: db_path.with_file_name("media"),
             db_path,
@@ -64,6 +70,7 @@ impl WhatsAppRustSession {
             incoming,
             knowledge: None,
             contacts,
+            sent,
         }
     }
 
@@ -397,6 +404,56 @@ impl WhatsAppRustSession {
             .clone()
             .ok_or_else(|| AppError::Whatsapp("sessão não conectada".into()))
     }
+
+    /// Envia, anota no registro de enviadas (para editar e apagar depois) e devolve o id.
+    async fn send_and_record(
+        &self,
+        client: &Client,
+        to: &Jid,
+        message: wa::Message,
+        kind: SentKind,
+    ) -> Result<String, AppError> {
+        let result = client
+            .send(SendRequest::new(to, message))
+            .await
+            .map_err(|e| AppError::Whatsapp(format!("enviar: {e}")))?;
+        let id = result.message_id.to_string();
+        self.sent
+            .record(&id, &to.to_non_ad().to_string(), unix_now(), kind);
+        Ok(id)
+    }
+
+    /// Formas da mesma conversa: numa privada, o JID com LID e com telefone, quando a sessão
+    /// conhece o mapeamento. Em grupo, só o próprio JID.
+    async fn aliases(&self, chat: &str) -> Result<Vec<String>, AppError> {
+        let jid = recipient(chat)?.to_non_ad();
+        let mut chats = vec![jid.to_string()];
+        if !(jid.server.is_lid_family() || jid.server.is_pn_family()) {
+            return Ok(chats);
+        }
+        let Ok(client) = self.connected_client() else {
+            return Ok(chats);
+        };
+        if let Ok(Some(entry)) = client.get_lid_pn_entry(&jid).await {
+            for alias in [
+                format!("{}@lid", entry.lid),
+                format!("{}@s.whatsapp.net", entry.phone_number),
+            ] {
+                if !chats.contains(&alias) {
+                    chats.push(alias);
+                }
+            }
+        }
+        Ok(chats)
+    }
+}
+
+/// Agora, em segundos Unix.
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn update(state: &Mutex<SessionSnapshot>, value: SessionState, pairing_code: Option<String>) {
@@ -617,7 +674,7 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         self.incoming.subscribe()
     }
 
-    async fn send_image(&self, chat: &str, image: OutgoingImage) -> Result<(), AppError> {
+    async fn send_image(&self, chat: &str, image: OutgoingImage) -> Result<String, AppError> {
         let client = self.connected_client()?;
         let to = recipient(chat)?;
         let upload = client
@@ -641,11 +698,8 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         }
         let mut message = wa::Message::default();
         message.image_message = picture.into();
-        client
-            .send(SendRequest::new(&to, message))
+        self.send_and_record(&client, &to, message, SentKind::Image)
             .await
-            .map_err(|e| AppError::Whatsapp(format!("enviar: {e}")))?;
-        Ok(())
     }
 
     async fn mark_read(
@@ -668,17 +722,54 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         Ok(self.contacts.search(query, limit))
     }
 
-    async fn send_text(&self, chat: &str, text: &str) -> Result<(), AppError> {
+    async fn send_text(&self, chat: &str, text: &str) -> Result<String, AppError> {
         let client = self.connected_client()?;
         let to = recipient(chat)?;
 
         let mut message = wa::Message::default();
         message.conversation = Some(text.to_string());
-        client
-            .send(SendRequest::new(&to, message))
+        self.send_and_record(&client, &to, message, SentKind::Text)
             .await
-            .map_err(|e| AppError::Whatsapp(format!("enviar: {e}")))?;
-        Ok(())
+    }
+
+    async fn find_sent(&self, chat: &str, id: &str) -> Result<Option<SentMessage>, AppError> {
+        let chats = self.aliases(chat).await?;
+        if let Some(found) = self.sent.find(&chats, id) {
+            return Ok(Some(found));
+        }
+        // Enviada antes do registro existir, ou pelo dono no celular: a base guarda a hora.
+        let Some(store) = &self.knowledge else {
+            return Ok(None);
+        };
+        Ok(store.find(&chats, id).map(|entry| SentMessage {
+            id: entry.id,
+            chat: entry.chat,
+            timestamp: entry.ts,
+            kind: SentKind::Unknown,
+            from_me: entry.from_me,
+        }))
+    }
+
+    async fn edit_text(&self, chat: &str, id: &str, text: &str) -> Result<String, AppError> {
+        let client = self.connected_client()?;
+        let to = recipient(chat)?.to_non_ad();
+        let mut message = wa::Message::default();
+        message.conversation = Some(text.to_string());
+        let result = client
+            .edit_message_raw(to, id, message, EditOptions::default())
+            .await
+            .map_err(|e| AppError::Whatsapp(format!("editar: {e}")))?;
+        Ok(result.message_id.to_string())
+    }
+
+    async fn revoke(&self, chat: &str, id: &str) -> Result<String, AppError> {
+        let client = self.connected_client()?;
+        let to = recipient(chat)?.to_non_ad();
+        let result = client
+            .revoke_message_raw(to, id, RevokeType::Sender)
+            .await
+            .map_err(|e| AppError::Whatsapp(format!("apagar para todos: {e}")))?;
+        Ok(result.message_id.to_string())
     }
 }
 

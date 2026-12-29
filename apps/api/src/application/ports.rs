@@ -3,7 +3,7 @@ use tokio::sync::broadcast;
 
 use crate::application::error::AppError;
 use crate::domain::contact::Contact;
-use crate::domain::message::{IncomingMessage, OutgoingImage};
+use crate::domain::message::{IncomingMessage, OutgoingImage, SentMessage};
 use crate::domain::session::SessionSnapshot;
 
 /// Porta para a sessão do WhatsApp. A implementação com whatsapp-rust fica em `infra`.
@@ -18,12 +18,29 @@ pub trait WhatsAppSessionPort: Send + Sync {
     /// Assina as mensagens recebidas a partir de agora.
     fn incoming(&self) -> broadcast::Receiver<IncomingMessage>;
 
-    /// Envia um texto para a conversa `chat` (o mesmo identificador que chega em `IncomingMessage`).
-    async fn send_text(&self, chat: &str, text: &str) -> Result<(), AppError>;
+    /// Envia um texto para a conversa `chat` (o mesmo identificador que chega em `IncomingMessage`). Devolve o id da
+    /// mensagem enviada.
+    async fn send_text(&self, chat: &str, text: &str) -> Result<String, AppError>;
 
-    /// Envia uma imagem (PNG ou JPEG) com legenda opcional.
-    async fn send_image(&self, _chat: &str, _image: OutgoingImage) -> Result<(), AppError> {
+    /// Envia uma imagem (PNG ou JPEG) com legenda opcional. Devolve o id da mensagem enviada.
+    async fn send_image(&self, _chat: &str, _image: OutgoingImage) -> Result<String, AppError> {
         Err(AppError::Whatsapp("envio de imagem não suportado".into()))
+    }
+
+    /// Procura uma mensagem com `id` na conversa `chat` (aceita `@lid` ou `@s.whatsapp.net` para o
+    /// mesmo contato) entre as enviadas pelo bridge e, com a base ligada, na base de conhecimento.
+    async fn find_sent(&self, _chat: &str, _id: &str) -> Result<Option<SentMessage>, AppError> {
+        Ok(None)
+    }
+
+    /// Troca o texto de uma mensagem enviada por este número. Devolve o id do aviso de edição.
+    async fn edit_text(&self, _chat: &str, _id: &str, _text: &str) -> Result<String, AppError> {
+        Err(AppError::Whatsapp("edição não suportada".into()))
+    }
+
+    /// Apaga para todos uma mensagem enviada por este número. Devolve o id do aviso.
+    async fn revoke(&self, _chat: &str, _id: &str) -> Result<String, AppError> {
+        Err(AppError::Whatsapp("apagar para todos não suportado".into()))
     }
 
     /// Manda a confirmação de leitura (tiques azuis) das mensagens `ids` da conversa `chat`.
