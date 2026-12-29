@@ -42,6 +42,9 @@ pub struct Config {
     pub send_pacing: PacerConfig,
     /// Pasta da base de conhecimento (`KNOWLEDGE_DIR`). Ausente: nada do histórico é gravado.
     pub knowledge_dir: Option<PathBuf>,
+    /// Marca como lidas as mensagens recebidas de uma conversa quando o bot responde nela
+    /// (`MARK_READ_ON_REPLY`, ligado por padrão; `0` ou `false` desliga).
+    pub mark_read_on_reply: bool,
     /// Rotas de webhook (`WEBHOOK_ROUTES`): cada bot com os seus números.
     pub webhook_routes: Vec<RouteConfig>,
 }
@@ -94,6 +97,8 @@ impl Config {
             jitter: Duration::from_secs(seconds_var("SEND_JITTER_SECS", DEFAULT_SEND_JITTER_SECS)?),
         };
         config.knowledge_dir = non_empty_var("KNOWLEDGE_DIR").map(PathBuf::from);
+        config.mark_read_on_reply =
+            non_empty_var("MARK_READ_ON_REPLY").is_none_or(|value| !is_off(&value));
         Ok(config)
     }
 
@@ -122,6 +127,7 @@ impl Config {
             },
             webhook_routes: Vec::new(),
             knowledge_dir: None,
+            mark_read_on_reply: true,
         })
     }
 }
@@ -182,6 +188,11 @@ pub fn parse_routes(json: &str) -> Result<Vec<RouteConfig>, AppError> {
 /// `1` ou `true` (sem diferenciar maiúsculas) liga uma opção booleana.
 fn is_on(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true")
+}
+
+/// `0` ou `false` (sem diferenciar maiúsculas) desliga uma opção que vem ligada.
+fn is_off(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false")
 }
 
 /// Lista separada por vírgula, com símbolos tirados de cada número (`+55 11 9...`).
@@ -250,6 +261,16 @@ mod tests {
         assert!(is_on("1"));
         assert!(!is_on("yes"));
         assert!(!is_on("0"));
+    }
+
+    #[test]
+    fn mark_read_on_reply_is_on_by_default_and_turned_off_by_0_or_false() {
+        assert!(Config::parse(None).unwrap().mark_read_on_reply);
+        assert!(is_off("false"));
+        assert!(is_off(" FALSE "));
+        assert!(is_off("0"));
+        assert!(!is_off("true"));
+        assert!(!is_off("no"));
     }
 
     #[test]

@@ -24,6 +24,9 @@ Escuta em `127.0.0.1:8080` por padrão. Exige `Authorization: Bearer <API_TOKEN>
 
 - `POST /messages/image` com `{"chat": "...", "path": "C:\\caminho\\foto.png", "caption": "opcional"}`: envia uma imagem PNG ou JPEG desta máquina, de até 16 MB. O tipo é conferido pelo conteúdo, não pela extensão. Segue a mesma pausa entre envios do texto. Erros de arquivo respondem 400 antes de entrar na fila
 - `GET /contacts?q=nome&limit=N`: busca contatos pelo nome, sem diferenciar maiúsculas nem acentos, exigindo todas as palavras de `q` (mínimo de 2 letras; `limit` padrão 20, máximo 100). Responde `[{"name","jid","phone","source"}]`, com `source` igual a `agenda` (nome salvo no celular) ou `pushname` (nome que a pessoa mostra no WhatsApp). Os nomes da agenda vêm primeiro. Use o `jid` como `chat` no envio
+- `POST /messages/read` com `{"chat": "...", "ids": ["opcional"], "sender": "opcional"}`: marca como lidas (tiques azuis) as mensagens recebidas da conversa, sem responder. Sem `ids`, marca todas as que chegaram com o bridge rodando e ainda não foram lidas; com `ids`, só essas (ids que o bridge não viu chegar também são aceitos; em grupo, informe em `sender` quem os mandou). `chat` pode vir como `@lid` ou `@s.whatsapp.net`: o mesmo contato é reconhecido pelos dois. Responde `{"status":"read","marked":N}`; 409 sem sessão conectada. Não passa pela pausa entre envios
+
+Com `MARK_READ_ON_REPLY` ligado (padrão), cada envio bem-sucedido por `POST /messages` ou `POST /messages/image` marca como lidas as mensagens pendentes daquela conversa. Uma falha ao marcar só vai para o log
 
 Mídia recebida é salva em `data/media/`.
 
@@ -42,6 +45,7 @@ Copie `apps/api/.env.example` e ajuste. Variáveis:
 - `ALLOWED_NUMBERS`: números separados por vírgula, com DDI e DDD. Só conversas privadas desses números vão ao webhook. Vazio: nada sai
 - `SEND_INTERVAL_SECS` (padrão `20`) e `SEND_JITTER_SECS` (padrão `20`): pausa mínima entre envios a números diferentes no `POST /messages`, mais uma variação aleatória de até `SEND_JITTER_SECS`. Os envios esperam numa fila. Respostas a quem já escreveu para o bot desde que o bridge subiu, e envios seguidos ao mesmo número, saem sem espera. `0` nos dois desliga
 
+- `MARK_READ_ON_REPLY` (padrão ligado): quando o bot responde numa conversa, marca como lidas as mensagens recebidas dela. `0` ou `false` desliga
 - `KNOWLEDGE_DIR`: (opcional) liga a base de conhecimento local. Ver abaixo
 
 ### Base de conhecimento (opcional)

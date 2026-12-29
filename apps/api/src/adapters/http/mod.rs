@@ -20,6 +20,7 @@ use crate::application::ports::WhatsAppSessionPort;
 use crate::application::use_cases::connect_session::ConnectSessionUseCase;
 use crate::application::use_cases::forward_to_webhook::{Audience, ForwardToWebhookUseCase, Route};
 use crate::application::use_cases::get_session_status::GetSessionStatusUseCase;
+use crate::application::use_cases::mark_read::{MarkReadUseCase, ReadTracker};
 use crate::application::use_cases::receive_messages::ReceiveMessagesUseCase;
 use crate::application::use_cases::send_image::{SendImageUseCase, load_image};
 use crate::application::use_cases::send_pacer::SendPacer;
@@ -47,6 +48,9 @@ struct AppState {
     session: Arc<WhatsAppRustSession>,
     inbox: Arc<Mutex<VecDeque<IncomingMessage>>>,
     pacer: Arc<SendPacer>,
+    mark_read: Arc<MarkReadUseCase<WhatsAppRustSession>>,
+    /// Marca as recebidas como lidas quando o bot responde na conversa.
+    mark_read_on_reply: bool,
     token: Arc<str>,
 }
 
@@ -70,6 +74,8 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
     let receive = ReceiveMessagesUseCase::new(Arc::clone(&session));
     let send = SendTextUseCase::new(Arc::clone(&session));
     let send_image = SendImageUseCase::new(Arc::clone(&session));
+    let tracker = Arc::new(ReadTracker::new());
+    let mark_read = MarkReadUseCase::new(Arc::clone(&session), Arc::clone(&tracker));
 
     // Assina antes de conectar, para não perder mensagens que chegam logo na conexão.
     let incoming = receive.execute();
@@ -84,7 +90,16 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         jitter_secs = config.send_pacing.jitter.as_secs(),
         "intervalo entre envios a números diferentes"
     );
-    tokio::spawn(collect(incoming, Arc::clone(&inbox), Arc::clone(&pacer)));
+    tracing::info!(
+        on = config.mark_read_on_reply,
+        "marcar como lidas ao responder"
+    );
+    tokio::spawn(collect(
+        incoming,
+        Arc::clone(&inbox),
+        Arc::clone(&pacer),
+        tracker,
+    ));
 
     let mut routes = Vec::new();
     for route in &config.webhook_routes {
@@ -135,6 +150,8 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         session: Arc::clone(&session),
         inbox,
         pacer,
+        mark_read: Arc::new(mark_read),
+        mark_read_on_reply: config.mark_read_on_reply,
         token: Arc::from(token),
     };
     let listener = tokio::net::TcpListener::bind(config.http_bind)
@@ -155,16 +172,19 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         .map_err(|e| AppError::Config(format!("servidor HTTP: {e}")))
 }
 
-/// Guarda as mensagens recebidas na caixa em memória, descartando as mais antigas.
+/// Guarda as mensagens recebidas na caixa em memória, descartando as mais antigas, e anota as
+/// que ainda não foram lidas.
 async fn collect(
     mut incoming: broadcast::Receiver<IncomingMessage>,
     inbox: Arc<Mutex<VecDeque<IncomingMessage>>>,
     pacer: Arc<SendPacer>,
+    tracker: Arc<ReadTracker>,
 ) {
     loop {
         match incoming.recv().await {
             Ok(message) => {
                 pacer.remember(&message);
+                tracker.remember(&message);
                 if let Ok(mut queue) = inbox.lock() {
                     if queue.len() == INBOX_CAPACITY {
                         queue.pop_front();
@@ -183,6 +203,7 @@ fn router(state: AppState) -> Router {
         .route("/session", get(session))
         .route("/messages", get(messages).post(send_message))
         .route("/messages/image", post(send_image_message))
+        .route("/messages/read", post(read_messages))
         .route("/contacts", get(contacts))
         .route("/pairing", get(pairing))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
@@ -298,6 +319,7 @@ async fn send_image_message(
         .execute(&body.chat, image)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    mark_read_after_reply(&state, &body.chat).await;
     Ok(Json(SentBody { status: "sent" }))
 }
 
@@ -408,6 +430,7 @@ async fn send_message(
         .execute(&body.chat, &body.text)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    mark_read_after_reply(&state, &body.chat).await;
     Ok(Json(SentBody { status: "sent" }))
 }
 
@@ -447,4 +470,55 @@ impl IntoResponse for ApiError {
         )
             .into_response()
     }
+}
+
+/// Depois de o bot responder, marca como lidas as mensagens que a conversa mandou antes. Uma
+/// falha aqui só vai para o log: a resposta já saiu.
+async fn mark_read_after_reply(state: &AppState, chat: &str) {
+    if !state.mark_read_on_reply {
+        return;
+    }
+    match state.mark_read.execute(chat, None, None).await {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(chat, count, "mensagens marcadas como lidas após a resposta"),
+        Err(error) => tracing::warn!(chat, "não foi possível marcar como lidas: {error}"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReadBody {
+    chat: String,
+    /// Só estas mensagens; ausente marca todas as pendentes da conversa.
+    ids: Option<Vec<String>>,
+    /// Em grupo, quem mandou os `ids` que o bridge não viu chegar.
+    sender: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ReadDone {
+    status: &'static str,
+    marked: usize,
+}
+
+/// `POST /messages/read`: marca como lidas (tiques azuis) as mensagens de uma conversa sem
+/// responder. Não passa pela pausa entre envios.
+async fn read_messages(
+    State(state): State<AppState>,
+    Json(body): Json<ReadBody>,
+) -> Result<Json<ReadDone>, ApiError> {
+    if body.chat.trim().is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "chat vazio"));
+    }
+    if !state.status.execute().await?.state.can_send() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "sessão não conectada"));
+    }
+    let marked = state
+        .mark_read
+        .execute(&body.chat, body.ids.as_deref(), body.sender.as_deref())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(ReadDone {
+        status: "read",
+        marked,
+    }))
 }

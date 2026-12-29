@@ -27,6 +27,8 @@ export type Settings = {
    * histórico e as mensagens novas em `<pasta de dados>/knowledge`; nada disso vai ao webhook.
    */
   knowledgeBase: boolean
+  /** Quando o bot responde numa conversa, marcar como lidas (tiques azuis) as mensagens dela. */
+  markReadOnReply: boolean
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -36,6 +38,7 @@ export const DEFAULT_SETTINGS: Settings = {
   sendIntervalSecs: 20,
   sendJitterSecs: 20,
   knowledgeBase: false,
+  markReadOnReply: true,
 }
 
 /** Valida o conteúdo de settings.json. Lança erro com uma mensagem para o usuário. */
@@ -55,6 +58,7 @@ export function normalizeSettings(input: unknown): Settings {
     sendIntervalSecs: seconds(raw.sendIntervalSecs, 'sendIntervalSecs', DEFAULT_SETTINGS.sendIntervalSecs),
     sendJitterSecs: seconds(raw.sendJitterSecs, 'sendJitterSecs', DEFAULT_SETTINGS.sendJitterSecs),
     knowledgeBase: raw.knowledgeBase === true,
+    markReadOnReply: raw.markReadOnReply !== false,
   }
 }
 
@@ -155,6 +159,7 @@ export function bridgeEnv(
     RUST_LOG: 'info',
     SEND_INTERVAL_SECS: String(settings.sendIntervalSecs),
     SEND_JITTER_SECS: String(settings.sendJitterSecs),
+    MARK_READ_ON_REPLY: settings.markReadOnReply ? 'true' : 'false',
   }
   if (settings.routes.length > 0) {
     env.WEBHOOK_ROUTES = JSON.stringify(

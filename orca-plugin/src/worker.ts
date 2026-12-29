@@ -160,6 +160,7 @@ async function saveSettings(input: unknown): Promise<unknown> {
     sendIntervalSecs: seconds(body.sendIntervalSecs, 'sendIntervalSecs', existing.sendIntervalSecs),
     sendJitterSecs: seconds(body.sendJitterSecs, 'sendJitterSecs', existing.sendJitterSecs),
     knowledgeBase: typeof body.knowledgeBase === 'boolean' ? body.knowledgeBase : existing.knowledgeBase,
+    markReadOnReply: typeof body.markReadOnReply === 'boolean' ? body.markReadOnReply : existing.markReadOnReply,
   }
 
   await mkdir(current().dataDir, { recursive: true })
@@ -204,6 +205,7 @@ async function statusView(): Promise<unknown> {
       sendIntervalSecs: settings.sendIntervalSecs,
       sendJitterSecs: settings.sendJitterSecs,
       knowledgeBase: settings.knowledgeBase,
+      markReadOnReply: settings.markReadOnReply,
     },
     knowledgeChats: await knowledgeChats(),
     session,

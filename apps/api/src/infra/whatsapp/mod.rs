@@ -648,6 +648,22 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         Ok(())
     }
 
+    async fn mark_read(
+        &self,
+        chat: &str,
+        sender: Option<&str>,
+        ids: &[String],
+    ) -> Result<(), AppError> {
+        let client = self.connected_client()?;
+        let chat = recipient(chat)?.to_non_ad();
+        let sender = sender.map(recipient).transpose()?.map(|j| j.to_non_ad());
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        client
+            .mark_as_read(&chat, sender.as_ref(), &ids)
+            .await
+            .map_err(|e| AppError::Whatsapp(format!("confirmar leitura: {e}")))
+    }
+
     async fn search_contacts(&self, query: &str, limit: usize) -> Result<Vec<Contact>, AppError> {
         Ok(self.contacts.search(query, limit))
     }

@@ -158,3 +158,12 @@ test('formato antigo sem "qualquer número" usa só a lista', () => {
     { webhookUrl: 'https://bot/hook', numbers: ['5511999000002'] },
   ])
 })
+
+test('marcar como lidas ao responder: ligado por padrão, só false desliga, e vai ao ambiente', () => {
+  assert.equal(DEFAULT_SETTINGS.markReadOnReply, true)
+  assert.equal(normalizeSettings({}).markReadOnReply, true)
+  assert.equal(normalizeSettings({ markReadOnReply: 'nao' }).markReadOnReply, true)
+  assert.equal(normalizeSettings({ markReadOnReply: false }).markReadOnReply, false)
+  assert.equal(bridgeEnv(normalizeSettings({}), SECRETS).MARK_READ_ON_REPLY, 'true')
+  assert.equal(bridgeEnv(normalizeSettings({ markReadOnReply: false }), SECRETS).MARK_READ_ON_REPLY, 'false')
+})
