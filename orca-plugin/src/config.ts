@@ -22,6 +22,11 @@ export type Settings = {
   sendIntervalSecs: number
   /** Variação aleatória, em segundos, somada à pausa (de zero até este valor). */
   sendJitterSecs: number
+  /**
+   * Usar as mensagens do WhatsApp como base de conhecimento local. Ligado, o bridge grava o
+   * histórico e as mensagens novas em `<pasta de dados>/knowledge`; nada disso vai ao webhook.
+   */
+  knowledgeBase: boolean
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -30,6 +35,7 @@ export const DEFAULT_SETTINGS: Settings = {
   routes: [],
   sendIntervalSecs: 20,
   sendJitterSecs: 20,
+  knowledgeBase: false,
 }
 
 /** Valida o conteúdo de settings.json. Lança erro com uma mensagem para o usuário. */
@@ -48,7 +54,13 @@ export function normalizeSettings(input: unknown): Settings {
     routes: Array.isArray(raw.routes) ? routesFrom(raw.routes) : legacyRoutes(raw),
     sendIntervalSecs: seconds(raw.sendIntervalSecs, 'sendIntervalSecs', DEFAULT_SETTINGS.sendIntervalSecs),
     sendJitterSecs: seconds(raw.sendJitterSecs, 'sendJitterSecs', DEFAULT_SETTINGS.sendJitterSecs),
+    knowledgeBase: raw.knowledgeBase === true,
   }
+}
+
+/** Pasta da base de conhecimento, dentro da pasta de dados do plugin. */
+export function knowledgeDirFor(dataDir: string): string {
+  return path.join(dataDir, 'knowledge')
 }
 
 /** Segundos inteiros de 0 a 86400; ausente usa o padrão. Aceita número ou texto (do painel). */
@@ -133,7 +145,7 @@ export function dataDirFor(
  */
 export function bridgeEnv(
   settings: Settings,
-  secrets: { apiToken: string; webhookToken: string | null; sessionDb: string },
+  secrets: { apiToken: string; webhookToken: string | null; sessionDb: string; knowledgeDir?: string },
 ): Record<string, string> {
   const env: Record<string, string> = {
     MODE: 'http',
@@ -150,6 +162,8 @@ export function bridgeEnv(
     )
   }
   if (secrets.webhookToken) env.WEBHOOK_TOKEN = secrets.webhookToken
+  // Desligada, a variável não existe: o bridge não grava nada.
+  if (settings.knowledgeBase && secrets.knowledgeDir) env.KNOWLEDGE_DIR = secrets.knowledgeDir
   return env
 }
 

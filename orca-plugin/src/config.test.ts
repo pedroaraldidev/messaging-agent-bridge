@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
+import path from 'node:path'
 import { test } from 'node:test'
 import {
   bridgeEnv,
   dataDirFor,
   DEFAULT_SETTINGS,
   formatRoutes,
+  knowledgeDirFor,
   normalizeSettings,
   parseRoutesInput,
 } from './config.ts'
@@ -120,4 +122,13 @@ test('pausa entre envios: padrão 20 + até 20 s, aceita zero e vai para o ambie
   assert.throws(() => normalizeSettings({ sendIntervalSecs: -1 }))
   assert.throws(() => normalizeSettings({ sendJitterSecs: 1.5 }))
   assert.throws(() => normalizeSettings({ sendIntervalSecs: 'abc' }))
+})
+
+test('base de conhecimento: desligada por padrão e só vai ao ambiente quando ligada', () => {
+  assert.equal(DEFAULT_SETTINGS.knowledgeBase, false)
+  assert.equal(normalizeSettings({ knowledgeBase: 'sim' }).knowledgeBase, false)
+  const secrets = { ...SECRETS, knowledgeDir: '/data/knowledge' }
+  assert.equal(bridgeEnv(normalizeSettings({}), secrets).KNOWLEDGE_DIR, undefined)
+  assert.equal(bridgeEnv(normalizeSettings({ knowledgeBase: true }), secrets).KNOWLEDGE_DIR, '/data/knowledge')
+  assert.equal(knowledgeDirFor('/data'), path.join('/data', 'knowledge'))
 })

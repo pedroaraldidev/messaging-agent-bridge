@@ -37,6 +37,16 @@ Copie `apps/api/.env.example` e ajuste. Variáveis:
 - `ALLOWED_NUMBERS`: números separados por vírgula, com DDI e DDD. Só conversas privadas desses números vão ao webhook. Vazio: nada sai
 - `SEND_INTERVAL_SECS` (padrão `20`) e `SEND_JITTER_SECS` (padrão `20`): pausa mínima entre envios a números diferentes no `POST /messages`, mais uma variação aleatória de até `SEND_JITTER_SECS`. Os envios esperam numa fila. Respostas a quem já escreveu para o bot desde que o bridge subiu, e envios seguidos ao mesmo número, saem sem espera. `0` nos dois desliga
 
+- `KNOWLEDGE_DIR`: (opcional) liga a base de conhecimento local. Ver abaixo
+
+### Base de conhecimento (opcional)
+
+Com `KNOWLEDGE_DIR` definido, o bridge grava as mensagens do WhatsApp só nesta máquina, um arquivo JSONL por conversa (`<KNOWLEDGE_DIR>/<jid com _>.jsonl`). Cada linha tem `{"id","chat","sender","fromMe","name","text","ts","source"}`, com `ts` em segundos Unix e `source` igual a `history` (histórico sincronizado) ou `live` (recebida com o bridge rodando). Só entram mensagens com texto ou legenda, inclusive as enviadas por este número e as de grupos. Ids repetidos não são gravados de novo.
+
+- Numa pareação nova, o bridge pede o histórico completo (`require_full_sync`, até 3650 dias; o WhatsApp entrega o que permitir). Numa sessão já pareada, só as mensagens de agora em diante e os blocos de histórico que o WhatsApp ainda mandar.
+- Mensagens do histórico nunca passam pelo repasse: não vão ao webhook nem à caixa `GET /messages`. As novas continuam indo ao webhook pelas regras de sempre.
+- Sem `KNOWLEDGE_DIR`, nada é gravado.
+
 Falhas de entrega são tentadas até 4 vezes (1 s, 2 s, 4 s). Depois disso a mensagem é descartada e o id dela vai para o log.
 
 ## Desenvolvimento

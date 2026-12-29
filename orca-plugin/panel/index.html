@@ -107,6 +107,25 @@
     <h2>3. Conectar telefone</h2>
     <p id="pair-hint" class="notice">Quando o bridge estiver rodando e sem sessão, o QR aparece aqui.</p>
     <div id="qr" hidden></div>
+
+    <div class="card">
+      <label class="check"><input id="kb-toggle" type="checkbox" /> Usar minhas mensagens como base de conhecimento</label>
+      <p class="notice">Grava suas conversas só neste computador, na pasta <code>knowledge</code> do plugin. Nada da base vai aos bots nem faz o robô agir: só mensagens novas, de números das rotas, chegam aos bots.</p>
+      <div id="kb-confirm" hidden>
+        <p id="kb-confirm-text" class="warn"></p>
+        <button id="kb-save" class="primary" type="button">Confirmar</button>
+        <button id="kb-cancel" type="button">Cancelar</button>
+      </div>
+      <p id="kb-status" class="notice"></p>
+      <div id="kb-delete-area" hidden>
+        <button id="kb-delete" type="button">Apagar a base</button>
+        <span id="kb-delete-confirm" hidden>
+          Apagar todas as conversas gravadas? Não dá para desfazer.
+          <button id="kb-delete-yes" type="button">Sim, apagar</button>
+          <button id="kb-delete-no" type="button">Não</button>
+        </span>
+      </div>
+    </div>
   </section>
 
   <details>
@@ -143,6 +162,9 @@
       draft: [],
       step: 'bots',
       wizardOpen: false,
+      knowledgeBase: false,
+      knowledgeChats: 0,
+      kbPending: false,
     };
 
     /* ---------- helpers ---------- */
@@ -365,6 +387,7 @@
       state.hasWebhookToken = !!view.hasWebhookToken;
 
       if (view.settings) {
+        state.knowledgeBase = !!view.settings.knowledgeBase;
         state.savedRoutes = view.settings.routes;
         // Não sobrescreve o que a pessoa está digitando.
         for (const id of ['sendIntervalSecs', 'sendJitterSecs']) {
@@ -416,7 +439,70 @@
         : 'Escolher os bots e os números de cada um';
 
       $('clear-token').disabled = !state.hasWebhookToken;
+      renderKnowledge(view);
     }
+
+    /* ---------- base de conhecimento ---------- */
+
+    function renderKnowledge(view) {
+      state.knowledgeChats = view.knowledgeChats || 0;
+      // Com uma confirmação aberta, a caixa mostra o que a pessoa escolheu.
+      if (!state.kbPending) $('kb-toggle').checked = state.knowledgeBase;
+      const chats = state.knowledgeChats;
+      $('kb-status').textContent = state.knowledgeBase
+        ? `Ligada: ${chats} conversa(s) gravada(s) até agora.`
+        : chats > 0
+          ? `Desligada. Há uma base guardada com ${chats} conversa(s).`
+          : 'Desligada: nada é gravado.';
+      $('kb-delete-area').hidden = state.knowledgeBase || chats === 0;
+    }
+
+    function knowledgeWarning(turnOn) {
+      if (!turnOn) {
+        return 'O bridge para de gravar e reinicia, sem perder a conexão com o telefone. A base que já existe continua guardada até você apagá-la.';
+      }
+      if (state.session === 'connected') {
+        return 'O telefone já está conectado. Daqui em diante, as mensagens novas são gravadas. O histórico antigo só vem numa nova conexão: seria preciso remover este aparelho em "Aparelhos conectados", no celular, e ler o QR de novo. O bridge não faz isso sozinho. Ao confirmar, ele reinicia sem perder a conexão.';
+      }
+      return 'Ao ler o QR, o bridge pede ao WhatsApp o histórico completo (o máximo que ele liberar) e grava tudo neste computador. A partir daí, grava também as mensagens novas.';
+    }
+
+    $('kb-toggle').addEventListener('change', () => {
+      const turnOn = $('kb-toggle').checked;
+      if (turnOn === state.knowledgeBase) {
+        state.kbPending = false;
+        $('kb-confirm').hidden = true;
+        return;
+      }
+      state.kbPending = true;
+      $('kb-confirm-text').textContent = knowledgeWarning(turnOn);
+      $('kb-confirm').hidden = false;
+    });
+
+    $('kb-cancel').addEventListener('click', () => {
+      state.kbPending = false;
+      $('kb-confirm').hidden = true;
+      $('kb-toggle').checked = state.knowledgeBase;
+    });
+
+    $('kb-save').addEventListener('click', () => {
+      const knowledgeBase = $('kb-toggle').checked;
+      $('kb-confirm').hidden = true;
+      act(async () => {
+        try {
+          return await call('bridge.saveSettings', { routes: state.savedRoutes, knowledgeBase });
+        } finally {
+          state.kbPending = false;
+        }
+      });
+    });
+
+    $('kb-delete').addEventListener('click', () => { $('kb-delete-confirm').hidden = false; });
+    $('kb-delete-no').addEventListener('click', () => { $('kb-delete-confirm').hidden = true; });
+    $('kb-delete-yes').addEventListener('click', () => {
+      $('kb-delete-confirm').hidden = true;
+      act(() => call('bridge.deleteKnowledge'));
+    });
 
     async function refresh() {
       if (state.busy) return;
