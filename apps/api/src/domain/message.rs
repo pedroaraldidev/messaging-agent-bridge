@@ -29,6 +29,15 @@ impl IncomingMessage {
     }
 }
 
+/// Imagem a enviar, já lida e validada.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingImage {
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+    pub caption: Option<String>,
+    pub size: Option<(u32, u32)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
     Text(String),

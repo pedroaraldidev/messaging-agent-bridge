@@ -2,7 +2,8 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 
 use crate::application::error::AppError;
-use crate::domain::message::IncomingMessage;
+use crate::domain::contact::Contact;
+use crate::domain::message::{IncomingMessage, OutgoingImage};
 use crate::domain::session::SessionSnapshot;
 
 /// Porta para a sessão do WhatsApp. A implementação com whatsapp-rust fica em `infra`.
@@ -19,6 +20,16 @@ pub trait WhatsAppSessionPort: Send + Sync {
 
     /// Envia um texto para a conversa `chat` (o mesmo identificador que chega em `IncomingMessage`).
     async fn send_text(&self, chat: &str, text: &str) -> Result<(), AppError>;
+
+    /// Envia uma imagem (PNG ou JPEG) com legenda opcional.
+    async fn send_image(&self, _chat: &str, _image: OutgoingImage) -> Result<(), AppError> {
+        Err(AppError::Whatsapp("envio de imagem não suportado".into()))
+    }
+
+    /// Contatos cujo nome casa com `query` (agenda do celular e push names).
+    async fn search_contacts(&self, _query: &str, _limit: usize) -> Result<Vec<Contact>, AppError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Porta para entregar mensagens ao webhook do bot. A implementação HTTP fica em `infra`.
