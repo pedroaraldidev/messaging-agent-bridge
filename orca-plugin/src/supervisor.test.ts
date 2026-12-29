@@ -158,3 +158,65 @@ test('starting again replaces the running program', () => {
   assert.equal(children[0]?.killed, true);
   assert.equal(children[1]?.env.API_TOKEN, 'novo');
 });
+
+test('the old program exiting after a replacement or a stop is ignored', () => {
+  const { spawn, children } = fakeSpawn();
+  const timers = fakeClock();
+  const logs: string[] = [];
+  const supervisor = new Supervisor(spawn, (line) => logs.push(line), timers.clock);
+
+  supervisor.start('bridge', [], {});
+  supervisor.start('bridge', [], {});
+  children[0]?.exit(1);
+  assert.equal(logs.length, 0);
+
+  supervisor.stop();
+  children[1]?.exit(0);
+  assert.equal(logs.length, 0);
+  assert.equal(timers.fireNext(), false);
+});
+
+test('an exit without a code is logged as unknown', () => {
+  const { spawn, children } = fakeSpawn();
+  const logs: string[] = [];
+  const supervisor = new Supervisor(spawn, (line) => logs.push(line), fakeClock().clock);
+  supervisor.start('bridge', [], {});
+  children[0]?.exit(null);
+  assert.ok(logs[0]?.includes('código desconhecido'));
+});
+
+test('a restart timer that fires after stop does nothing', () => {
+  const { spawn, children } = fakeSpawn();
+  // Relógio que não cancela: simula o temporizador disparando mesmo assim.
+  let pending: (() => void) | null = null;
+  const clock: Clock = {
+    now: () => 0,
+    setTimer: (fn) => {
+      pending = fn;
+      return 1;
+    },
+    clearTimer: () => {},
+  };
+  const supervisor = new Supervisor(spawn, () => {}, clock);
+  supervisor.start('bridge', [], {});
+  children[0]?.exit(1);
+  supervisor.stop();
+  (pending as unknown as () => void)();
+  assert.equal(children.length, 1);
+});
+
+test('the system clock schedules and cancels real timers', async () => {
+  const { systemClock } = await import('./supervisor.ts');
+  assert.equal(typeof systemClock.now(), 'number');
+  let fired = false;
+  const handle = systemClock.setTimer(() => {
+    fired = true;
+  }, 1);
+  const cancelled = systemClock.setTimer(() => {
+    throw new Error('não deveria disparar');
+  }, 5);
+  systemClock.clearTimer(cancelled);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  systemClock.clearTimer(handle);
+  assert.equal(fired, true);
+});
