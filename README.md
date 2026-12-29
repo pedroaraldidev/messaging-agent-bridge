@@ -60,7 +60,10 @@ Regras conferidas antes de agendar (erro 400 com o motivo): foto leva uma foto; 
 
 O agendador roda dentro do bridge (a API do Instagram não agenda sozinha): olha a fila a cada 30 s e na hora em que entra um post para agora. Para publicar, cria o contêiner da mídia (os itens do carrossel primeiro), espera o Instagram processar (vídeo pode levar minutos) e publica. Se o bridge parar no meio de uma publicação, o post vira `failed` ao voltar, para não sair duplicado: confira no Instagram antes de tentar de novo. Os posts ficam em `instagram-posts.json`, na mesma pasta do arquivo do token (os 500 terminados mais recentes).
 
-O arquivo do token é JSON (`{"token","savedAt"}`) ou só o token em texto. O bridge o lê a cada chamada, então trocar o token vale na hora. O token de longa duração vence em 60 dias: o bridge o renova a cada 7 dias e grava o novo no mesmo arquivo. O token nunca vai para o log nem para as mensagens de erro.
+O arquivo do token é JSON (`{"token","savedAt","userId"?}`) ou só o token em texto. O bridge o lê a cada chamada, então trocar o token vale na hora. O token nunca vai para o log nem para as mensagens de erro. Os dois tipos de token da Meta valem:
+
+- `IGAA…` (login do Instagram): chamadas em `graph.instagram.com`, conta de `/me`. Vence em 60 dias; o bridge o renova a cada 7 dias e grava o novo no mesmo arquivo.
+- `EAA…` (login do Facebook, ou o "login unificado" dos apps novos da Meta): chamadas em `graph.facebook.com`. A conta é a do Instagram ligada à primeira Página do token que tiver uma (`/me/accounts`), ou a de `userId` no arquivo. O bridge não renova esse token (precisaria da chave secreta do app): quando vencer, gere outro e salve no painel.
 
 ## Configuração
 

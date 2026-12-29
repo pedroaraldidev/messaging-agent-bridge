@@ -149,8 +149,8 @@
 
       <form id="ig-token">
         <label for="igToken">Token de acesso do Instagram</label>
-        <input id="igToken" type="password" autocomplete="off" placeholder="IGAA…" />
-        <p class="notice">Fica num arquivo só seu neste computador e não é mostrado de volta. O bridge o renova sozinho antes de vencer (60 dias).</p>
+        <input id="igToken" type="password" autocomplete="off" placeholder="IGAA… ou EAA…" />
+        <p class="notice">Fica num arquivo só seu neste computador e não é mostrado de volta. Aceita os dois tipos de token da Meta: <code>IGAA…</code> (login do Instagram, renovado sozinho pelo bridge) e <code>EAA…</code> (login do Facebook ou unificado; quando vencer, gere outro e salve aqui).</p>
         <button class="primary" type="submit">Salvar token</button>
         <button id="ig-clear" type="button">Remover</button>
       </form>
@@ -159,7 +159,8 @@
         <ol>
           <li>Em developers.facebook.com, crie um app do tipo Empresa e adicione o produto Instagram.</li>
           <li>Em "API com login do Instagram", adicione a sua conta profissional e clique em Gerar token.</li>
-          <li>Aceite as permissões <code>instagram_business_basic</code> e <code>instagram_business_content_publish</code>, copie o token e cole acima.</li>
+          <li>Aceite as permissões pedidas (para publicar: <code>instagram_business_content_publish</code>, ou <code>instagram_content_publish</code> com <code>pages_show_list</code> no login do Facebook), copie o token e cole acima.</li>
+          <li>Token <code>EAA…</code>: a conta do Instagram precisa estar ligada a uma Página do Facebook; o bridge a encontra pela Página.</li>
         </ol>
       </details>
 

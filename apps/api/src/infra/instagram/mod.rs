@@ -1,5 +1,11 @@
-//! Canal do Instagram pela API oficial da Meta (Instagram API com login do Instagram, em
-//! `graph.instagram.com`). Exige conta profissional (Empresa ou Criador).
+//! Canal do Instagram pela API oficial da Meta. Exige conta profissional (Empresa ou Criador).
+//!
+//! Aceita os dois tipos de token da Meta:
+//! - `IGAA...` (login do Instagram): chamadas em `graph.instagram.com`; a conta vem de `/me`.
+//! - `EAA...` (login do Facebook ou login unificado): chamadas em `graph.facebook.com`; a conta é
+//!   a do Instagram ligada a uma Página do token (`/me/accounts`), ou a de `userId` no arquivo.
+//!
+//! Os passos de publicar são os mesmos nos dois.
 //!
 //! O token fica num arquivo que o plugin grava (`INSTAGRAM_TOKEN_FILE`) e é lido a cada chamada:
 //! trocar o token no painel vale na hora, sem reiniciar o bridge. O token de longa duração vence
@@ -24,6 +30,7 @@ use crate::domain::instagram::{ContainerRequest, ContainerState, InstagramAccoun
 use crate::infra::whatsapp::unix_now;
 
 const GRAPH_BASE: &str = "https://graph.instagram.com";
+const FACEBOOK_BASE: &str = "https://graph.facebook.com";
 /// Versão da Graph API usada nas chamadas.
 pub const GRAPH_VERSION: &str = "v24.0";
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -43,11 +50,21 @@ struct TokenFile {
     saved_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refreshed_at: Option<i64>,
+    /// Id da conta do Instagram, para quando o bridge não consegue descobrir sozinho.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_id: Option<String>,
+}
+
+/// Token do login do Facebook (`EAA...`), que usa `graph.facebook.com`.
+fn is_facebook(token: &str) -> bool {
+    token.starts_with("EAA")
 }
 
 pub struct GraphInstagram {
     token_file: PathBuf,
     base: String,
+    /// Base para tokens do Facebook (`EAA...`).
+    facebook_base: String,
     agent: ureq::Agent,
     /// Id da conta profissional, descoberto na primeira chamada. Vale para o token atual.
     user_id: Mutex<Option<(String, String)>>,
@@ -57,10 +74,12 @@ pub struct GraphInstagram {
 
 impl GraphInstagram {
     pub fn new(token_file: PathBuf) -> Self {
-        Self::with_base(token_file, GRAPH_BASE.into())
+        let mut graph = Self::with_base(token_file, GRAPH_BASE.into());
+        graph.facebook_base = FACEBOOK_BASE.into();
+        graph
     }
 
-    /// Outra base da API (os testes usam um servidor local).
+    /// Outra base da API, a mesma para os dois tipos de token (os testes usam um servidor local).
     pub fn with_base(token_file: PathBuf, base: String) -> Self {
         // Sem redirecionamento: o token vai no cabeçalho e não pode seguir para outro lugar.
         let agent = ureq::Agent::config_builder()
@@ -71,6 +90,7 @@ impl GraphInstagram {
             .into();
         Self {
             token_file,
+            facebook_base: base.clone(),
             base,
             agent,
             user_id: Mutex::new(None),
@@ -93,6 +113,7 @@ impl GraphInstagram {
                     token: text.to_string(),
                     saved_at: 0,
                     refreshed_at: None,
+                    user_id: None,
                 })
             }
             Err(_) => None,
@@ -108,7 +129,12 @@ impl GraphInstagram {
     /// Chamada à Graph API com o token no cabeçalho. `path` é relativo à versão.
     async fn call(&self, post: bool, path: &str, body: Option<Value>) -> Result<Value, AppError> {
         let token = self.token()?;
-        let url = format!("{}/{GRAPH_VERSION}/{path}", self.base);
+        let base = if is_facebook(&token) {
+            &self.facebook_base
+        } else {
+            &self.base
+        };
+        let url = format!("{base}/{GRAPH_VERSION}/{path}");
         let agent = self.agent.clone();
         tokio::task::spawn_blocking(move || {
             let bearer = format!("Bearer {token}");
@@ -127,19 +153,85 @@ impl GraphInstagram {
         .map_err(|_| AppError::Instagram("chamada ao Instagram interrompida".into()))?
     }
 
-    /// Id da conta profissional que publica (o `user_id` de `/me`).
+    /// Chave do cache do id da conta: muda quando o token ou o `userId` do arquivo mudam.
+    fn user_key(&self) -> Result<String, AppError> {
+        let file = self
+            .read_token()
+            .ok_or_else(|| AppError::Instagram("sem token: salve o token no painel".into()))?;
+        Ok(format!(
+            "{}|{}",
+            file.token,
+            file.user_id.unwrap_or_default()
+        ))
+    }
+
+    /// Id da conta profissional que publica e o perfil dela (usuário, seguidores, posts).
+    async fn profile(&self) -> Result<(String, Value), AppError> {
+        let file = self
+            .read_token()
+            .ok_or_else(|| AppError::Instagram("sem token: salve o token no painel".into()))?;
+        let facebook = is_facebook(&file.token);
+        let known = file.user_id.filter(|id| !id.trim().is_empty());
+        let id = match known {
+            Some(id) => Some(id),
+            None if facebook => Some(self.page_instagram_id().await?),
+            None => None,
+        };
+        let Some(id) = id else {
+            let me = self
+                .call(
+                    false,
+                    "me?fields=user_id,username,account_type,media_count,followers_count",
+                    None,
+                )
+                .await?;
+            let id = text_of(&me["user_id"])
+                .or_else(|| text_of(&me["id"]))
+                .ok_or_else(|| AppError::Instagram("a API não devolveu o id da conta".into()))?;
+            return Ok((id, me));
+        };
+        let fields = if facebook {
+            "id,username,followers_count,media_count"
+        } else {
+            "user_id,username,account_type,media_count,followers_count"
+        };
+        let profile = self
+            .call(false, &format!("{id}?fields={fields}"), None)
+            .await?;
+        Ok((id, profile))
+    }
+
+    /// Com token do Facebook, a conta do Instagram ligada à primeira Página do token que tiver uma.
+    async fn page_instagram_id(&self) -> Result<String, AppError> {
+        let pages = self
+            .call(
+                false,
+                "me/accounts?fields=name,instagram_business_account&limit=100",
+                None,
+            )
+            .await?;
+        pages["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|page| text_of(&page["instagram_business_account"]["id"]))
+            .ok_or_else(|| {
+                AppError::Instagram(
+                    "o token do Facebook não mostra nenhuma conta do Instagram ligada a uma Página: ligue a conta profissional a uma Página do Facebook e gere o token com pages_show_list, instagram_basic e instagram_content_publish".into(),
+                )
+            })
+    }
+
+    /// Id da conta profissional que publica, guardado enquanto o token não mudar.
     async fn user_id(&self) -> Result<String, AppError> {
-        let token = self.token()?;
-        if let Some((for_token, id)) = self.lock_user().as_ref()
-            && *for_token == token
+        let key = self.user_key()?;
+        if let Some((for_key, id)) = self.lock_user().as_ref()
+            && *for_key == key
         {
             return Ok(id.clone());
         }
-        let me = self.call(false, "me?fields=user_id,username", None).await?;
-        let id = text_of(&me["user_id"])
-            .or_else(|| text_of(&me["id"]))
-            .ok_or_else(|| AppError::Instagram("a API não devolveu o id da conta".into()))?;
-        *self.lock_user() = Some((token, id.clone()));
+        let (id, _) = self.profile().await?;
+        *self.lock_user() = Some((key, id.clone()));
         Ok(id)
     }
 
@@ -247,17 +339,8 @@ impl InstagramPort for GraphInstagram {
         {
             return Ok(account.clone());
         }
-        let me = self
-            .call(
-                false,
-                "me?fields=user_id,username,account_type,media_count,followers_count",
-                None,
-            )
-            .await?;
-        let user_id = text_of(&me["user_id"])
-            .or_else(|| text_of(&me["id"]))
-            .ok_or_else(|| AppError::Instagram("a API não devolveu o id da conta".into()))?;
-        *self.lock_user() = Some((self.token()?, user_id.clone()));
+        let (user_id, me) = self.profile().await?;
+        *self.lock_user() = Some((self.user_key()?, user_id.clone()));
         // A cota é um extra: sem ela, a conta aparece do mesmo jeito.
         let quota = self
             .call(
@@ -337,6 +420,11 @@ impl InstagramPort for GraphInstagram {
         let Some(file) = self.read_token() else {
             return Ok(());
         };
+        // O token do Facebook só é trocado com a chave secreta do app, que o bridge não tem:
+        // quando vencer, gere outro no painel da Meta.
+        if is_facebook(&file.token) {
+            return Ok(());
+        }
         let last = file.refreshed_at.unwrap_or(file.saved_at);
         if now - last < REFRESH_AFTER_SECS {
             return Ok(());
@@ -368,6 +456,7 @@ impl InstagramPort for GraphInstagram {
             token: token.to_string(),
             saved_at: file.saved_at,
             refreshed_at: Some(now),
+            user_id: file.user_id,
         };
         // Grava por cima, no mesmo arquivo: mantém a permissão só do usuário que o plugin deu.
         let text = serde_json::to_string(&next)
@@ -457,6 +546,17 @@ mod tests {
                 }),
             )
             .route(
+                "/v24.0/me/accounts",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+                    Json(if auth == Some("Bearer EAA1") {
+                        json!({"data": [{"id": "P1", "name": "Sem IG"}, {"id": "P2", "instagram_business_account": {"id": "1784"}}]})
+                    } else {
+                        json!({"data": [{"id": "P1", "name": "Sem IG"}]})
+                    })
+                }),
+            )
+            .route(
                 "/v24.0/1784/content_publishing_limit",
                 get(|| async { Json(json!({"data": [{"quota_usage": 2, "config": {"quota_total": 100}}]})) }),
             )
@@ -486,6 +586,7 @@ mod tests {
                 get(|Path(id): Path<String>| async move {
                     Json(match id.as_str() {
                         "M1" => json!({"permalink": "https://www.instagram.com/p/abc/"}),
+                        "1784" => json!({"id": "1784", "username": "loja_fb", "followers_count": 5, "media_count": 2}),
                         "E1" => json!({"status_code": "ERROR", "status": "Error: vídeo curto"}),
                         "X1" => json!({"status_code": "EXPIRED"}),
                         "P1" => json!({"status_code": "PUBLISHED"}),
@@ -665,6 +766,51 @@ mod tests {
         let later = now + REFRESH_AFTER_SECS + 1;
         assert!(ig.refresh_token(later).await.is_err());
         assert!(ig.refresh_token(later + 60).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn facebook_tokens_find_the_instagram_account_through_the_page() {
+        let (base, _) = fake_graph().await;
+        let path = token_path("fb", Some(r#"{"token":"EAA1","savedAt":1}"#));
+        let ig = GraphInstagram::with_base(path.clone(), base.clone());
+        let account = ig.account().await.unwrap();
+        assert_eq!(account.user_id, "1784");
+        assert_eq!(account.username, "loja_fb");
+        assert_eq!(account.followers, Some(5));
+        assert_eq!(account.account_type, None);
+        assert_eq!(account.quota_total, Some(100));
+        let image = ContainerRequest::Image {
+            url: "https://x/a.jpg".into(),
+            caption: None,
+            carousel_item: false,
+        };
+        assert_eq!(ig.create_container(&image).await.unwrap(), "C9");
+        // Token do Facebook não é renovado pelo bridge.
+        ig.refresh_token(i64::MAX / 4).await.unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("EAA1"));
+
+        let none = GraphInstagram::with_base(token_path("fb-none", Some("EAA2")), base.clone());
+        let error = none.account().await.unwrap_err().to_string();
+        assert!(error.contains("Página"), "{error}");
+
+        // Com o id no arquivo, não precisa da Página.
+        let fixed = GraphInstagram::with_base(
+            token_path("fb-id", Some(r#"{"token":"EAA2","userId":"1784"}"#)),
+            base.clone(),
+        );
+        assert_eq!(fixed.publish("C9").await.unwrap(), "M1");
+        assert_eq!(fixed.publish("C9").await.unwrap(), "M1");
+
+        // Token do Instagram com o id no arquivo também pergunta o perfil direto pelo id.
+        let ig_fixed = GraphInstagram::with_base(
+            token_path("ig-id", Some(r#"{"token":"T1","userId":"1784"}"#)),
+            base,
+        );
+        assert_eq!(ig_fixed.account().await.unwrap().username, "loja_fb");
+
+        let real = GraphInstagram::new(token_path("real", None));
+        assert_eq!(real.base, GRAPH_BASE);
+        assert_eq!(real.facebook_base, FACEBOOK_BASE);
     }
 
     #[test]
