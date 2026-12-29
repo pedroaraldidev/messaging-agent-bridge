@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::application::ports::WebhookPort;
-use crate::domain::chat::{is_private_chat, phone_digits};
+use crate::domain::chat::is_private_chat;
 use crate::domain::message::{Content, IncomingMessage, Media, MediaKind};
 
 /// Tentativas por mensagem, com pausa dobrando a cada uma (1 s, 2 s, 4 s).
@@ -61,12 +61,24 @@ impl<W: WebhookPort> ForwardToWebhookUseCase<W> {
     }
 
     async fn deliver(&self, message: &IncomingMessage) {
-        for route in &self.routes {
+        for (index, route) in self.routes.iter().enumerate() {
             if let Some(payload) = payload(message, &route.audience) {
+                tracing::info!(id = %message.id, route = index + 1, "casou com a rota; enviando ao webhook");
                 send(route.webhook.as_ref(), message, &payload.to_string()).await;
                 return;
             }
         }
+        // O motivo, para quem configura as rotas. Nunca a URL do webhook.
+        let reason = if is_private_chat(&message.chat) {
+            format!(
+                "remetente {} (de {}) não está em nenhuma rota",
+                message.sender_number(),
+                message.sender
+            )
+        } else {
+            format!("conversa {} não é privada", message.chat)
+        };
+        tracing::info!(id = %message.id, "nenhuma rota: {reason}");
     }
 }
 
@@ -75,14 +87,17 @@ async fn send<W: WebhookPort>(webhook: &W, message: &IncomingMessage, body: &str
     let mut delay = Duration::from_secs(1);
     for attempt in 1..=MAX_ATTEMPTS {
         match webhook.post(body).await {
-            Ok(()) => return,
+            Ok(()) => {
+                tracing::info!(id = %message.id, attempt, "webhook aceitou a mensagem");
+                return;
+            }
             Err(e) if attempt == MAX_ATTEMPTS => {
                 // Sem conteúdo da mensagem no log: só o id e o motivo.
                 tracing::warn!("webhook recusou a mensagem {}: {e}", message.id);
                 return;
             }
             Err(e) => {
-                tracing::debug!("tentativa {attempt} do webhook falhou: {e}");
+                tracing::info!("tentativa {attempt} do webhook falhou: {e}");
                 tokio::time::sleep(delay).await;
                 delay *= 2;
             }
@@ -96,7 +111,7 @@ pub fn payload(message: &IncomingMessage, audience: &Audience) -> Option<Value> 
     if !is_private_chat(&message.chat) {
         return None;
     }
-    let sender = phone_digits(&message.sender);
+    let sender = message.sender_number();
     if !audience.admits(&sender) {
         return None;
     }
@@ -194,6 +209,7 @@ mod tests {
             id: "3EB0A1".into(),
             chat: chat.into(),
             sender: sender.into(),
+            sender_phone: None,
             sender_name: Some("Ana".into()),
             timestamp: 1_000_000_000,
             content: Content::Text(body.into()),
@@ -235,6 +251,19 @@ mod tests {
 
         let chat = format!("{OWNER}@s.whatsapp.net");
         assert!(payload(&text(&chat, &chat, "oi"), &Audience::Numbers(Vec::new())).is_none());
+    }
+
+    #[test]
+    fn lid_sender_matches_by_its_phone_number() {
+        let lid = "225172284010570@lid";
+        let mut message = text(lid, lid, "oi");
+        // Sem o telefone, o LID não está na lista.
+        assert!(payload(&message, &allowed()).is_none());
+
+        message.sender_phone = Some(OWNER.to_string());
+        let body = payload(&message, &allowed()).expect("deve sair pelo telefone");
+        assert_eq!(body["from"], OWNER);
+        assert_eq!(body["chatId"], lid);
     }
 
     #[test]

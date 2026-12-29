@@ -15,6 +15,7 @@ import {
   parseRoutesInput,
   type Settings,
 } from './config.ts'
+import { statusLook } from './status.ts'
 import { Supervisor, type Child } from './supervisor.ts'
 
 const API_TOKEN_KEY = 'apiToken'
@@ -44,11 +45,36 @@ export default function activate(orca: OrcaWorkerApi): void {
   }) as never)
 
   void startBridge().catch((err: unknown) => log(`o bridge não iniciou: ${message(err)}`))
+
+  // O item da barra de status faz o Orca manter este worker vivo enquanto o plugin estiver
+  // ativo (sem ele, o worker é encerrado por ociosidade e o bridge morre junto). Aqui ele também
+  // mostra o estado da sessão.
+  statusTimer = setInterval(() => void refreshStatusBar(), STATUS_POLL_MS)
+  void refreshStatusBar()
 }
 
 export async function deactivate(): Promise<void> {
+  if (statusTimer !== null) clearInterval(statusTimer)
+  statusTimer = null
   context?.supervisor.stop()
   context = null
+}
+
+const STATUS_POLL_MS = 15_000
+const STATUS_ITEM = 'bridge'
+let statusTimer: ReturnType<typeof setInterval> | null = null
+
+async function refreshStatusBar(): Promise<void> {
+  if (context === null) return
+  const { orca, supervisor } = context
+  try {
+    const settings = normalizeSettings(await readSettings(settingsFile()))
+    const apiToken = await orca.secrets.get(API_TOKEN_KEY)
+    const session = apiToken === null ? null : await probeSession(settings.bind, apiToken)
+    await orca.host.call('statusBar.update', { id: STATUS_ITEM, ...statusLook(supervisor.running(), session) })
+  } catch {
+    // Sem barra de status (ou configuração ilegível): o bridge segue rodando do mesmo jeito.
+  }
 }
 
 function current(): Context {
@@ -66,6 +92,8 @@ async function startBridge(): Promise<void> {
   const settings = normalizeSettings(await readSettings(settingsFile()))
   if (settings.routes.length === 0) {
     orca.log('sem rotas de bot: o bridge sobe, mas nenhuma mensagem chega a um bot')
+  } else {
+    orca.log(`iniciando o bridge com ${settings.routes.length} rota(s) de bot`)
   }
 
   const apiToken = (await orca.secrets.get(API_TOKEN_KEY)) ?? (await createSecret(orca, API_TOKEN_KEY))
