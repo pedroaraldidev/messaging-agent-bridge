@@ -14,12 +14,14 @@
       background: var(--orca-bg, Canvas);
     }
     h1 { font-size: 16px; margin: 0 0 4px; }
-    h2 { font-size: 14px; margin: 20px 0 8px; }
-    p { margin: 4px 0 8px; opacity: 0.8; }
+    h2 { font-size: 14px; margin: 0 0 8px; }
+    p { margin: 4px 0 8px; opacity: 0.85; }
     ol { margin: 6px 0 8px; padding-left: 20px; opacity: 0.9; }
     li { margin: 4px 0; }
     label { display: block; margin: 10px 0 4px; font-weight: 600; }
-    input, textarea {
+    label.check { display: flex; align-items: center; gap: 6px; font-weight: 400; margin: 8px 0; }
+    label.check input { width: auto; }
+    input {
       width: 100%;
       box-sizing: border-box;
       padding: 6px 8px;
@@ -29,7 +31,7 @@
       border: 1px solid rgba(127, 127, 127, 0.5);
       border-radius: 6px;
     }
-    textarea { min-height: 88px; resize: vertical; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+    input:disabled { opacity: 0.45; }
     button {
       font: inherit;
       padding: 6px 12px;
@@ -42,16 +44,26 @@
     }
     button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
     button:disabled { opacity: 0.5; cursor: default; }
+    section { border: 1px solid rgba(127, 127, 127, 0.3); border-radius: 10px; padding: 12px 14px; margin: 14px 0; }
     .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
-    .dot { width: 10px; height: 10px; border-radius: 50%; background: #9ca3af; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: #9ca3af; flex: none; }
     .dot.ok { background: #16a34a; }
     .dot.wait { background: #d97706; }
     .dot.off { background: #dc2626; }
     .error { color: #dc2626; margin: 8px 0; white-space: pre-wrap; }
-    .notice { font-size: 12px; opacity: 0.7; margin-top: 8px; }
-    .warn { color: #b45309; font-size: 12px; margin-top: 8px; }
-    details { margin: 10px 0; }
+    .notice { font-size: 12px; opacity: 0.7; margin: 6px 0 0; }
+    .warn { color: #b45309; font-size: 12px; margin: 6px 0; }
+    .card { border: 1px solid rgba(127, 127, 127, 0.4); border-radius: 8px; padding: 10px; margin: 10px 0; }
+    .card-head { display: flex; justify-content: space-between; align-items: center; }
+    .card-head button { margin: 0; }
+    .steps { display: flex; gap: 6px; font-size: 12px; opacity: 0.7; margin-bottom: 8px; }
+    .steps span.on { opacity: 1; font-weight: 600; }
+    details { margin: 8px 0; }
     summary { cursor: pointer; font-weight: 600; }
+    .list { margin: 4px 0 8px; padding-left: 18px; }
+    .list li { font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; }
+    .check-item { display: flex; gap: 8px; align-items: flex-start; margin: 6px 0; }
+    .check-item .mark { width: 18px; text-align: center; flex: none; }
     #qr { width: 220px; height: 220px; margin: 8px 0; background: #fff; padding: 8px; border-radius: 8px; }
     #qr svg { width: 100%; height: 100%; display: block; }
   </style>
@@ -63,55 +75,84 @@
 
   <div id="error" class="error" hidden></div>
 
-  <h2>Status</h2>
-  <div class="row"><span id="running-dot" class="dot"></span><span id="running-text">Verificando…</span></div>
-  <div class="row"><span id="session-dot" class="dot"></span><span id="session-text">—</span></div>
-  <div class="row">
+  <section>
+    <h2>O que falta fazer</h2>
+    <div class="check-item"><span id="mark-bots" class="mark">○</span><span id="text-bots">Escolher os bots e os números de cada um</span></div>
+    <div class="check-item"><span id="mark-run" class="mark">○</span><span id="text-run">Iniciar o bridge</span></div>
+    <div class="check-item"><span id="mark-phone" class="mark">○</span><span id="text-phone">Conectar o telefone (ler o QR)</span></div>
+  </section>
+
+  <section>
+    <h2>1. Bots e números</h2>
+    <p id="routes-summary">Nenhum bot configurado ainda.</p>
+    <ul id="routes-list" class="list"></ul>
+    <button id="configure" class="primary" type="button">Configurar bots</button>
+
+    <div id="wizard" hidden>
+      <div class="steps"><span id="step-1">1. Bots e números</span> · <span id="step-2">2. Revisar</span></div>
+      <div id="wizard-body"></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. Bridge</h2>
+    <div class="row"><span id="running-dot" class="dot"></span><span id="running-text">Verificando…</span></div>
+    <div class="row"><span id="session-dot" class="dot"></span><span id="session-text">—</span></div>
     <button id="start" type="button">Iniciar</button>
     <button id="stop" type="button">Parar</button>
-  </div>
+  </section>
 
-  <h2>Conectar telefone</h2>
-  <div id="pair-hint" class="notice">Quando o bridge estiver rodando e sem sessão, o QR aparece aqui.</div>
-  <div id="qr" hidden></div>
-
-  <h2>Bots e números</h2>
-  <form id="routes-form">
-    <label for="routes">Uma linha por bot: URL do webhook | números</label>
-    <textarea id="routes" placeholder="https://… | 5511999999999, 5511888888888&#10;https://… | *"></textarea>
-    <p class="notice">Números com DDI e DDD, separados por vírgula. <strong>*</strong> quer dizer qualquer número. Um número só vai para o primeiro bot da lista que o atende.</p>
-    <p class="warn">Com <strong>*</strong>, qualquer pessoa que mandar mensagem privada ao número chega ao bot.</p>
-    <button class="primary" type="submit">Salvar</button>
-  </form>
+  <section>
+    <h2>3. Conectar telefone</h2>
+    <p id="pair-hint" class="notice">Quando o bridge estiver rodando e sem sessão, o QR aparece aqui.</p>
+    <div id="qr" hidden></div>
+  </section>
 
   <details>
-    <summary>Como pegar a URL do webhook do bot</summary>
-    <ol>
-      <li>No Orca, abra <strong>Configurações › Bots › (nome do bot) › Webhooks</strong>.</li>
-      <li>Se o bot não tiver um webhook, peça ao próprio bot, no chat dele, para criar um webhook de recebimento de mensagens.</li>
-      <li>No card do webhook, clique em <strong>Copiar URL</strong>.</li>
-      <li>Cole a URL aqui, no começo da linha do bot, e depois de <strong>|</strong> os números dele.</li>
-    </ol>
-    <p class="warn">A URL é um segredo: quem a tiver pode mandar mensagens ao bot. Não cole em chats, prints ou suporte. Não monte a URL à mão; ela tem uma chave no final.</p>
-    <p class="notice">Passo a passo do guia do Messenger Relay, que usa o mesmo webhook do Orca. Se o nome de algum menu for diferente no seu Orca, siga o nome que estiver na tela.</p>
+    <summary>Token do webhook (opcional)</summary>
+    <form id="token">
+      <label for="webhookToken">Token enviado a todos os bots</label>
+      <input id="webhookToken" type="password" autocomplete="off" />
+      <p class="notice">Guardado nos segredos do plugin, e não é mostrado de volta.</p>
+      <button class="primary" type="submit">Salvar token</button>
+      <button id="clear-token" type="button">Remover</button>
+    </form>
   </details>
-
-  <h2>Token do webhook</h2>
-  <form id="token">
-    <label for="webhookToken">Token (opcional)</label>
-    <input id="webhookToken" type="password" autocomplete="off" />
-    <p class="notice">Vale para todas as rotas. Guardado nos segredos do plugin, e não é mostrado de volta.</p>
-    <button class="primary" type="submit">Salvar token</button>
-    <button id="clear-token" type="button">Remover</button>
-  </form>
 
   <script>
     const $ = (id) => document.getElementById(id);
-    let busy = false;
+    const state = {
+      busy: false,
+      savedRoutes: '',
+      running: false,
+      session: null,
+      hasWebhookToken: false,
+      draft: [],
+      step: 'bots',
+      wizardOpen: false,
+    };
+
+    /* ---------- helpers ---------- */
+
+    function h(tag, props, ...children) {
+      const node = document.createElement(tag);
+      for (const [key, value] of Object.entries(props || {})) {
+        if (key === 'class') node.className = value;
+        else if (key === 'onclick' || key === 'oninput' || key === 'onchange') {
+          node.addEventListener(key.slice(2), value);
+        } else if (key === 'value') node.value = value;
+        else if (key === 'checked' || key === 'disabled') node[key] = value;
+        else node.setAttribute(key, value);
+      }
+      for (const child of children.flat()) {
+        if (child === null || child === undefined || child === false) continue;
+        node.append(child);
+      }
+      return node;
+    }
 
     function showError(err) {
-      const text = err && err.message ? err.message : String(err);
-      $('error').textContent = text;
+      $('error').textContent = err && err.message ? err.message : String(err);
       $('error').hidden = false;
     }
 
@@ -125,16 +166,209 @@
       return orca.plugin.request(name, input || {});
     }
 
+    function digitsOf(text) {
+      return text.split(/[,;]/).map((part) => part.replace(/\D/g, '')).filter((part) => part !== '');
+    }
+
+    /** Linhas salvas (`URL | números`) viram rascunho do assistente. */
+    function parseRoutes(text) {
+      const bots = [];
+      for (const raw of text.split('\n')) {
+        const line = raw.trim();
+        if (line === '') continue;
+        const bar = line.indexOf('|');
+        const url = bar < 0 ? line : line.slice(0, bar).trim();
+        const parts = bar < 0 ? [] : line.slice(bar + 1).split(',').map((p) => p.trim()).filter((p) => p !== '');
+        const anyone = parts.includes('*');
+        bots.push({ url, numbers: parts.filter((p) => p !== '*').join(', '), anyone });
+      }
+      return bots;
+    }
+
+    function blankBot() {
+      return { url: '', numbers: '', anyone: false };
+    }
+
+    /** Primeiro problema encontrado no rascunho, em português, ou `null`. */
+    function draftProblem() {
+      if (state.draft.length === 0) return 'Adicione pelo menos um bot.';
+      for (let i = 0; i < state.draft.length; i += 1) {
+        const bot = state.draft[i];
+        const label = `Bot ${i + 1}`;
+        if (!/^https?:\/\/\S+$/.test(bot.url.trim())) {
+          return `${label}: a URL precisa começar com https:// (ou http://) e ser a URL copiada do Orca.`;
+        }
+        if (!bot.anyone && digitsOf(bot.numbers).length === 0) {
+          return `${label}: informe pelo menos um número com DDI e DDD, ou marque "qualquer número".`;
+        }
+      }
+      return null;
+    }
+
+    function draftText() {
+      return state.draft
+        .map((bot) => `${bot.url.trim()} | ${bot.anyone ? '*' : digitsOf(bot.numbers).join(', ')}`)
+        .join('\n');
+    }
+
+    /* ---------- assistente ---------- */
+
+    function botCard(bot, index) {
+      const removable = state.draft.length > 1;
+      return h('div', { class: 'card' },
+        h('div', { class: 'card-head' },
+          h('strong', {}, `Bot ${index + 1}`),
+          removable
+            ? h('button', { type: 'button', onclick: () => { state.draft.splice(index, 1); renderWizard(); } }, 'Remover')
+            : null,
+        ),
+        h('label', { for: `url-${index}` }, 'URL do webhook deste bot'),
+        h('input', {
+          id: `url-${index}`,
+          type: 'url',
+          placeholder: 'https://…',
+          value: bot.url,
+          oninput: (event) => { bot.url = event.target.value; },
+        }),
+        h('details', {},
+          h('summary', {}, 'Onde encontro essa URL?'),
+          h('ol', {},
+            h('li', {}, 'No Orca, abra Configurações › Bots › (nome do bot) › Webhooks.'),
+            h('li', {}, 'Se o bot não tiver webhook, peça ao próprio bot, no chat dele, para criar um webhook de recebimento de mensagens.'),
+            h('li', {}, 'No card do webhook, clique em Copiar URL e cole aqui.'),
+          ),
+          h('p', { class: 'warn' }, 'A URL é um segredo: quem a tiver pode mandar mensagens ao bot. Não monte a URL à mão.'),
+        ),
+        h('label', { for: `nums-${index}` }, 'Números que falam com este bot'),
+        h('input', {
+          id: `nums-${index}`,
+          placeholder: '5511999999999, 5511888888888',
+          value: bot.numbers,
+          disabled: bot.anyone,
+          oninput: (event) => { bot.numbers = event.target.value; },
+        }),
+        h('label', { class: 'check' },
+          h('input', {
+            type: 'checkbox',
+            checked: bot.anyone,
+            onchange: (event) => { bot.anyone = event.target.checked; renderWizard(); },
+          }),
+          'Qualquer número pode falar com este bot',
+        ),
+        bot.anyone ? h('p', { class: 'warn' }, 'Qualquer pessoa que mandar mensagem privada ao número chega a este bot.') : null,
+      );
+    }
+
+    function renderWizard() {
+      const body = $('wizard-body');
+      body.replaceChildren();
+      $('step-1').className = state.step === 'bots' ? 'on' : '';
+      $('step-2').className = state.step === 'review' ? 'on' : '';
+
+      if (state.step === 'bots') {
+        body.append(
+          h('p', {}, 'Cada bot do Orca recebe as mensagens dos números que você colocar nele. Um número só vai para o primeiro bot da lista que o atende.'),
+          ...state.draft.map((bot, index) => botCard(bot, index)),
+          h('button', { type: 'button', onclick: () => { state.draft.push(blankBot()); renderWizard(); } }, '+ Adicionar outro bot'),
+          h('div', { class: 'row' },
+            h('button', { type: 'button', onclick: closeWizard }, 'Cancelar'),
+            h('button', { class: 'primary', type: 'button', onclick: goToReview }, 'Próximo'),
+          ),
+        );
+        return;
+      }
+
+      body.append(
+        h('p', {}, 'Confira antes de salvar. Ao salvar, o bridge é reiniciado com essa configuração.'),
+        ...state.draft.map((bot, index) => h('div', { class: 'card' },
+          h('strong', {}, `Bot ${index + 1}`),
+          h('div', { class: 'notice' }, bot.url.trim()),
+          h('div', {}, bot.anyone ? 'Atende: qualquer número' : `Atende: ${digitsOf(bot.numbers).join(', ')}`),
+        )),
+        state.draft.some((bot) => bot.anyone)
+          ? h('p', { class: 'warn' }, 'Há um bot aberto a qualquer número. Confirme que é isso mesmo.')
+          : null,
+        h('div', { class: 'row' },
+          h('button', { type: 'button', onclick: () => { state.step = 'bots'; renderWizard(); } }, 'Voltar'),
+          h('button', { class: 'primary', type: 'button', disabled: state.busy, onclick: saveWizard }, 'Salvar e iniciar'),
+        ),
+      );
+    }
+
+    function openWizard() {
+      state.draft = parseRoutes(state.savedRoutes);
+      if (state.draft.length === 0) state.draft = [blankBot()];
+      state.step = 'bots';
+      state.wizardOpen = true;
+      $('wizard').hidden = false;
+      $('configure').hidden = true;
+      renderWizard();
+    }
+
+    function closeWizard() {
+      state.wizardOpen = false;
+      $('wizard').hidden = true;
+      $('configure').hidden = false;
+      clearError();
+    }
+
+    function goToReview() {
+      const problem = draftProblem();
+      if (problem) {
+        showError(problem);
+        return;
+      }
+      clearError();
+      state.step = 'review';
+      renderWizard();
+    }
+
+    async function saveWizard() {
+      const problem = draftProblem();
+      if (problem) {
+        state.step = 'bots';
+        showError(problem);
+        renderWizard();
+        return;
+      }
+      state.busy = true;
+      try {
+        const view = await call('bridge.saveSettings', { routes: draftText() });
+        closeWizard();
+        render(view);
+      } catch (err) {
+        showError(err);
+      } finally {
+        state.busy = false;
+        if (state.wizardOpen) renderWizard();
+      }
+    }
+
+    /* ---------- estado ---------- */
+
     function render(view) {
-      $('running-dot').className = 'dot ' + (view.running ? 'ok' : 'off');
-      $('running-text').textContent = view.running ? 'Bridge rodando' : 'Bridge parado';
+      state.running = !!view.running;
+      state.session = view.session || null;
+      state.hasWebhookToken = !!view.hasWebhookToken;
+
+      if (view.settings) state.savedRoutes = view.settings.routes;
+      const bots = parseRoutes(state.savedRoutes);
+      $('routes-summary').textContent = bots.length === 0
+        ? 'Nenhum bot configurado ainda.'
+        : `${bots.length} bot(s) configurado(s).`;
+      $('routes-list').replaceChildren(...bots.map((bot, index) => h('li', {},
+        `Bot ${index + 1}: ${bot.anyone ? 'qualquer número' : bot.numbers || 'sem números'}`,
+      )));
+
+      $('running-dot').className = 'dot ' + (state.running ? 'ok' : 'off');
+      $('running-text').textContent = state.running ? 'Bridge rodando' : 'Bridge parado';
 
       const labels = {
         connected: ['ok', 'WhatsApp conectado'],
         awaiting_pairing: ['wait', 'Aguardando leitura do QR'],
         disconnected: ['off', 'WhatsApp desconectado'],
       };
-      const [tone, text] = labels[view.session] || ['off', 'API do bridge não responde'];
+      const [tone, text] = labels[state.session] || ['off', 'API do bridge não responde'];
       $('session-dot').className = 'dot ' + tone;
       $('session-text').textContent = text;
 
@@ -147,20 +381,24 @@
       } else {
         $('qr').hidden = true;
         $('qr').innerHTML = '';
-        $('pair-hint').textContent = view.session === 'connected'
+        $('pair-hint').textContent = state.session === 'connected'
           ? 'Telefone pareado.'
           : 'Quando o bridge estiver rodando e sem sessão, o QR aparece aqui.';
       }
 
-      // Não sobrescreve o que a pessoa está digitando.
-      if (view.settings && !$('routes-form').contains(document.activeElement)) {
-        $('routes').value = view.settings.routes;
-      }
-      $('clear-token').disabled = !view.hasWebhookToken;
+      const configured = bots.length > 0;
+      $('mark-bots').textContent = configured ? '✓' : '○';
+      $('mark-run').textContent = state.running ? '✓' : '○';
+      $('mark-phone').textContent = state.session === 'connected' ? '✓' : '○';
+      $('text-bots').textContent = configured
+        ? 'Bots e números escolhidos'
+        : 'Escolher os bots e os números de cada um';
+
+      $('clear-token').disabled = !state.hasWebhookToken;
     }
 
     async function refresh() {
-      if (busy) return;
+      if (state.busy) return;
       try {
         render(await call('bridge.status'));
       } catch (err) {
@@ -169,23 +407,21 @@
     }
 
     async function act(fn) {
-      busy = true;
+      state.busy = true;
       try {
         render(await fn());
       } catch (err) {
         showError(err);
       } finally {
-        busy = false;
+        state.busy = false;
       }
     }
 
+    /* ---------- eventos ---------- */
+
+    $('configure').addEventListener('click', openWizard);
     $('start').addEventListener('click', () => act(() => call('bridge.start')));
     $('stop').addEventListener('click', () => act(() => call('bridge.stop')));
-
-    $('routes-form').addEventListener('submit', (event) => {
-      event.preventDefault();
-      act(() => call('bridge.saveSettings', { routes: $('routes').value }));
-    });
 
     $('token').addEventListener('submit', (event) => {
       event.preventDefault();
