@@ -20,3 +20,10 @@ pub trait WhatsAppSessionPort: Send + Sync {
     /// Envia um texto para a conversa `chat` (o mesmo identificador que chega em `IncomingMessage`).
     async fn send_text(&self, chat: &str, text: &str) -> Result<(), AppError>;
 }
+
+/// Porta para entregar mensagens ao webhook do bot. A implementação HTTP fica em `infra`.
+#[async_trait]
+pub trait WebhookPort: Send + Sync {
+    /// Envia o corpo JSON já montado. `Err` quando o destino recusou ou não respondeu.
+    async fn post(&self, body: &str) -> Result<(), AppError>;
+}

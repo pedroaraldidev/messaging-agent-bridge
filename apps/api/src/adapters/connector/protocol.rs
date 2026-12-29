@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 
+use crate::domain::chat::{is_private_chat, phone_digits};
 use crate::domain::message::{Content, IncomingMessage, Media, MediaKind};
 use crate::domain::session::SessionState;
 
@@ -115,22 +116,6 @@ pub fn inbound_params(message: &IncomingMessage, allowed: &[String]) -> Option<V
         }
     }
     Some(params)
-}
-
-/// Conversas privadas: contato (`@s.whatsapp.net`) ou identificador oculto (`@lid`).
-fn is_private_chat(chat: &str) -> bool {
-    chat.ends_with("@s.whatsapp.net") || chat.ends_with("@lid")
-}
-
-/// Só os dígitos do usuário (antes do `@`), como a lista de permitidos do relay.
-fn phone_digits(value: &str) -> String {
-    value
-        .split('@')
-        .next()
-        .unwrap_or("")
-        .chars()
-        .filter(char::is_ascii_digit)
-        .collect()
 }
 
 fn media_kind(kind: MediaKind) -> &'static str {

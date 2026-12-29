@@ -32,6 +32,11 @@ Copie `apps/api/.env.example` e ajuste. Variáveis:
 - `WHATSAPP_SESSION_DB`: banco da sessão (padrão `data/whatsapp-session.db`)
 - `HTTP_BIND`: endereço da API (padrão `127.0.0.1:8080`)
 - `API_TOKEN`: obrigatório no modo `http`
+- `WEBHOOK_URL`: (opcional, modo `http`) URL do webhook do bot. Cada mensagem de um número permitido é enviada por POST, no formato do relay do Orca (esquema 1), com `X-Relay-Schema: 1`
+- `WEBHOOK_TOKEN`: (opcional) enviado ao webhook em `Authorization: Bearer`
+- `ALLOWED_NUMBERS`: números separados por vírgula, com DDI e DDD. Só conversas privadas desses números vão ao webhook. Vazio: nada sai
+
+Falhas de entrega são tentadas até 4 vezes (1 s, 2 s, 4 s). Depois disso a mensagem é descartada e o id dela vai para o log.
 
 ## Desenvolvimento
 

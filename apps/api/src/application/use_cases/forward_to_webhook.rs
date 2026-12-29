@@ -1,0 +1,287 @@
+//! Caso de uso: entregar cada mensagem recebida de um contato permitido ao webhook do bot.
+//! O formato segue o do relay do Orca (esquema 1): os campos de uma mensagem, mais `messages`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+
+use crate::application::ports::WebhookPort;
+use crate::domain::chat::{is_private_chat, phone_digits};
+use crate::domain::message::{Content, IncomingMessage, Media, MediaKind};
+
+/// Tentativas por mensagem, com pausa dobrando a cada uma (1 s, 2 s, 4 s).
+const MAX_ATTEMPTS: u32 = 4;
+
+pub struct ForwardToWebhookUseCase<W: WebhookPort> {
+    webhook: Arc<W>,
+    allowed: Vec<String>,
+}
+
+impl<W: WebhookPort> ForwardToWebhookUseCase<W> {
+    /// `allowed` são os números já sem símbolos. Lista vazia não entrega nada.
+    pub fn new(webhook: Arc<W>, allowed: Vec<String>) -> Self {
+        Self { webhook, allowed }
+    }
+
+    /// Lê as mensagens até o canal fechar. Cada uma sai sozinha, sem agrupar.
+    pub async fn run(self, mut incoming: broadcast::Receiver<IncomingMessage>) {
+        loop {
+            match incoming.recv().await {
+                Ok(message) => self.deliver(&message).await,
+                Err(broadcast::error::RecvError::Lagged(missed)) => {
+                    tracing::warn!("{missed} mensagens não foram entregues ao webhook a tempo");
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+
+    async fn deliver(&self, message: &IncomingMessage) {
+        let Some(payload) = payload(message, &self.allowed) else {
+            return;
+        };
+        let body = payload.to_string();
+
+        let mut delay = Duration::from_secs(1);
+        for attempt in 1..=MAX_ATTEMPTS {
+            match self.webhook.post(&body).await {
+                Ok(()) => return,
+                Err(e) if attempt == MAX_ATTEMPTS => {
+                    // Sem conteúdo da mensagem no log: só o id e o motivo.
+                    tracing::warn!("webhook recusou a mensagem {}: {e}", message.id);
+                    return;
+                }
+                Err(e) => {
+                    tracing::debug!("tentativa {attempt} do webhook falhou: {e}");
+                    tokio::time::sleep(delay).await;
+                    delay *= 2;
+                }
+            }
+        }
+    }
+}
+
+/// Monta o corpo do webhook para uma mensagem. `None` quando ela não deve sair daqui:
+/// fora de conversa privada ou de um número permitido.
+pub fn payload(message: &IncomingMessage, allowed: &[String]) -> Option<Value> {
+    if !is_private_chat(&message.chat) {
+        return None;
+    }
+    let sender = phone_digits(&message.sender);
+    if !allowed.contains(&sender) {
+        return None;
+    }
+
+    let mut entry = json!({
+        "channel": "whatsapp",
+        "chatId": message.chat,
+        "from": sender,
+        "messageId": message.id,
+        "text": "",
+        "ts": iso_utc(message.timestamp),
+    });
+    if let Some(name) = &message.sender_name {
+        entry["fromName"] = json!(name);
+    }
+    match &message.content {
+        Content::Text(text) => entry["text"] = json!(text),
+        Content::Media(media) => apply_media(&mut entry, media),
+    }
+
+    // Mensagem única: o corpo traz os próprios campos e `messages` com ela mesma.
+    let mut body = entry.clone();
+    body["messages"] = json!([entry]);
+    Some(body)
+}
+
+fn apply_media(entry: &mut Value, media: &Media) {
+    entry["text"] = json!(media.caption.clone().unwrap_or_default());
+    match (media.kind, &media.path) {
+        (MediaKind::Video, _) => entry["mediaError"] = json!("video is not supported"),
+        (_, Some(path)) => {
+            let mut attachment = json!({"path": path.to_string_lossy().into_owned()});
+            if let Some(mime) = &media.mime_type {
+                attachment["mime"] = json!(mime);
+            }
+            if let Some(name) = &media.file_name {
+                attachment["name"] = json!(name);
+            }
+            entry["attachments"] = json!([attachment]);
+        }
+        (_, None) => entry["mediaError"] = json!("download failed"),
+    }
+}
+
+/// Data e hora UTC no formato ISO 8601 com milissegundos (`2001-09-09T01:46:40.000Z`).
+pub fn iso_utc(unix_seconds: i64) -> String {
+    let days = unix_seconds.div_euclid(86_400);
+    let secs_of_day = unix_seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000Z",
+        secs_of_day / 3600,
+        secs_of_day % 3600 / 60,
+        secs_of_day % 60
+    )
+}
+
+/// Dias desde 1970-01-01 para (ano, mês, dia), no calendário gregoriano.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::application::error::AppError;
+
+    const OWNER: &str = "5511999000002";
+
+    fn allowed() -> Vec<String> {
+        vec![OWNER.to_string()]
+    }
+
+    fn text(chat: &str, sender: &str, body: &str) -> IncomingMessage {
+        IncomingMessage {
+            id: "3EB0A1".into(),
+            chat: chat.into(),
+            sender: sender.into(),
+            sender_name: Some("Ana".into()),
+            timestamp: 1_000_000_000,
+            content: Content::Text(body.into()),
+        }
+    }
+
+    #[test]
+    fn iso_dates_match_the_calendar() {
+        assert_eq!(iso_utc(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(iso_utc(1_000_000_000), "2001-09-09T01:46:40.000Z");
+        assert_eq!(iso_utc(1_709_164_800), "2024-02-29T00:00:00.000Z");
+    }
+
+    #[test]
+    fn payload_carries_the_message_and_repeats_it_in_messages() {
+        let chat = format!("{OWNER}@s.whatsapp.net");
+        let body = payload(&text(&chat, &chat, "oi"), &allowed()).expect("deve sair");
+
+        assert_eq!(body["channel"], "whatsapp");
+        assert_eq!(body["chatId"], chat);
+        assert_eq!(body["from"], OWNER);
+        assert_eq!(body["fromName"], "Ana");
+        assert_eq!(body["messageId"], "3EB0A1");
+        assert_eq!(body["text"], "oi");
+        assert_eq!(body["ts"], "2001-09-09T01:46:40.000Z");
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(body["messages"][0]["text"], "oi");
+        assert!(body["messages"][0].get("messages").is_none());
+    }
+
+    #[test]
+    fn payload_skips_strangers_groups_and_empty_allowlist() {
+        let stranger = "5511888000001@s.whatsapp.net";
+        assert!(payload(&text(stranger, stranger, "oi"), &allowed()).is_none());
+
+        let group = "120363@g.us";
+        let member = format!("{OWNER}@s.whatsapp.net");
+        assert!(payload(&text(group, &member, "oi"), &allowed()).is_none());
+
+        let chat = format!("{OWNER}@s.whatsapp.net");
+        assert!(payload(&text(&chat, &chat, "oi"), &[]).is_none());
+    }
+
+    #[test]
+    fn media_becomes_an_attachment_or_a_media_error() {
+        let chat = format!("{OWNER}@s.whatsapp.net");
+        let media = |kind, path: Option<PathBuf>| IncomingMessage {
+            content: Content::Media(Media {
+                kind,
+                mime_type: Some("image/jpeg".into()),
+                caption: Some("olha".into()),
+                file_name: None,
+                path,
+            }),
+            ..text(&chat, &chat, "")
+        };
+
+        let with_file = payload(
+            &media(MediaKind::Image, Some(PathBuf::from("data/media/3EB0.jpg"))),
+            &allowed(),
+        )
+        .unwrap();
+        assert_eq!(with_file["text"], "olha");
+        assert!(
+            with_file["attachments"][0]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("3EB0.jpg")
+        );
+
+        let failed = payload(&media(MediaKind::Image, None), &allowed()).unwrap();
+        assert_eq!(failed["mediaError"], "download failed");
+
+        let video = payload(
+            &media(MediaKind::Video, Some(PathBuf::from("data/media/3EB0.mp4"))),
+            &allowed(),
+        )
+        .unwrap();
+        assert_eq!(video["mediaError"], "video is not supported");
+        assert!(video.get("attachments").is_none());
+    }
+
+    struct FlakyWebhook {
+        failures_left: Mutex<u32>,
+        bodies: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl WebhookPort for FlakyWebhook {
+        async fn post(&self, body: &str) -> Result<(), AppError> {
+            self.bodies.lock().unwrap().push(body.to_string());
+            let mut left = self.failures_left.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                return Err(AppError::Connector("indisponível".into()));
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_until_the_webhook_accepts() {
+        let webhook = Arc::new(FlakyWebhook {
+            failures_left: Mutex::new(2),
+            bodies: Mutex::new(Vec::new()),
+        });
+        let (tx, rx) = broadcast::channel(8);
+        let chat = format!("{OWNER}@s.whatsapp.net");
+        let use_case = ForwardToWebhookUseCase::new(Arc::clone(&webhook), allowed());
+        let task = tokio::spawn(use_case.run(rx));
+
+        tx.send(text(&chat, &chat, "oi")).unwrap();
+        drop(tx);
+        task.await.unwrap();
+
+        assert_eq!(webhook.bodies.lock().unwrap().len(), 3);
+    }
+}
