@@ -24,6 +24,15 @@
         },
         "entry": "orca-plugin/panel/index.html"
       }
+    ],
+    "statusBarItems": [
+      {
+        "id": "bridge",
+        "text": "WhatsApp",
+        "icon": "plug",
+        "tone": "neutral",
+        "tooltip": "Messaging Agent Bridge: estado da conexão com o WhatsApp"
+      }
     ]
   },
   "capabilities": [

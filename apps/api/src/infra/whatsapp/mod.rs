@@ -16,6 +16,7 @@ use whatsapp_rust::{Jid, SendRequest};
 
 use crate::application::error::AppError;
 use crate::application::ports::WhatsAppSessionPort;
+use crate::domain::chat::phone_digits;
 use crate::domain::message::{Content, IncomingMessage};
 use crate::domain::session::{SessionSnapshot, SessionState};
 
@@ -78,23 +79,77 @@ const STATUS_BROADCAST: &str = "status@broadcast";
 
 /// Repassa só mensagens de conversas, recebidas de outras pessoas, com texto ou mídia.
 async fn forward(tx: &broadcast::Sender<IncomingMessage>, ctx: &MessageContext, media_dir: &Path) {
-    let chat = ctx.info.source.chat.to_string();
-    if ctx.info.source.is_from_me || chat == STATUS_BROADCAST {
+    let source = &ctx.info.source;
+    let chat = source.chat.to_string();
+    // Todo evento recebido vai para o log, com os endereços como o bridge os vê (sem conteúdo).
+    let alt = |jid: &Option<Jid>| jid.as_ref().map_or_else(|| "-".to_string(), Jid::to_string);
+    tracing::info!(
+        id = %ctx.info.id,
+        chat = %chat,
+        sender = %source.sender,
+        sender_alt = %alt(&source.sender_alt),
+        recipient = %alt(&source.recipient),
+        recipient_alt = %alt(&source.recipient_alt),
+        addressing = ?source.addressing_mode,
+        from_me = source.is_from_me,
+        group = source.is_group,
+        "evento de mensagem recebido"
+    );
+    if source.is_from_me {
+        tracing::info!(id = %ctx.info.id, "ignorada: enviada por este próprio número");
+        return;
+    }
+    if chat == STATUS_BROADCAST {
+        tracing::info!(id = %ctx.info.id, "ignorada: status do WhatsApp");
         return;
     }
     let Some(content) = content_of(ctx, media_dir).await else {
+        tracing::info!(id = %ctx.info.id, "ignorada: sem texto nem mídia suportada");
         return;
     };
+    let sender_phone = sender_phone(ctx).await;
+    tracing::info!(id = %ctx.info.id, sender_phone = sender_phone.as_deref().unwrap_or("-"), "telefone do remetente");
     // Sem assinante, o envio falha; é esperado quando ninguém está ouvindo.
     let push_name = ctx.info.push_name.to_string();
     let _ = tx.send(IncomingMessage {
         id: ctx.info.id.to_string(),
         chat,
         sender: ctx.info.source.sender.to_string(),
+        sender_phone,
         sender_name: (!push_name.is_empty()).then_some(push_name),
         timestamp: ctx.info.timestamp.as_secs(),
         content,
     });
+}
+
+/// Telefone do remetente (só dígitos). Com endereçamento por telefone, é o próprio `sender`. Com
+/// LID, vem do número que o WhatsApp manda junto (`sender_alt`) ou do mapeamento LID↔telefone
+/// guardado na sessão. `None` quando não dá para saber.
+async fn sender_phone(ctx: &MessageContext) -> Option<String> {
+    let source = &ctx.info.source;
+    let digits = |jid: &Jid| Some(phone_digits(&jid.to_string())).filter(|d| !d.is_empty());
+    if source.sender.server.is_pn_family() {
+        return digits(&source.sender);
+    }
+    if !source.sender.server.is_lid_family() {
+        return None;
+    }
+    if let Some(alt) = source
+        .sender_alt
+        .as_ref()
+        .filter(|j| j.server.is_pn_family())
+    {
+        return digits(alt);
+    }
+    match ctx.client.get_lid_pn_entry(&source.sender).await {
+        Ok(entry) => entry
+            .map(|e| phone_digits(&e.phone_number))
+            .filter(|d| !d.is_empty()),
+        Err(e) => {
+            tracing::warn!(id = %ctx.info.id, "não foi possível ler o mapeamento LID↔telefone: {e}");
+            None
+        }
+    }
 }
 
 fn update(state: &Mutex<SessionSnapshot>, value: SessionState, pairing_code: Option<String>) {

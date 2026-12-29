@@ -9,11 +9,24 @@ pub struct IncomingMessage {
     pub chat: String,
     /// Quem enviou dentro da conversa (em grupo, é o participante).
     pub sender: String,
+    /// Número de telefone do remetente (só dígitos), quando conhecido. Com endereçamento por LID,
+    /// `sender` traz o identificador oculto e este campo traz o número.
+    pub sender_phone: Option<String>,
     /// Nome que o remetente mostra no WhatsApp, se houver.
     pub sender_name: Option<String>,
     /// Momento do envio, em segundos desde a época Unix.
     pub timestamp: i64,
     pub content: Content,
+}
+
+impl IncomingMessage {
+    /// Número usado para casar com as listas de permitidos: o telefone, se conhecido; senão, os
+    /// dígitos de `sender`.
+    pub fn sender_number(&self) -> String {
+        self.sender_phone
+            .clone()
+            .unwrap_or_else(|| crate::domain::chat::phone_digits(&self.sender))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -60,6 +60,7 @@ mod tests {
             id: "ABC1".into(),
             chat: "5511999000002@s.whatsapp.net".into(),
             sender: "5511999000002@s.whatsapp.net".into(),
+            sender_phone: None,
             sender_name: None,
             timestamp: 1_765_190_400,
             content: Content::Text("oi".into()),

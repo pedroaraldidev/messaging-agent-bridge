@@ -89,7 +89,7 @@ pub fn inbound_params(message: &IncomingMessage, allowed: &[String]) -> Option<V
     if !is_private_chat(&message.chat) {
         return None;
     }
-    let sender = phone_digits(&message.sender);
+    let sender = message.sender_number();
     if !allowed.contains(&sender) {
         return None;
     }
@@ -165,6 +165,7 @@ mod tests {
             id: "3EB0A1".into(),
             chat: chat.into(),
             sender: sender.into(),
+            sender_phone: None,
             sender_name: Some("Ana".into()),
             timestamp: 1_765_190_400,
             content: Content::Text(text.into()),
@@ -176,6 +177,7 @@ mod tests {
             id: "3EB0B2".into(),
             chat: format!("{OWNER}@s.whatsapp.net"),
             sender: format!("{OWNER}@s.whatsapp.net"),
+            sender_phone: None,
             sender_name: None,
             timestamp: 1_765_190_400,
             content: Content::Media(Media {
