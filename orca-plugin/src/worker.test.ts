@@ -218,7 +218,7 @@ test('status com sessão pareando mostra o QR; respostas ruins viram null', asyn
   assert.equal(view.running, true)
   assert.equal(view.hasWebhookToken, false)
   assert.equal(view.knowledgeChats, 0)
-  assert.deepEqual(view.settings, { routes: '', sendIntervalSecs: 20, sendJitterSecs: 20, knowledgeBase: false })
+  assert.deepEqual(view.settings, { routes: '', sendIntervalSecs: 20, sendJitterSecs: 20, knowledgeBase: false, markReadOnReply: true })
 
   fetchImpl = async (url) =>
     url.endsWith('/session') ? Response.json({ state: 'awaiting_pairing' }) : new Response('nada')
@@ -282,6 +282,7 @@ test('salvar configuração grava, reinicia o bridge e passa a pasta da base qua
     sendIntervalSecs: '0',
     sendJitterSecs: 5,
     knowledgeBase: true,
+    markReadOnReply: false,
   })
   const saved = JSON.parse(await readFile(settingsPath(), 'utf8'))
   assert.deepEqual(saved.routes, [{ webhookUrl: 'https://bot/hook', numbers: ['5511999000002'] }])
@@ -292,12 +293,14 @@ test('salvar configuração grava, reinicia o bridge e passa a pasta da base qua
   const last = spawned.at(-1)!
   assert.equal(last.env.KNOWLEDGE_DIR, path.join(dataDir(), 'knowledge'))
   assert.equal(last.env.SEND_INTERVAL_SECS, '0')
+  assert.equal(last.env.MARK_READ_ON_REPLY, 'false')
 
   // Campos ausentes mantêm o que estava salvo.
   await handlers.get('bridge.saveSettings')!({ routes: 'https://bot/hook | 5511999000002' })
   const kept = JSON.parse(await readFile(settingsPath(), 'utf8'))
   assert.equal(kept.knowledgeBase, true)
   assert.equal(kept.sendJitterSecs, 5)
+  assert.equal(kept.markReadOnReply, false)
 
   await assert.rejects(handlers.get('bridge.saveSettings')!({ routes: 'sem barra' }), /URL do webhook/)
   // Corpo que não é objeto: grava sem rotas (o bridge sobe para parear).

@@ -26,6 +26,19 @@ pub trait WhatsAppSessionPort: Send + Sync {
         Err(AppError::Whatsapp("envio de imagem não suportado".into()))
     }
 
+    /// Manda a confirmação de leitura (tiques azuis) das mensagens `ids` da conversa `chat`.
+    /// Em grupo, `sender` é quem mandou essas mensagens.
+    async fn mark_read(
+        &self,
+        _chat: &str,
+        _sender: Option<&str>,
+        _ids: &[String],
+    ) -> Result<(), AppError> {
+        Err(AppError::Whatsapp(
+            "confirmação de leitura não suportada".into(),
+        ))
+    }
+
     /// Contatos cujo nome casa com `query` (agenda do celular e push names).
     async fn search_contacts(&self, _query: &str, _limit: usize) -> Result<Vec<Contact>, AppError> {
         Ok(Vec::new())

@@ -141,6 +141,14 @@
   </details>
 
   <details>
+    <summary>Confirmação de leitura</summary>
+    <div class="card">
+      <label class="check"><input id="markReadOnReply" type="checkbox" /> Marcar como lidas quando o bot responder</label>
+      <p class="notice">Quando o bot envia uma mensagem ou imagem para uma conversa, as mensagens recebidas dela aparecem como lidas (tiques azuis) no celular de quem mandou. Desligado, elas ficam como entregues até um agente usar <code>POST /messages/read</code>.</p>
+    </div>
+  </details>
+
+  <details>
     <summary>Token do webhook (opcional)</summary>
     <form id="token">
       <label for="webhookToken">Token enviado a todos os bots</label>
@@ -388,6 +396,7 @@
 
       if (view.settings) {
         state.knowledgeBase = !!view.settings.knowledgeBase;
+        if (document.activeElement !== $('markReadOnReply')) $('markReadOnReply').checked = view.settings.markReadOnReply !== false;
         state.savedRoutes = view.settings.routes;
         // Não sobrescreve o que a pessoa está digitando.
         for (const id of ['sendIntervalSecs', 'sendJitterSecs']) {
@@ -543,6 +552,13 @@
         routes: state.savedRoutes,
         sendIntervalSecs: $('sendIntervalSecs').value,
         sendJitterSecs: $('sendJitterSecs').value,
+      }));
+    });
+
+    $('markReadOnReply').addEventListener('change', () => {
+      act(() => call('bridge.saveSettings', {
+        routes: state.savedRoutes,
+        markReadOnReply: $('markReadOnReply').checked,
       }));
     });
 
