@@ -1,0 +1,23 @@
+{
+  "manifestVersion": 2,
+  "id": "messaging-agent-bridge",
+  "name": "Messaging Agent Bridge",
+  "version": "0.1.0",
+  "description": "Liga um bot do Orca ao WhatsApp. Mensagens de números permitidos vão ao webhook do bot, e as respostas saem pela API local. Não oficial: não tem aprovação do WhatsApp.",
+  "repository": "https://github.com/pedroaraldidev/messaging-agent-bridge",
+  "homepage": "https://github.com/pedroaraldidev/messaging-agent-bridge",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "orca-plugin/src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    }
+  ]
+}
