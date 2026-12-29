@@ -107,3 +107,17 @@ test('without routes or a webhook token those variables are left out', () => {
   assert.equal('WEBHOOK_ROUTES' in env, false)
   assert.equal('WEBHOOK_TOKEN' in env, false)
 })
+
+test('pausa entre envios: padrão 20 + até 20 s, aceita zero e vai para o ambiente', () => {
+  assert.equal(DEFAULT_SETTINGS.sendIntervalSecs, 20)
+  assert.equal(DEFAULT_SETTINGS.sendJitterSecs, 20)
+  const settings = normalizeSettings({ sendIntervalSecs: 0, sendJitterSecs: '5' })
+  assert.equal(settings.sendIntervalSecs, 0)
+  assert.equal(settings.sendJitterSecs, 5)
+  const env = bridgeEnv(settings, SECRETS)
+  assert.equal(env.SEND_INTERVAL_SECS, '0')
+  assert.equal(env.SEND_JITTER_SECS, '5')
+  assert.throws(() => normalizeSettings({ sendIntervalSecs: -1 }))
+  assert.throws(() => normalizeSettings({ sendJitterSecs: 1.5 }))
+  assert.throws(() => normalizeSettings({ sendIntervalSecs: 'abc' }))
+})

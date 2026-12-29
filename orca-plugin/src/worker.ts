@@ -1,9 +1,9 @@
 // Worker do plugin. Liga o messaging-agent-bridge enquanto o Orca estiver aberto e atende o painel:
 // status, configuração, token do webhook e QR de pareamento.
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { homedir, userInfo } from 'node:os'
 import path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
@@ -13,12 +13,15 @@ import {
   formatRoutes,
   normalizeSettings,
   parseRoutesInput,
+  seconds,
   type Settings,
 } from './config.ts'
 import { statusLook } from './status.ts'
 import { Supervisor, type Child } from './supervisor.ts'
 
 const API_TOKEN_KEY = 'apiToken'
+/** Arquivo com o API_TOKEN, para agentes locais chamarem a API. Só o usuário lê. */
+const API_TOKEN_FILE = 'api-token'
 const WEBHOOK_TOKEN_KEY = 'webhookToken'
 const PROBE_TIMEOUT_MS = 2_000
 
@@ -97,6 +100,9 @@ async function startBridge(): Promise<void> {
   }
 
   const apiToken = (await orca.secrets.get(API_TOKEN_KEY)) ?? (await createSecret(orca, API_TOKEN_KEY))
+  await writeTokenFile(dataDir, apiToken).catch((err: unknown) =>
+    orca.log(`não foi possível gravar o arquivo do token: ${message(err)}`),
+  )
   const webhookToken = await orca.secrets.get(WEBHOOK_TOKEN_KEY)
   const env = {
     ...baseEnv(),
@@ -113,7 +119,13 @@ async function saveSettings(input: unknown): Promise<unknown> {
   const body = objectOf(input)
   const existing = normalizeSettings(await readSettings(settingsFile()))
   // Valida as rotas do painel antes de gravar: um erro chega à tela sem tocar no arquivo.
-  const next: Settings = { ...existing, routes: parseRoutesInput(stringOf(body.routes) ?? '') }
+  const next: Settings = {
+    ...existing,
+    routes: parseRoutesInput(stringOf(body.routes) ?? ''),
+    // Campos ausentes no painel mantêm o valor salvo.
+    sendIntervalSecs: seconds(body.sendIntervalSecs, 'sendIntervalSecs', existing.sendIntervalSecs),
+    sendJitterSecs: seconds(body.sendJitterSecs, 'sendJitterSecs', existing.sendJitterSecs),
+  }
 
   await mkdir(current().dataDir, { recursive: true })
   await writeFile(settingsFile(), `${JSON.stringify({ ...DEFAULT_SETTINGS, ...next }, null, 2)}\n`)
@@ -152,7 +164,11 @@ async function statusView(): Promise<unknown> {
   return {
     running: supervisor.running(),
     hasWebhookToken,
-    settings: { routes: formatRoutes(settings.routes) },
+    settings: {
+      routes: formatRoutes(settings.routes),
+      sendIntervalSecs: settings.sendIntervalSecs,
+      sendJitterSecs: settings.sendJitterSecs,
+    },
     session,
     qrSvg,
   }
@@ -196,6 +212,31 @@ function baseEnv(): Record<string, string> {
     if (value !== undefined) env[name] = value
   }
   return env
+}
+
+/**
+ * Grava o API_TOKEN em `<dataDir>/api-token`, só quando muda, com acesso apenas do usuário
+ * (0600; no Windows, ACL sem herança só com o usuário). O token nunca vai para o log.
+ */
+async function writeTokenFile(dataDir: string, token: string): Promise<void> {
+  const file = path.join(dataDir, API_TOKEN_FILE)
+  const existing = await readFile(file, 'utf8').catch(() => null)
+  if (existing?.trim() === token) return
+  await mkdir(dataDir, { recursive: true })
+  await writeFile(file, token, { mode: 0o600 })
+  await chmod(file, 0o600)
+  if (process.platform === 'win32') await restrictToUser(file)
+  current().orca.log(`token da API gravado em ${file}`)
+}
+
+/** Tira a herança de permissões e deixa só o usuário atual com acesso ao arquivo. */
+function restrictToUser(file: string): Promise<void> {
+  const user = userInfo().username
+  return new Promise((resolve, reject) => {
+    execFile('icacls', [file, '/inheritance:r', '/grant:r', `${user}:F`], { windowsHide: true }, (err) =>
+      err ? reject(new Error(`icacls falhou: ${err.message}`)) : resolve(),
+    )
+  })
 }
 
 async function createSecret(orca: OrcaWorkerApi, key: string): Promise<string> {

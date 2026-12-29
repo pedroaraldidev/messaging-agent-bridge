@@ -18,12 +18,18 @@ export type Settings = {
   bind: string
   /** Bots e os números que cada um atende. Sem rotas, nada chega a bot nenhum. */
   routes: Route[]
+  /** Pausa mínima, em segundos, entre envios pela API a números diferentes. Zero desliga. */
+  sendIntervalSecs: number
+  /** Variação aleatória, em segundos, somada à pausa (de zero até este valor). */
+  sendJitterSecs: number
 }
 
 export const DEFAULT_SETTINGS: Settings = {
   binary: 'messaging-agent-bridge',
   bind: '127.0.0.1:8080',
   routes: [],
+  sendIntervalSecs: 20,
+  sendJitterSecs: 20,
 }
 
 /** Valida o conteúdo de settings.json. Lança erro com uma mensagem para o usuário. */
@@ -40,7 +46,19 @@ export function normalizeSettings(input: unknown): Settings {
     binary: text(raw.binary) ?? DEFAULT_SETTINGS.binary,
     bind,
     routes: Array.isArray(raw.routes) ? routesFrom(raw.routes) : legacyRoutes(raw),
+    sendIntervalSecs: seconds(raw.sendIntervalSecs, 'sendIntervalSecs', DEFAULT_SETTINGS.sendIntervalSecs),
+    sendJitterSecs: seconds(raw.sendJitterSecs, 'sendJitterSecs', DEFAULT_SETTINGS.sendJitterSecs),
   }
+}
+
+/** Segundos inteiros de 0 a 86400; ausente usa o padrão. Aceita número ou texto (do painel). */
+export function seconds(value: unknown, name: string, fallback: number): number {
+  if (value === undefined || value === null || value === '') return fallback
+  const parsed = typeof value === 'number' ? value : Number(String(value).trim())
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 86_400) {
+    throw new Error(`${name} precisa ser um número inteiro de segundos, de 0 a 86400`)
+  }
+  return parsed
 }
 
 /** Rotas salvas como lista. Cada uma precisa de uma URL http(s) e de pelo menos um número. */
@@ -123,6 +141,8 @@ export function bridgeEnv(
     API_TOKEN: secrets.apiToken,
     WHATSAPP_SESSION_DB: secrets.sessionDb,
     RUST_LOG: 'info',
+    SEND_INTERVAL_SECS: String(settings.sendIntervalSecs),
+    SEND_JITTER_SECS: String(settings.sendJitterSecs),
   }
   if (settings.routes.length > 0) {
     env.WEBHOOK_ROUTES = JSON.stringify(

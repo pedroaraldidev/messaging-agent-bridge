@@ -55,15 +55,18 @@ O painel grava `settings.json` na pasta de dados do plugin:
 - O formato antigo, com `webhookUrl` e `allowedNumbers` no mesmo nível, ainda é lido: vira uma rota.
 - `binary` (opcional): caminho do programa, se `messaging-agent-bridge` não estiver no PATH.
 - `bind` (opcional): só `127.0.0.1:porta`.
+- `sendIntervalSecs` (padrão `20`) e `sendJitterSecs` (padrão `20`): pausa entre envios pela API a números diferentes, mais uma variação aleatória de até `sendJitterSecs`. Respostas a quem já escreveu para o bot saem na hora. `0` nos dois desliga. Também dá para mudar no painel, em "Pausa entre envios pela API".
 
-O token do webhook, se o bot pedir um, vai para os segredos do plugin (chave `webhookToken`). O token da API é criado sozinho (chave `apiToken`).
+O token do webhook, se o bot pedir um, vai para os segredos do plugin (chave `webhookToken`). O token da API é criado sozinho (chave `apiToken`), e o plugin o grava também em `api-token`, na mesma pasta do `settings.json` (no Windows, `%LOCALAPPDATA%messaging-agent-bridgeapi-token`), com acesso só do usuário. Assim, agentes locais podem chamar a API com `Authorization: Bearer <conteúdo do arquivo>`. O arquivo é regravado quando o token muda.
+
+O item "WhatsApp" na barra de status mostra o estado da sessão. Ele também faz o Orca manter o worker do plugin rodando enquanto o plugin estiver ativo; sem ele, o worker era encerrado por ociosidade e o bridge parava junto.
 
 O programa precisa existir: `cargo install --path apps/api --force` na raiz do repositório. Reinstale depois de atualizar o repositório, senão o painel não acha o QR.
 
 ## Testes
 
 ```powershell
-node --test orca-plugin/src/config.test.ts orca-plugin/src/supervisor.test.ts
+node --test orca-plugin/src/config.test.ts orca-plugin/src/supervisor.test.ts orca-plugin/src/status.test.ts
 ```
 
 Os testes cobrem a validação das rotas, o formato antigo, o ambiente do bridge e o reinício do processo. O `worker.ts` não tem teste automatizado: depende da API do Orca, que só pode ser testada instalando o plugin.

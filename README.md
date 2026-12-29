@@ -20,7 +20,7 @@ Escuta em `127.0.0.1:8080` por padrão. Exige `Authorization: Bearer <API_TOKEN>
 - `GET /health`: `ok`
 - `GET /session`: `connected`, `awaiting_pairing` ou `disconnected`
 - `GET /messages?limit=N`: mensagens recentes recebidas (texto ou mídia)
-- `POST /messages` com `{"chat": "...", "text": "..."}`: envia texto
+- `POST /messages` com `{"chat": "...", "text": "..."}`: envia texto. `chat` é o JID (`5511999999999@s.whatsapp.net`) ou o `chatId` recebido. Envios a números diferentes respeitam a pausa de `SEND_INTERVAL_SECS`: a requisição fica esperando a vez
 
 Mídia recebida é salva em `data/media/`.
 
@@ -35,6 +35,7 @@ Copie `apps/api/.env.example` e ajuste. Variáveis:
 - `WEBHOOK_URL`: (opcional, modo `http`) URL do webhook do bot. Cada mensagem de um número permitido é enviada por POST, no formato do relay do Orca (esquema 1), com `X-Relay-Schema: 1`
 - `WEBHOOK_TOKEN`: (opcional) enviado ao webhook em `Authorization: Bearer`
 - `ALLOWED_NUMBERS`: números separados por vírgula, com DDI e DDD. Só conversas privadas desses números vão ao webhook. Vazio: nada sai
+- `SEND_INTERVAL_SECS` (padrão `20`) e `SEND_JITTER_SECS` (padrão `20`): pausa mínima entre envios a números diferentes no `POST /messages`, mais uma variação aleatória de até `SEND_JITTER_SECS`. Os envios esperam numa fila. Respostas a quem já escreveu para o bot desde que o bridge subiu, e envios seguidos ao mesmo número, saem sem espera. `0` nos dois desliga
 
 Falhas de entrega são tentadas até 4 vezes (1 s, 2 s, 4 s). Depois disso a mensagem é descartada e o id dela vai para o log.
 
