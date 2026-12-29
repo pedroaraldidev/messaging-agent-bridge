@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { bridgeEnv, dataDirFor, DEFAULT_SETTINGS, normalizeSettings } from './config.ts'
+import { bridgeEnv, dataDirFor, DEFAULT_SETTINGS, normalizeSettings, parseAllowedInput } from './config.ts'
+
+test('numbers typed in the panel can be separated by commas, spaces or lines', () => {
+  assert.deepEqual(
+    parseAllowedInput('+55 11 99900-0002, 5511999000003;\n5511999000002  '),
+    ['5511999000002', '5511999000003'],
+  )
+  assert.deepEqual(parseAllowedInput('  ,, \n '), [])
+})
 
 test('empty settings use the defaults and nothing is allowed', () => {
   const settings = normalizeSettings({})

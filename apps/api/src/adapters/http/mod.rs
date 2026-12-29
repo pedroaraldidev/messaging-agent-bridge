@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Query, Request, State};
-use axum::http::{StatusCode, header::AUTHORIZATION};
+use axum::http::{StatusCode, header::AUTHORIZATION, header::CONTENT_TYPE};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -15,7 +15,6 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-use crate::adapters::connection::wait_until_connected;
 use crate::application::error::AppError;
 use crate::application::use_cases::connect_session::ConnectSessionUseCase;
 use crate::application::use_cases::forward_to_webhook::ForwardToWebhookUseCase;
@@ -27,6 +26,10 @@ use crate::domain::session::SessionState;
 use crate::infra::config::Config;
 use crate::infra::webhook::HttpWebhook;
 use crate::infra::whatsapp::WhatsAppRustSession;
+
+mod qr;
+
+use qr::pairing_svg;
 
 /// Quantas mensagens recentes ficam na memória para os agentes lerem.
 const INBOX_CAPACITY: usize = 200;
@@ -55,8 +58,8 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
     // Assina antes de conectar, para não perder mensagens que chegam logo na conexão.
     let incoming = receive.execute();
     let to_webhook = receive.execute();
+    // Não espera o pareamento: sem sessão, a API sobe mesmo assim e mostra o QR em /pairing.
     connect.execute().await?;
-    wait_until_connected(&status).await?;
 
     let inbox = Arc::new(Mutex::new(VecDeque::with_capacity(INBOX_CAPACITY)));
     tokio::spawn(collect(incoming, Arc::clone(&inbox)));
@@ -122,6 +125,7 @@ fn router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/session", get(session))
         .route("/messages", get(messages).post(send_message))
+        .route("/pairing", get(pairing))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
 
     Router::new()
@@ -147,6 +151,18 @@ async fn require_token(State(state): State<AppState>, request: Request, next: Ne
 #[derive(Serialize)]
 struct SessionBody {
     state: &'static str,
+}
+
+/// QR de pareamento em SVG, enquanto a sessão espera ser pareada. 404 quando não há QR.
+async fn pairing(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let snapshot = state.status.execute().await?;
+    let code = match (snapshot.state, snapshot.pairing_code) {
+        (SessionState::AwaitingPairing, Some(code)) => code,
+        _ => return Err(ApiError::new(StatusCode::NOT_FOUND, "sem QR de pareamento")),
+    };
+    let svg =
+        pairing_svg(&code).map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(([(CONTENT_TYPE, "image/svg+xml")], svg).into_response())
 }
 
 async fn session(State(state): State<AppState>) -> Result<Json<SessionBody>, ApiError> {

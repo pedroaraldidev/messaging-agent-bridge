@@ -7,7 +7,7 @@ export type Settings = {
   binary: string
   /** Endereço da API local. Só loopback. */
   bind: string
-  /** Webhook do bot no Orca. Sem ele, o bridge não inicia. */
+  /** Webhook do bot no Orca. Sem ele, o bridge roda mas nada chega ao bot. */
   webhookUrl: string | null
   /** Números (só dígitos) cujas conversas privadas vão ao webhook. */
   allowedNumbers: string[]
@@ -85,6 +85,18 @@ export function bridgeEnv(
   if (secrets.webhookToken) env.WEBHOOK_TOKEN = secrets.webhookToken
   if (settings.allowedNumbers.length > 0) env.ALLOWED_NUMBERS = settings.allowedNumbers.join(',')
   return env
+}
+
+/**
+ * Números digitados no painel: separados por vírgula, `;` ou quebra de linha (espaços ficam, porque
+ * formatam o número). Cada um vira só dígitos; repetidos e vazios saem.
+ */
+export function parseAllowedInput(input: string): string[] {
+  const digits = input
+    .split(/[,;\n]+/)
+    .map((value) => value.replace(/\D/g, ''))
+    .filter((value) => value !== '');
+  return [...new Set(digits)];
 }
 
 function text(value: unknown): string | null {
