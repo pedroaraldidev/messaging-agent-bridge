@@ -10,18 +10,21 @@ use axum::extract::{Query, Request, State};
 use axum::http::{StatusCode, header::AUTHORIZATION, header::CONTENT_TYPE};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::application::error::AppError;
+use crate::application::ports::WhatsAppSessionPort;
 use crate::application::use_cases::connect_session::ConnectSessionUseCase;
 use crate::application::use_cases::forward_to_webhook::{Audience, ForwardToWebhookUseCase, Route};
 use crate::application::use_cases::get_session_status::GetSessionStatusUseCase;
 use crate::application::use_cases::receive_messages::ReceiveMessagesUseCase;
+use crate::application::use_cases::send_image::{SendImageUseCase, load_image};
 use crate::application::use_cases::send_pacer::SendPacer;
 use crate::application::use_cases::send_text::SendTextUseCase;
+use crate::domain::contact::Contact;
 use crate::domain::message::{Content, IncomingMessage, Media, MediaKind};
 use crate::domain::session::SessionState;
 use crate::infra::config::Config;
@@ -40,6 +43,8 @@ const DEFAULT_LIMIT: usize = 50;
 struct AppState {
     status: Arc<GetSessionStatusUseCase<WhatsAppRustSession>>,
     send: Arc<SendTextUseCase<WhatsAppRustSession>>,
+    send_image: Arc<SendImageUseCase<WhatsAppRustSession>>,
+    session: Arc<WhatsAppRustSession>,
     inbox: Arc<Mutex<VecDeque<IncomingMessage>>>,
     pacer: Arc<SendPacer>,
     token: Arc<str>,
@@ -64,6 +69,7 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
     let status = GetSessionStatusUseCase::new(Arc::clone(&session));
     let receive = ReceiveMessagesUseCase::new(Arc::clone(&session));
     let send = SendTextUseCase::new(Arc::clone(&session));
+    let send_image = SendImageUseCase::new(Arc::clone(&session));
 
     // Assina antes de conectar, para não perder mensagens que chegam logo na conexão.
     let incoming = receive.execute();
@@ -125,6 +131,8 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
     let state = AppState {
         status: Arc::new(status),
         send: Arc::new(send),
+        send_image: Arc::new(send_image),
+        session: Arc::clone(&session),
         inbox,
         pacer,
         token: Arc::from(token),
@@ -174,6 +182,8 @@ fn router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/session", get(session))
         .route("/messages", get(messages).post(send_message))
+        .route("/messages/image", post(send_image_message))
+        .route("/contacts", get(contacts))
         .route("/pairing", get(pairing))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
 
@@ -227,6 +237,68 @@ async fn session(State(state): State<AppState>) -> Result<Json<SessionBody>, Api
 #[derive(Deserialize)]
 struct MessagesQuery {
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ContactsQuery {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+/// Maior número de contatos numa resposta.
+const MAX_CONTACTS: usize = 100;
+
+/// `GET /contacts?q=nome&limit=N`: contatos cujo nome (agenda ou push name) contém as palavras.
+async fn contacts(
+    State(state): State<AppState>,
+    Query(query): Query<ContactsQuery>,
+) -> Result<Json<Vec<Contact>>, ApiError> {
+    let q = query.q.unwrap_or_default();
+    if q.trim().chars().count() < 2 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "informe q com pelo menos 2 letras",
+        ));
+    }
+    let limit = query.limit.unwrap_or(20).clamp(1, MAX_CONTACTS);
+    let found = state
+        .session
+        .search_contacts(&q, limit)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(found))
+}
+
+#[derive(Deserialize)]
+struct SendImageBody {
+    chat: String,
+    /// Caminho de um arquivo PNG ou JPEG nesta máquina.
+    path: String,
+    caption: Option<String>,
+}
+
+/// `POST /messages/image`: envia uma imagem local, respeitando a pausa entre envios.
+async fn send_image_message(
+    State(state): State<AppState>,
+    Json(body): Json<SendImageBody>,
+) -> Result<Json<SentBody>, ApiError> {
+    if body.chat.trim().is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "chat vazio"));
+    }
+    // Valida antes de entrar na fila, para um erro de arquivo não custar a pausa.
+    let image = load_image(Path::new(&body.path), body.caption)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if !state.status.execute().await?.state.can_send() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "sessão não conectada"));
+    }
+    state.pacer.wait_turn(&body.chat).await;
+    state
+        .send_image
+        .execute(&body.chat, image)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(SentBody { status: "sent" }))
 }
 
 #[derive(Serialize)]

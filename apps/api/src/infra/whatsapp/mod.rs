@@ -8,19 +8,22 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use tokio::sync::broadcast;
+use whatsapp_rust::download::MediaType;
 use whatsapp_rust::prelude::{Bot, BotHandle, Client, MessageContext, SqliteStore};
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore::store::device::default_history_sync_config;
 use whatsapp_rust::wacore::types::events::{Event, EventKind};
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
-use whatsapp_rust::{Jid, SendRequest};
+use whatsapp_rust::{AppStateResyncMode, Jid, SendRequest, UploadOptions, WAPatchName};
 
 use crate::application::error::AppError;
 use crate::application::ports::WhatsAppSessionPort;
 use crate::domain::chat::phone_digits;
-use crate::domain::message::{Content, IncomingMessage};
+use crate::domain::contact::Contact;
+use crate::domain::message::{Content, IncomingMessage, OutgoingImage};
 use crate::domain::session::{SessionSnapshot, SessionState};
+use crate::infra::contacts::ContactBook;
 use crate::infra::knowledge::{KnowledgeEntry, KnowledgeStore, Source};
 
 /// Aparece no celular como "Chrome (Windows)".
@@ -40,6 +43,8 @@ pub struct WhatsAppRustSession {
     incoming: broadcast::Sender<IncomingMessage>,
     /// Base de conhecimento local, quando o dono liga a opção. `None`: nada é gravado.
     knowledge: Option<Arc<KnowledgeStore>>,
+    /// Nomes para a busca de contatos, em `contacts.json` ao lado da sessão.
+    contacts: Arc<ContactBook>,
 }
 
 /// Dias de histórico pedidos na pareação com a base de conhecimento ligada (o WhatsApp corta no
@@ -49,6 +54,7 @@ const FULL_SYNC_DAYS: u32 = 3650;
 impl WhatsAppRustSession {
     pub fn new(db_path: PathBuf) -> Self {
         let (incoming, _) = broadcast::channel(INCOMING_CAPACITY);
+        let contacts = Arc::new(ContactBook::open(db_path.with_file_name("contacts.json")));
         Self {
             media_dir: db_path.with_file_name("media"),
             db_path,
@@ -57,6 +63,7 @@ impl WhatsAppRustSession {
             client: Arc::new(Mutex::new(None)),
             incoming,
             knowledge: None,
+            contacts,
         }
     }
 
@@ -100,6 +107,7 @@ async fn forward(
     ctx: &MessageContext,
     media_dir: &Path,
     knowledge: Option<&Arc<KnowledgeStore>>,
+    contacts: &ContactBook,
 ) {
     let source = &ctx.info.source;
     let chat = source.chat.to_string();
@@ -117,6 +125,13 @@ async fn forward(
         group = source.is_group,
         "evento de mensagem recebido"
     );
+    let push_name = ctx.info.push_name.to_string();
+    if !source.is_from_me && !push_name.is_empty() {
+        contacts.set_push_name(&source.sender.to_string(), &push_name);
+        if let Some(alt) = &source.sender_alt {
+            contacts.set_push_name(&alt.to_non_ad().to_string(), &push_name);
+        }
+    }
     if let Some(store) = knowledge
         && chat != STATUS_BROADCAST
     {
@@ -252,6 +267,22 @@ pub fn history_entries(history: &wa::HistorySync) -> Vec<KnowledgeEntry> {
     entries
 }
 
+fn recipient(chat: &str) -> Result<Jid, AppError> {
+    chat.parse()
+        .map_err(|e| AppError::Whatsapp(format!("destinatário inválido: {e}")))
+}
+
+impl WhatsAppRustSession {
+    /// Cliente conectado. Copia o Arc e solta o lock antes de qualquer await.
+    fn connected_client(&self) -> Result<Arc<Client>, AppError> {
+        self.client
+            .lock()
+            .map_err(|_| AppError::Whatsapp("cliente indisponível".into()))?
+            .clone()
+            .ok_or_else(|| AppError::Whatsapp("sessão não conectada".into()))
+    }
+}
+
 fn update(state: &Mutex<SessionSnapshot>, value: SessionState, pairing_code: Option<String>) {
     if let Ok(mut current) = state.lock() {
         current.state = value;
@@ -275,6 +306,33 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
             .await
             .map_err(|e| AppError::Whatsapp(format!("abrir a sessão: {e}")))?;
 
+        // Agenda de contatos: lê os nomes da base uma vez e grava em disco a cada 15 s se mudou.
+        let book = Arc::clone(&self.contacts);
+        let knowledge_dir = self.knowledge.as_ref().map(|k| k.dir().to_path_buf());
+        tokio::spawn(async move {
+            if let Some(dir) = knowledge_dir {
+                let index = Arc::clone(&book);
+                match tokio::task::spawn_blocking(move || index.index_knowledge(&dir)).await {
+                    Ok(Ok(names)) => {
+                        tracing::info!(names, "nomes da base lidos para a busca de contatos")
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!("não foi possível ler a base para os contatos: {e}")
+                    }
+                    Err(_) => {}
+                }
+            }
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+            loop {
+                tick.tick().await;
+                let save = Arc::clone(&book);
+                if let Ok(Err(e)) = tokio::task::spawn_blocking(move || save.save_if_dirty()).await
+                {
+                    tracing::warn!("não foi possível gravar a agenda de contatos: {e}");
+                }
+            }
+        });
+
         let on_qr = Arc::clone(&self.state);
         let on_connected = Arc::clone(&self.state);
         let on_logged_out = Arc::clone(&self.state);
@@ -283,6 +341,10 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         let media_dir = self.media_dir.clone();
         let knowledge = self.knowledge.clone();
         let history_store = self.knowledge.clone();
+        let contacts_live = Arc::clone(&self.contacts);
+        let contacts_history = Arc::clone(&self.contacts);
+        let contacts_agenda = Arc::clone(&self.contacts);
+        let contacts_connected = Arc::clone(&self.contacts);
 
         // Nome do aparelho na lista "Aparelhos conectados" do celular. Só vale na pareação inicial.
         let device_props = match &self.knowledge {
@@ -320,11 +382,49 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
             .on_connected(move |client| {
                 let state = Arc::clone(&on_connected);
                 let slot = Arc::clone(&client_slot);
+                let contacts = Arc::clone(&contacts_connected);
                 async move {
                     if let Ok(mut current) = slot.lock() {
-                        *current = Some(client);
+                        *current = Some(Arc::clone(&client));
                     }
                     update(&state, SessionState::Connected, None);
+                    // Sem nomes da agenda ainda (por exemplo, sessão pareada antes desta versão):
+                    // pede de novo a coleção de estado onde ficam os contatos, uma vez.
+                    if !contacts.has_agenda() {
+                        tokio::spawn(async move {
+                            match client
+                                .resync_app_state(
+                                    [WAPatchName::CriticalUnblockLow],
+                                    AppStateResyncMode::Snapshot,
+                                )
+                                .await
+                            {
+                                Ok(_) => tracing::info!("agenda de contatos sincronizada de novo"),
+                                Err(e) => {
+                                    tracing::warn!("não foi possível sincronizar a agenda: {e}")
+                                }
+                            }
+                        });
+                    }
+                }
+            })
+            // Nomes da agenda do celular, vindos da sincronização de estado.
+            .on_event_for(&[EventKind::ContactUpdate], move |event, _client| {
+                let contacts = Arc::clone(&contacts_agenda);
+                async move {
+                    if let Event::ContactUpdate(update) = &*event {
+                        let action = &update.action;
+                        let name = action
+                            .full_name
+                            .clone()
+                            .or_else(|| action.first_name.clone())
+                            .unwrap_or_default();
+                        contacts.set_agenda(
+                            &update.jid.to_string(),
+                            &name,
+                            action.pn_jid.as_deref(),
+                        );
+                    }
                 }
             })
             .on_logged_out(move |_info| {
@@ -337,20 +437,30 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
                 let tx = incoming.clone();
                 let media_dir = media_dir.clone();
                 let knowledge = knowledge.clone();
+                let contacts = Arc::clone(&contacts_live);
                 async move {
-                    forward(&tx, &ctx, &media_dir, knowledge.as_ref()).await;
+                    forward(&tx, &ctx, &media_dir, knowledge.as_ref(), &contacts).await;
                 }
             })
             // Histórico: só para a base de conhecimento. Não passa por `forward`, então nunca
             // chega ao webhook nem ao app.
             .on_event_for(&[EventKind::HistorySync], move |event, _client| {
                 let store = history_store.clone();
+                let contacts = Arc::clone(&contacts_history);
                 async move {
-                    let (Some(store), Event::HistorySync(history)) = (store, &*event) else {
+                    let Event::HistorySync(history) = &*event else {
                         return;
                     };
                     let Some(parsed) = history.get() else {
                         tracing::warn!("bloco de histórico ilegível; ignorado");
+                        return;
+                    };
+                    for push in &parsed.pushnames {
+                        if let (Some(id), Some(name)) = (&push.id, &push.pushname) {
+                            contacts.set_push_name(id, name);
+                        }
+                    }
+                    let Some(store) = store else {
                         return;
                     };
                     let entries = history_entries(parsed);
@@ -391,17 +501,44 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         self.incoming.subscribe()
     }
 
+    async fn send_image(&self, chat: &str, image: OutgoingImage) -> Result<(), AppError> {
+        let client = self.connected_client()?;
+        let to = recipient(chat)?;
+        let upload = client
+            .upload(image.bytes, MediaType::Image, UploadOptions::new())
+            .await
+            .map_err(|e| AppError::Whatsapp(format!("enviar a imagem ao WhatsApp: {e}")))?;
+
+        let mut picture = wa::message::ImageMessage::default();
+        picture.url = Some(upload.url);
+        picture.direct_path = Some(upload.direct_path);
+        picture.media_key = Some(upload.media_key.to_vec());
+        picture.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+        picture.file_sha256 = Some(upload.file_sha256.to_vec());
+        picture.file_length = Some(upload.file_length);
+        picture.media_key_timestamp = Some(upload.media_key_timestamp);
+        picture.mimetype = Some(image.mime.to_string());
+        picture.caption = image.caption;
+        if let Some((width, height)) = image.size {
+            picture.width = Some(width);
+            picture.height = Some(height);
+        }
+        let mut message = wa::Message::default();
+        message.image_message = picture.into();
+        client
+            .send(SendRequest::new(&to, message))
+            .await
+            .map_err(|e| AppError::Whatsapp(format!("enviar: {e}")))?;
+        Ok(())
+    }
+
+    async fn search_contacts(&self, query: &str, limit: usize) -> Result<Vec<Contact>, AppError> {
+        Ok(self.contacts.search(query, limit))
+    }
+
     async fn send_text(&self, chat: &str, text: &str) -> Result<(), AppError> {
-        // Copia o Arc e solta o lock antes do await.
-        let client = self
-            .client
-            .lock()
-            .map_err(|_| AppError::Whatsapp("cliente indisponível".into()))?
-            .clone()
-            .ok_or_else(|| AppError::Whatsapp("sessão não conectada".into()))?;
-        let to: Jid = chat
-            .parse()
-            .map_err(|e| AppError::Whatsapp(format!("destinatário inválido: {e}")))?;
+        let client = self.connected_client()?;
+        let to = recipient(chat)?;
 
         let mut message = wa::Message::default();
         message.conversation = Some(text.to_string());

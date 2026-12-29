@@ -22,7 +22,12 @@ Escuta em `127.0.0.1:8080` por padrão. Exige `Authorization: Bearer <API_TOKEN>
 - `GET /messages?limit=N`: mensagens recentes recebidas (texto ou mídia)
 - `POST /messages` com `{"chat": "...", "text": "..."}`: envia texto. `chat` é o JID (`5511999999999@s.whatsapp.net`) ou o `chatId` recebido. Envios a números diferentes respeitam a pausa de `SEND_INTERVAL_SECS`: a requisição fica esperando a vez
 
+- `POST /messages/image` com `{"chat": "...", "path": "C:\\caminho\\foto.png", "caption": "opcional"}`: envia uma imagem PNG ou JPEG desta máquina, de até 16 MB. O tipo é conferido pelo conteúdo, não pela extensão. Segue a mesma pausa entre envios do texto. Erros de arquivo respondem 400 antes de entrar na fila
+- `GET /contacts?q=nome&limit=N`: busca contatos pelo nome, sem diferenciar maiúsculas nem acentos, exigindo todas as palavras de `q` (mínimo de 2 letras; `limit` padrão 20, máximo 100). Responde `[{"name","jid","phone","source"}]`, com `source` igual a `agenda` (nome salvo no celular) ou `pushname` (nome que a pessoa mostra no WhatsApp). Os nomes da agenda vêm primeiro. Use o `jid` como `chat` no envio
+
 Mídia recebida é salva em `data/media/`.
+
+Os nomes para a busca ficam em `contacts.json`, ao lado do banco da sessão. Eles vêm da agenda do celular (sincronização de estado do WhatsApp; se ainda não houver nenhum nome da agenda, o bridge pede essa sincronização uma vez ao conectar), dos nomes das mensagens recebidas e do histórico, e dos nomes da base de conhecimento, quando ela está ligada.
 
 ## Configuração
 

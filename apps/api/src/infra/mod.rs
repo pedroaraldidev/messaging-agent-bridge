@@ -1,6 +1,7 @@
 //! Implementações: configuração e adaptadores das portas (WhatsApp, banco, rede).
 
 pub mod config;
+pub mod contacts;
 pub mod knowledge;
 pub mod webhook;
 pub mod whatsapp;
