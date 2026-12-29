@@ -51,6 +51,18 @@ impl KnowledgeStore {
         &self.dir
     }
 
+    /// A mensagem `id` gravada no arquivo de uma das conversas `chats`.
+    pub fn find(&self, chats: &[String], id: &str) -> Option<KnowledgeEntry> {
+        chats.iter().find_map(|chat| {
+            let file = File::open(self.dir.join(file_name(chat))).ok()?;
+            BufReader::new(file)
+                .lines()
+                .map_while(Result::ok)
+                .filter_map(|line| serde_json::from_str::<KnowledgeEntry>(&line).ok())
+                .find(|entry| entry.id == id)
+        })
+    }
+
     /// Acrescenta as mensagens que ainda não estão na base. Devolve quantas gravou.
     pub fn record(&self, entries: &[KnowledgeEntry]) -> io::Result<usize> {
         if entries.is_empty() {
@@ -162,6 +174,22 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn finds_an_entry_by_id_in_any_of_the_chats() {
+        let dir = temp_dir("find");
+        let store = KnowledgeStore::new(dir);
+        let a = "5511999000001@s.whatsapp.net";
+        let b = "225172284010570@lid";
+        store
+            .record(&[entry("1", a, Source::History), entry("2", b, Source::Live)])
+            .unwrap();
+        let chats = vec![b.to_string(), a.to_string()];
+        assert_eq!(store.find(&chats, "1").unwrap().chat, a);
+        assert_eq!(store.find(&chats, "2").unwrap().chat, b);
+        assert!(store.find(&chats, "3").is_none());
+        assert!(store.find(&["nada@lid".to_string()], "1").is_none());
     }
 
     #[test]

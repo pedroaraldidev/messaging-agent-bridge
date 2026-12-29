@@ -18,6 +18,9 @@ use tokio::sync::broadcast;
 use crate::application::error::AppError;
 use crate::application::ports::WhatsAppSessionPort;
 use crate::application::use_cases::connect_session::ConnectSessionUseCase;
+use crate::application::use_cases::edit_message::{
+    ActionDone, MessageActionError, MessageActionsUseCase,
+};
 use crate::application::use_cases::forward_to_webhook::{Audience, ForwardToWebhookUseCase, Route};
 use crate::application::use_cases::get_session_status::GetSessionStatusUseCase;
 use crate::application::use_cases::mark_read::{MarkReadUseCase, ReadTracker};
@@ -30,7 +33,7 @@ use crate::domain::message::{Content, IncomingMessage, Media, MediaKind};
 use crate::domain::session::SessionState;
 use crate::infra::config::Config;
 use crate::infra::webhook::HttpWebhook;
-use crate::infra::whatsapp::WhatsAppRustSession;
+use crate::infra::whatsapp::{WhatsAppRustSession, unix_now};
 
 mod qr;
 
@@ -48,6 +51,7 @@ struct AppState {
     session: Arc<WhatsAppRustSession>,
     inbox: Arc<Mutex<VecDeque<IncomingMessage>>>,
     pacer: Arc<SendPacer>,
+    actions: Arc<MessageActionsUseCase<WhatsAppRustSession>>,
     mark_read: Arc<MarkReadUseCase<WhatsAppRustSession>>,
     /// Marca as recebidas como lidas quando o bot responde na conversa.
     mark_read_on_reply: bool,
@@ -150,6 +154,7 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         session: Arc::clone(&session),
         inbox,
         pacer,
+        actions: Arc::new(MessageActionsUseCase::new(Arc::clone(&session))),
         mark_read: Arc::new(mark_read),
         mark_read_on_reply: config.mark_read_on_reply,
         token: Arc::from(token),
@@ -204,6 +209,8 @@ fn router(state: AppState) -> Router {
         .route("/messages", get(messages).post(send_message))
         .route("/messages/image", post(send_image_message))
         .route("/messages/read", post(read_messages))
+        .route("/messages/edit", post(edit_message))
+        .route("/messages/delete", post(delete_message))
         .route("/contacts", get(contacts))
         .route("/pairing", get(pairing))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
@@ -314,13 +321,13 @@ async fn send_image_message(
         return Err(ApiError::new(StatusCode::CONFLICT, "sessão não conectada"));
     }
     state.pacer.wait_turn(&body.chat).await;
-    state
+    let id = state
         .send_image
         .execute(&body.chat, image)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
     mark_read_after_reply(&state, &body.chat).await;
-    Ok(Json(SentBody { status: "sent" }))
+    Ok(Json(SentBody { status: "sent", id }))
 }
 
 #[derive(Serialize)]
@@ -411,6 +418,8 @@ struct SendBody {
 #[derive(Serialize)]
 struct SentBody {
     status: &'static str,
+    /// Id da mensagem enviada, para editar ou apagar depois.
+    id: String,
 }
 
 async fn send_message(
@@ -425,13 +434,13 @@ async fn send_message(
     }
     // Números novos entram na fila do intervalo; quem já escreveu para o bot responde na hora.
     state.pacer.wait_turn(&body.chat).await;
-    state
+    let id = state
         .send
         .execute(&body.chat, &body.text)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
     mark_read_after_reply(&state, &body.chat).await;
-    Ok(Json(SentBody { status: "sent" }))
+    Ok(Json(SentBody { status: "sent", id }))
 }
 
 /// Erro da API: código HTTP e mensagem em `{"error": ...}`.
@@ -521,4 +530,79 @@ async fn read_messages(
         status: "read",
         marked,
     }))
+}
+
+#[derive(Deserialize)]
+struct EditBody {
+    chat: String,
+    id: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct DeleteBody {
+    chat: String,
+    id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ActionBody {
+    status: &'static str,
+    /// Id da mensagem editada ou apagada.
+    id: String,
+    /// Conversa para onde o aviso foi (a do envio original, quando o bridge o conhece).
+    chat: String,
+    /// `false`: o bridge não achou a mensagem (nem no registro de enviadas nem na base) e não
+    /// conferiu a janela. O WhatsApp ignora o pedido se ela já tiver passado.
+    window_checked: bool,
+}
+
+fn action_body(status: &'static str, done: ActionDone) -> Json<ActionBody> {
+    Json(ActionBody {
+        status,
+        id: done.id,
+        chat: done.chat,
+        window_checked: done.window_checked,
+    })
+}
+
+fn action_error(error: MessageActionError) -> ApiError {
+    let status = match &error {
+        MessageActionError::Invalid(_) | MessageActionError::NotText => StatusCode::BAD_REQUEST,
+        MessageActionError::NotConnected => StatusCode::CONFLICT,
+        MessageActionError::NotOwn => StatusCode::FORBIDDEN,
+        MessageActionError::TooOld { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+        MessageActionError::Whatsapp(_) => StatusCode::BAD_GATEWAY,
+    };
+    ApiError::new(status, error.to_string())
+}
+
+/// `POST /messages/edit`: troca o texto de uma mensagem enviada por este número, até 15 minutos
+/// depois do envio.
+async fn edit_message(
+    State(state): State<AppState>,
+    Json(body): Json<EditBody>,
+) -> Result<Json<ActionBody>, ApiError> {
+    let done = state
+        .actions
+        .edit(&body.chat, &body.id, &body.text, unix_now())
+        .await
+        .map_err(action_error)?;
+    tracing::info!(id = %done.id, chat = %done.chat, window_checked = done.window_checked, "mensagem editada");
+    Ok(action_body("edited", done))
+}
+
+/// `POST /messages/delete`: apaga para todos uma mensagem enviada por este número.
+async fn delete_message(
+    State(state): State<AppState>,
+    Json(body): Json<DeleteBody>,
+) -> Result<Json<ActionBody>, ApiError> {
+    let done = state
+        .actions
+        .delete(&body.chat, &body.id, unix_now())
+        .await
+        .map_err(action_error)?;
+    tracing::info!(id = %done.id, chat = %done.chat, window_checked = done.window_checked, "mensagem apagada para todos");
+    Ok(action_body("deleted", done))
 }

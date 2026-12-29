@@ -45,8 +45,8 @@ mod tests {
             self.0.subscribe()
         }
 
-        async fn send_text(&self, _chat: &str, _text: &str) -> Result<(), AppError> {
-            Ok(())
+        async fn send_text(&self, _chat: &str, _text: &str) -> Result<String, AppError> {
+            Ok("ID1".into())
         }
     }
 

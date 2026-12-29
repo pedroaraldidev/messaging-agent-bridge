@@ -65,3 +65,24 @@ pub enum MediaKind {
     Document,
     Sticker,
 }
+
+/// Mensagem enviada por este número (pelo bridge ou pelo dono no celular), para editar ou apagar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentMessage {
+    pub id: String,
+    /// Conversa como a mensagem foi enviada (`…@lid`, `…@s.whatsapp.net` ou `…@g.us`).
+    pub chat: String,
+    /// Momento do envio, em segundos desde a época Unix.
+    pub timestamp: i64,
+    pub kind: SentKind,
+    /// `false` quando a mensagem com esse id foi recebida, não enviada por este número.
+    pub from_me: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SentKind {
+    Text,
+    Image,
+    /// Vinda da base de conhecimento, que só guarda o texto ou a legenda.
+    Unknown,
+}

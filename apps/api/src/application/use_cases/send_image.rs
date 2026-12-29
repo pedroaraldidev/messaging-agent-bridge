@@ -65,7 +65,7 @@ impl<P: WhatsAppSessionPort> SendImageUseCase<P> {
         Self { session }
     }
 
-    pub async fn execute(&self, chat: &str, image: OutgoingImage) -> Result<(), AppError> {
+    pub async fn execute(&self, chat: &str, image: OutgoingImage) -> Result<String, AppError> {
         if !self.session.snapshot().await?.state.can_send() {
             return Err(AppError::Whatsapp(
                 "sessão não conectada: não dá para enviar".into(),
