@@ -2,7 +2,7 @@
 // status, configuração, token do webhook e QR de pareamento.
 import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
 import path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -11,6 +11,7 @@ import {
   DEFAULT_SETTINGS,
   dataDirFor,
   formatRoutes,
+  knowledgeDirFor,
   normalizeSettings,
   parseRoutesInput,
   seconds,
@@ -42,6 +43,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await startBridge()
     return statusView()
   }) as never)
+  orca.panels.handle('bridge.deleteKnowledge', (async () => deleteKnowledge()) as never)
   orca.panels.handle('bridge.stop', (async () => {
     current().supervisor.stop()
     return statusView()
@@ -110,6 +112,7 @@ async function startBridge(): Promise<void> {
       apiToken,
       webhookToken,
       sessionDb: path.join(dataDir, 'whatsapp-session.db'),
+      knowledgeDir: knowledgeDirFor(dataDir),
     }),
   }
   supervisor.start(settings.binary, [], env)
@@ -125,6 +128,7 @@ async function saveSettings(input: unknown): Promise<unknown> {
     // Campos ausentes no painel mantêm o valor salvo.
     sendIntervalSecs: seconds(body.sendIntervalSecs, 'sendIntervalSecs', existing.sendIntervalSecs),
     sendJitterSecs: seconds(body.sendJitterSecs, 'sendJitterSecs', existing.sendJitterSecs),
+    knowledgeBase: typeof body.knowledgeBase === 'boolean' ? body.knowledgeBase : existing.knowledgeBase,
   }
 
   await mkdir(current().dataDir, { recursive: true })
@@ -168,10 +172,34 @@ async function statusView(): Promise<unknown> {
       routes: formatRoutes(settings.routes),
       sendIntervalSecs: settings.sendIntervalSecs,
       sendJitterSecs: settings.sendJitterSecs,
+      knowledgeBase: settings.knowledgeBase,
     },
+    knowledgeChats: await knowledgeChats(),
     session,
     qrSvg,
   }
+}
+
+/** Quantas conversas a base de conhecimento tem gravadas (0 se ela não existe). */
+async function knowledgeChats(): Promise<number> {
+  try {
+    const files = await readdir(knowledgeDirFor(current().dataDir))
+    return files.filter((name) => name.endsWith('.jsonl')).length
+  } catch {
+    return 0
+  }
+}
+
+/** Apaga a base de conhecimento. Só com a opção desligada, para o bridge não estar gravando nela. */
+async function deleteKnowledge(): Promise<unknown> {
+  const { orca, dataDir } = current()
+  const settings = normalizeSettings(await readSettings(settingsFile()))
+  if (settings.knowledgeBase) {
+    throw new Error('desligue a base de conhecimento antes de apagá-la')
+  }
+  await rm(knowledgeDirFor(dataDir), { recursive: true, force: true })
+  orca.log('base de conhecimento apagada')
+  return statusView()
 }
 
 /** Estado da sessão segundo a API do bridge, ou `null` se ela não responde. */

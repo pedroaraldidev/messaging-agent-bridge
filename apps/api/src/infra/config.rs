@@ -40,6 +40,8 @@ pub struct Config {
     pub allow_anyone: bool,
     /// Intervalo entre envios a números diferentes (`SEND_INTERVAL_SECS`, `SEND_JITTER_SECS`).
     pub send_pacing: PacerConfig,
+    /// Pasta da base de conhecimento (`KNOWLEDGE_DIR`). Ausente: nada do histórico é gravado.
+    pub knowledge_dir: Option<PathBuf>,
     /// Rotas de webhook (`WEBHOOK_ROUTES`): cada bot com os seus números.
     pub webhook_routes: Vec<RouteConfig>,
 }
@@ -91,6 +93,7 @@ impl Config {
             )?),
             jitter: Duration::from_secs(seconds_var("SEND_JITTER_SECS", DEFAULT_SEND_JITTER_SECS)?),
         };
+        config.knowledge_dir = non_empty_var("KNOWLEDGE_DIR").map(PathBuf::from);
         Ok(config)
     }
 
@@ -118,6 +121,7 @@ impl Config {
                 jitter: Duration::from_secs(DEFAULT_SEND_JITTER_SECS),
             },
             webhook_routes: Vec::new(),
+            knowledge_dir: None,
         })
     }
 }

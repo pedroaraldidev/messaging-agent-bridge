@@ -51,7 +51,15 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         .clone()
         .ok_or_else(|| AppError::Config("API_TOKEN é obrigatório no modo http".into()))?;
 
-    let session = Arc::new(WhatsAppRustSession::new(config.whatsapp_session_db.clone()));
+    let mut session = WhatsAppRustSession::new(config.whatsapp_session_db.clone());
+    match &config.knowledge_dir {
+        Some(dir) => {
+            tracing::info!(dir = %dir.display(), "base de conhecimento ligada");
+            session = session.with_knowledge(dir.clone());
+        }
+        None => tracing::info!("base de conhecimento desligada"),
+    }
+    let session = Arc::new(session);
     let connect = ConnectSessionUseCase::new(Arc::clone(&session));
     let status = GetSessionStatusUseCase::new(Arc::clone(&session));
     let receive = ReceiveMessagesUseCase::new(Arc::clone(&session));

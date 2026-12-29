@@ -56,8 +56,9 @@ O painel grava `settings.json` na pasta de dados do plugin:
 - `binary` (opcional): caminho do programa, se `messaging-agent-bridge` não estiver no PATH.
 - `bind` (opcional): só `127.0.0.1:porta`.
 - `sendIntervalSecs` (padrão `20`) e `sendJitterSecs` (padrão `20`): pausa entre envios pela API a números diferentes, mais uma variação aleatória de até `sendJitterSecs`. Respostas a quem já escreveu para o bot saem na hora. `0` nos dois desliga. Também dá para mudar no painel, em "Pausa entre envios pela API".
+- `knowledgeBase` (padrão `false`): usa as mensagens do WhatsApp como base de conhecimento local, gravada em `knowledge\` na mesma pasta (`%LOCALAPPDATA%\messaging-agent-bridge\knowledge\` no Windows), um JSONL por conversa. No painel, fica na seção "3. Conectar telefone". O histórico antigo só vem numa pareação nova, e o painel avisa antes de salvar. O bridge nunca desconecta a sessão sozinho. Com a opção desligada, o painel oferece apagar a base. Nada da base vai aos bots.
 
-O token do webhook, se o bot pedir um, vai para os segredos do plugin (chave `webhookToken`). O token da API é criado sozinho (chave `apiToken`), e o plugin o grava também em `api-token`, na mesma pasta do `settings.json` (no Windows, `%LOCALAPPDATA%messaging-agent-bridgeapi-token`), com acesso só do usuário. Assim, agentes locais podem chamar a API com `Authorization: Bearer <conteúdo do arquivo>`. O arquivo é regravado quando o token muda.
+O token do webhook, se o bot pedir um, vai para os segredos do plugin (chave `webhookToken`). O token da API é criado sozinho (chave `apiToken`), e o plugin o grava também em `api-token`, na mesma pasta do `settings.json` (no Windows, `%LOCALAPPDATA%\messaging-agent-bridge\api-token`), com acesso só do usuário. Assim, agentes locais podem chamar a API com `Authorization: Bearer <conteúdo do arquivo>`. O arquivo é regravado quando o token muda.
 
 O item "WhatsApp" na barra de status mostra o estado da sessão. Ele também faz o Orca manter o worker do plugin rodando enquanto o plugin estiver ativo; sem ele, o worker era encerrado por ociosidade e o bridge parava junto.
 

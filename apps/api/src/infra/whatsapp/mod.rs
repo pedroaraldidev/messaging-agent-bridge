@@ -10,6 +10,8 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 use whatsapp_rust::prelude::{Bot, BotHandle, Client, MessageContext, SqliteStore};
 use whatsapp_rust::wacore::store::DevicePropsOverride;
+use whatsapp_rust::wacore::store::device::default_history_sync_config;
+use whatsapp_rust::wacore::types::events::{Event, EventKind};
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
 use whatsapp_rust::{Jid, SendRequest};
@@ -19,6 +21,7 @@ use crate::application::ports::WhatsAppSessionPort;
 use crate::domain::chat::phone_digits;
 use crate::domain::message::{Content, IncomingMessage};
 use crate::domain::session::{SessionSnapshot, SessionState};
+use crate::infra::knowledge::{KnowledgeEntry, KnowledgeStore, Source};
 
 /// Aparece no celular como "Chrome (Windows)".
 const DEVICE_OS: &str = "Windows";
@@ -35,7 +38,13 @@ pub struct WhatsAppRustSession {
     /// Cliente do whatsapp-rust, preenchido quando conecta. Usado para enviar.
     client: Arc<Mutex<Option<Arc<Client>>>>,
     incoming: broadcast::Sender<IncomingMessage>,
+    /// Base de conhecimento local, quando o dono liga a opção. `None`: nada é gravado.
+    knowledge: Option<Arc<KnowledgeStore>>,
 }
+
+/// Dias de histórico pedidos na pareação com a base de conhecimento ligada (o WhatsApp corta no
+/// que permitir).
+const FULL_SYNC_DAYS: u32 = 3650;
 
 impl WhatsAppRustSession {
     pub fn new(db_path: PathBuf) -> Self {
@@ -47,7 +56,15 @@ impl WhatsAppRustSession {
             handle: Mutex::new(None),
             client: Arc::new(Mutex::new(None)),
             incoming,
+            knowledge: None,
         }
+    }
+
+    /// Liga a base de conhecimento: grava o histórico sincronizado e as mensagens novas em
+    /// `dir`, e pede o histórico completo na próxima pareação.
+    pub fn with_knowledge(mut self, dir: PathBuf) -> Self {
+        self.knowledge = Some(Arc::new(KnowledgeStore::new(dir)));
+        self
     }
 
     /// Escolhe outra pasta para a mídia recebida (o conector usa a `inboxDir` do relay).
@@ -78,7 +95,12 @@ async fn content_of(ctx: &MessageContext, media_dir: &Path) -> Option<Content> {
 const STATUS_BROADCAST: &str = "status@broadcast";
 
 /// Repassa só mensagens de conversas, recebidas de outras pessoas, com texto ou mídia.
-async fn forward(tx: &broadcast::Sender<IncomingMessage>, ctx: &MessageContext, media_dir: &Path) {
+async fn forward(
+    tx: &broadcast::Sender<IncomingMessage>,
+    ctx: &MessageContext,
+    media_dir: &Path,
+    knowledge: Option<&Arc<KnowledgeStore>>,
+) {
     let source = &ctx.info.source;
     let chat = source.chat.to_string();
     // Todo evento recebido vai para o log, com os endereços como o bridge os vê (sem conteúdo).
@@ -95,6 +117,11 @@ async fn forward(tx: &broadcast::Sender<IncomingMessage>, ctx: &MessageContext, 
         group = source.is_group,
         "evento de mensagem recebido"
     );
+    if let Some(store) = knowledge
+        && chat != STATUS_BROADCAST
+    {
+        remember_live(store, ctx).await;
+    }
     if source.is_from_me {
         tracing::info!(id = %ctx.info.id, "ignorada: enviada por este próprio número");
         return;
@@ -152,6 +179,79 @@ async fn sender_phone(ctx: &MessageContext) -> Option<String> {
     }
 }
 
+/// Texto que vale guardar na base: o da mensagem ou a legenda da mídia.
+fn knowledge_text(message: &wa::Message) -> Option<String> {
+    text_of(message)
+        .or_else(|| message.image_message.caption.clone())
+        .or_else(|| message.video_message.caption.clone())
+        .or_else(|| message.document_message.caption.clone())
+        .filter(|text| !text.trim().is_empty())
+}
+
+/// Grava na base uma mensagem recebida agora (inclusive as enviadas por este número).
+async fn remember_live(store: &Arc<KnowledgeStore>, ctx: &MessageContext) {
+    let Some(text) = knowledge_text(&ctx.message) else {
+        return;
+    };
+    let source = &ctx.info.source;
+    let push_name = ctx.info.push_name.to_string();
+    let entry = KnowledgeEntry {
+        id: ctx.info.id.to_string(),
+        chat: source.chat.to_string(),
+        sender: source.sender.to_string(),
+        from_me: source.is_from_me,
+        name: (!push_name.is_empty()).then_some(push_name),
+        text,
+        ts: ctx.info.timestamp.as_secs(),
+        source: Source::Live,
+    };
+    let store = Arc::clone(store);
+    let result = tokio::task::spawn_blocking(move || store.record(&[entry])).await;
+    if let Ok(Err(e)) = result {
+        tracing::warn!("não foi possível gravar na base de conhecimento: {e}");
+    }
+}
+
+/// Mensagens com texto de um bloco do histórico, no formato da base. Nunca vão ao webhook.
+pub fn history_entries(history: &wa::HistorySync) -> Vec<KnowledgeEntry> {
+    let mut entries = Vec::new();
+    for conversation in &history.conversations {
+        for item in &conversation.messages {
+            let info = &item.message;
+            let key = &info.key;
+            let Some(text) = knowledge_text(&info.message) else {
+                continue;
+            };
+            let from_me = key.from_me.unwrap_or(false);
+            let chat = key
+                .remote_jid
+                .clone()
+                .filter(|jid| !jid.is_empty())
+                .unwrap_or_else(|| conversation.id.clone());
+            let sender = if from_me {
+                "me".to_string()
+            } else {
+                info.participant
+                    .clone()
+                    .or_else(|| key.participant.clone())
+                    .filter(|jid| !jid.is_empty())
+                    .unwrap_or_else(|| chat.clone())
+            };
+            entries.push(KnowledgeEntry {
+                id: key.id.clone().unwrap_or_default(),
+                chat,
+                sender,
+                from_me,
+                name: info.push_name.clone().filter(|name| !name.is_empty()),
+                text,
+                ts: info.message_timestamp.map_or(0, |ts| ts as i64),
+                source: Source::History,
+            });
+        }
+    }
+    entries
+}
+
 fn update(state: &Mutex<SessionSnapshot>, value: SessionState, pairing_code: Option<String>) {
     if let Ok(mut current) = state.lock() {
         current.state = value;
@@ -181,11 +281,28 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         let client_slot = Arc::clone(&self.client);
         let incoming = self.incoming.clone();
         let media_dir = self.media_dir.clone();
+        let knowledge = self.knowledge.clone();
+        let history_store = self.knowledge.clone();
 
         // Nome do aparelho na lista "Aparelhos conectados" do celular. Só vale na pareação inicial.
-        let device_props = DevicePropsOverride::new()
-            .with_os(DEVICE_OS)
-            .with_platform_type(PlatformType::CHROME);
+        let device_props = match &self.knowledge {
+            // Pedido de histórico completo, no formato do cliente Windows (ver a doc do
+            // `with_require_full_sync`). Só vale numa pareação nova.
+            Some(_) => {
+                let mut history = default_history_sync_config();
+                history.full_sync_days_limit = Some(FULL_SYNC_DAYS);
+                history.on_demand_ready = Some(true);
+                history.complete_on_demand_ready = Some(true);
+                DevicePropsOverride::new()
+                    .with_os(DEVICE_OS)
+                    .with_platform_type(PlatformType::UWP)
+                    .with_require_full_sync(true)
+                    .with_history_sync_config(history)
+            }
+            None => DevicePropsOverride::new()
+                .with_os(DEVICE_OS)
+                .with_platform_type(PlatformType::CHROME),
+        };
 
         let bot = Bot::builder()
             .with_backend(store)
@@ -219,8 +336,37 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
             .on_message(move |ctx| {
                 let tx = incoming.clone();
                 let media_dir = media_dir.clone();
+                let knowledge = knowledge.clone();
                 async move {
-                    forward(&tx, &ctx, &media_dir).await;
+                    forward(&tx, &ctx, &media_dir, knowledge.as_ref()).await;
+                }
+            })
+            // Histórico: só para a base de conhecimento. Não passa por `forward`, então nunca
+            // chega ao webhook nem ao app.
+            .on_event_for(&[EventKind::HistorySync], move |event, _client| {
+                let store = history_store.clone();
+                async move {
+                    let (Some(store), Event::HistorySync(history)) = (store, &*event) else {
+                        return;
+                    };
+                    let Some(parsed) = history.get() else {
+                        tracing::warn!("bloco de histórico ilegível; ignorado");
+                        return;
+                    };
+                    let entries = history_entries(parsed);
+                    let total = entries.len();
+                    let result = tokio::task::spawn_blocking(move || store.record(&entries)).await;
+                    match result {
+                        Ok(Ok(written)) => tracing::info!(
+                            total,
+                            written,
+                            "histórico recebido gravado na base de conhecimento"
+                        ),
+                        Ok(Err(e)) => {
+                            tracing::warn!("não foi possível gravar o histórico na base: {e}");
+                        }
+                        Err(_) => tracing::warn!("gravação do histórico interrompida"),
+                    }
                 }
             })
             .build()
@@ -276,6 +422,49 @@ mod tests {
         let mut message = wa::Message::default();
         message.conversation = Some("oi".to_string());
         assert_eq!(text_of(&message), Some("oi".to_string()));
+    }
+
+    #[test]
+    fn history_becomes_knowledge_entries_with_text_only() {
+        let mut key = wa::MessageKey::default();
+        key.remote_jid = Some("225172284010570@lid".into());
+        key.from_me = Some(false);
+        key.id = Some("H1".into());
+        let mut text = wa::Message::default();
+        text.conversation = Some("oi do passado".into());
+        let mut info = wa::WebMessageInfo::default();
+        info.key = key.clone().into();
+        info.message = text.into();
+        info.message_timestamp = Some(1_700_000_000);
+        info.push_name = Some("Ana".into());
+
+        let mut mine = info.clone();
+        let mut my_key = key.clone();
+        my_key.from_me = Some(true);
+        my_key.id = Some("H2".into());
+        mine.key = my_key.into();
+
+        let mut empty = info.clone();
+        empty.message = wa::Message::default().into();
+
+        let mut conversation = wa::Conversation::default();
+        conversation.id = "225172284010570@lid".into();
+        for message in [info, mine, empty] {
+            let mut item = wa::HistorySyncMsg::default();
+            item.message = message.into();
+            conversation.messages.push(item);
+        }
+        let mut history = wa::HistorySync::default();
+        history.conversations.push(conversation);
+
+        let entries = history_entries(&history);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].text, "oi do passado");
+        assert_eq!(entries[0].sender, "225172284010570@lid");
+        assert_eq!(entries[0].ts, 1_700_000_000);
+        assert_eq!(entries[0].source, Source::History);
+        assert!(entries[1].from_me);
+        assert_eq!(entries[1].sender, "me");
     }
 
     #[test]
