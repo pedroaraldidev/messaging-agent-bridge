@@ -11,6 +11,12 @@ export type Route = {
   numbers: string[]
 }
 
+/** Canais além do WhatsApp (que está sempre ligado). Cada um liga e desliga sozinho. */
+export type Channels = {
+  /** Publicar e agendar posts no Instagram (conta profissional, API oficial da Meta). */
+  instagram: { enabled: boolean }
+}
+
 export type Settings = {
   /** Programa do bridge: nome no PATH ou caminho absoluto. */
   binary: string
@@ -29,6 +35,7 @@ export type Settings = {
   knowledgeBase: boolean
   /** Quando o bot responde numa conversa, marcar como lidas (tiques azuis) as mensagens dela. */
   markReadOnReply: boolean
+  channels: Channels
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -39,6 +46,7 @@ export const DEFAULT_SETTINGS: Settings = {
   sendJitterSecs: 20,
   knowledgeBase: false,
   markReadOnReply: true,
+  channels: { instagram: { enabled: false } },
 }
 
 /** Valida o conteúdo de settings.json. Lança erro com uma mensagem para o usuário. */
@@ -59,7 +67,15 @@ export function normalizeSettings(input: unknown): Settings {
     sendJitterSecs: seconds(raw.sendJitterSecs, 'sendJitterSecs', DEFAULT_SETTINGS.sendJitterSecs),
     knowledgeBase: raw.knowledgeBase === true,
     markReadOnReply: raw.markReadOnReply !== false,
+    channels: { instagram: { enabled: channelEnabled(raw.channels, 'instagram') } },
   }
+}
+
+/** `channels.<nome>.enabled === true` em settings.json. Ausente: desligado. */
+function channelEnabled(channels: unknown, name: string): boolean {
+  if (typeof channels !== 'object' || channels === null) return false
+  const channel = (channels as Record<string, unknown>)[name]
+  return typeof channel === 'object' && channel !== null && (channel as Record<string, unknown>).enabled === true
 }
 
 /** Pasta da base de conhecimento, dentro da pasta de dados do plugin. */
@@ -149,7 +165,13 @@ export function dataDirFor(
  */
 export function bridgeEnv(
   settings: Settings,
-  secrets: { apiToken: string; webhookToken: string | null; sessionDb: string; knowledgeDir?: string },
+  secrets: {
+    apiToken: string
+    webhookToken: string | null
+    sessionDb: string
+    knowledgeDir?: string
+    instagramTokenFile?: string
+  },
 ): Record<string, string> {
   const env: Record<string, string> = {
     MODE: 'http',
@@ -169,6 +191,10 @@ export function bridgeEnv(
   if (secrets.webhookToken) env.WEBHOOK_TOKEN = secrets.webhookToken
   // Desligada, a variável não existe: o bridge não grava nada.
   if (settings.knowledgeBase && secrets.knowledgeDir) env.KNOWLEDGE_DIR = secrets.knowledgeDir
+  // Canal Instagram: o bridge só o liga com a variável; o token fica no arquivo, não no ambiente.
+  if (settings.channels.instagram.enabled && secrets.instagramTokenFile) {
+    env.INSTAGRAM_TOKEN_FILE = secrets.instagramTokenFile
+  }
   return env
 }
 

@@ -1,0 +1,718 @@
+//! Canal do Instagram pela API oficial da Meta (Instagram API com login do Instagram, em
+//! `graph.instagram.com`). Exige conta profissional (Empresa ou Criador).
+//!
+//! O token fica num arquivo que o plugin grava (`INSTAGRAM_TOKEN_FILE`) e é lido a cada chamada:
+//! trocar o token no painel vale na hora, sem reiniciar o bridge. O token de longa duração vence
+//! em 60 dias; o bridge o renova sozinho a cada 7 dias e grava o novo no mesmo arquivo. O token
+//! nunca vai para o log nem para as mensagens de erro.
+
+pub mod store;
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::application::error::AppError;
+use crate::application::ports::{ChannelPort, InstagramPort};
+use crate::domain::channel::{ChannelKind, ChannelState, ChannelStatus, Feature};
+use crate::domain::instagram::{ContainerRequest, ContainerState, InstagramAccount};
+use crate::infra::whatsapp::unix_now;
+
+const GRAPH_BASE: &str = "https://graph.instagram.com";
+/// Versão da Graph API usada nas chamadas.
+pub const GRAPH_VERSION: &str = "v24.0";
+const TIMEOUT: Duration = Duration::from_secs(60);
+/// Renova o token quando a última renovação (ou o salvamento) passou disto.
+const REFRESH_AFTER_SECS: i64 = 7 * 86_400;
+/// Depois de uma tentativa de renovação, espera isto antes de tentar de novo.
+const REFRESH_RETRY_SECS: i64 = 3600;
+/// Quanto tempo a conta fica em cache para `GET /channels`.
+const ACCOUNT_CACHE_SECS: i64 = 300;
+
+/// Conteúdo do arquivo do token. Um arquivo só com o token (texto puro) também vale.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TokenFile {
+    token: String,
+    #[serde(default)]
+    saved_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refreshed_at: Option<i64>,
+}
+
+pub struct GraphInstagram {
+    token_file: PathBuf,
+    base: String,
+    agent: ureq::Agent,
+    /// Id da conta profissional, descoberto na primeira chamada. Vale para o token atual.
+    user_id: Mutex<Option<(String, String)>>,
+    account_cache: Mutex<Option<(i64, InstagramAccount)>>,
+    last_refresh_try: Mutex<i64>,
+}
+
+impl GraphInstagram {
+    pub fn new(token_file: PathBuf) -> Self {
+        Self::with_base(token_file, GRAPH_BASE.into())
+    }
+
+    /// Outra base da API (os testes usam um servidor local).
+    pub fn with_base(token_file: PathBuf, base: String) -> Self {
+        // Sem redirecionamento: o token vai no cabeçalho e não pode seguir para outro lugar.
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(TIMEOUT))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .build()
+            .into();
+        Self {
+            token_file,
+            base,
+            agent,
+            user_id: Mutex::new(None),
+            account_cache: Mutex::new(None),
+            last_refresh_try: Mutex::new(i64::MIN / 2),
+        }
+    }
+
+    fn read_token(&self) -> Option<TokenFile> {
+        let text = fs::read_to_string(&self.token_file).ok()?;
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        match serde_json::from_str::<TokenFile>(text) {
+            Ok(file) if !file.token.trim().is_empty() => Some(file),
+            Ok(_) => None,
+            Err(_) if !text.contains(char::is_whitespace) && !text.starts_with('{') => {
+                Some(TokenFile {
+                    token: text.to_string(),
+                    saved_at: 0,
+                    refreshed_at: None,
+                })
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn token(&self) -> Result<String, AppError> {
+        self.read_token()
+            .map(|file| file.token)
+            .ok_or_else(|| AppError::Instagram("sem token: salve o token no painel".into()))
+    }
+
+    /// Chamada à Graph API com o token no cabeçalho. `path` é relativo à versão.
+    async fn call(&self, post: bool, path: &str, body: Option<Value>) -> Result<Value, AppError> {
+        let token = self.token()?;
+        let url = format!("{}/{GRAPH_VERSION}/{path}", self.base);
+        let agent = self.agent.clone();
+        tokio::task::spawn_blocking(move || {
+            let bearer = format!("Bearer {token}");
+            let result = if post {
+                agent
+                    .post(&url)
+                    .header("Authorization", &bearer)
+                    .header("Content-Type", "application/json")
+                    .send(body.unwrap_or_else(|| json!({})).to_string())
+            } else {
+                agent.get(&url).header("Authorization", &bearer).call()
+            };
+            read_response(result)
+        })
+        .await
+        .map_err(|_| AppError::Instagram("chamada ao Instagram interrompida".into()))?
+    }
+
+    /// Id da conta profissional que publica (o `user_id` de `/me`).
+    async fn user_id(&self) -> Result<String, AppError> {
+        let token = self.token()?;
+        if let Some((for_token, id)) = self.lock_user().as_ref()
+            && *for_token == token
+        {
+            return Ok(id.clone());
+        }
+        let me = self.call(false, "me?fields=user_id,username", None).await?;
+        let id = text_of(&me["user_id"])
+            .or_else(|| text_of(&me["id"]))
+            .ok_or_else(|| AppError::Instagram("a API não devolveu o id da conta".into()))?;
+        *self.lock_user() = Some((token, id.clone()));
+        Ok(id)
+    }
+
+    fn lock_user(&self) -> std::sync::MutexGuard<'_, Option<(String, String)>> {
+        self.user_id.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn container_body(request: &ContainerRequest) -> Value {
+        match request {
+            ContainerRequest::Image {
+                url,
+                caption,
+                carousel_item,
+            } => {
+                let mut body = json!({ "image_url": url });
+                if *carousel_item {
+                    body["is_carousel_item"] = json!(true);
+                }
+                with_caption(body, caption)
+            }
+            ContainerRequest::CarouselVideo { url } => {
+                json!({ "media_type": "VIDEO", "video_url": url, "is_carousel_item": true })
+            }
+            ContainerRequest::Reel { url, caption } => {
+                with_caption(json!({ "media_type": "REELS", "video_url": url }), caption)
+            }
+            ContainerRequest::Story { url, video } => {
+                let field = if *video { "video_url" } else { "image_url" };
+                json!({ "media_type": "STORIES", field: url })
+            }
+            ContainerRequest::Carousel { children, caption } => with_caption(
+                json!({ "media_type": "CAROUSEL", "children": children.join(",") }),
+                caption,
+            ),
+        }
+    }
+}
+
+fn with_caption(mut body: Value, caption: &Option<String>) -> Value {
+    if let Some(caption) = caption {
+        body["caption"] = json!(caption);
+    }
+    body
+}
+
+/// Texto de um campo que pode vir como texto ou número.
+fn text_of(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Lê a resposta da Graph API. O erro nunca traz a URL nem o token.
+fn read_response(
+    result: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<Value, AppError> {
+    let mut response =
+        result.map_err(|_| AppError::Instagram("a API do Instagram não respondeu".into()))?;
+    let status = response.status().as_u16();
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|_| AppError::Instagram("resposta ilegível da API do Instagram".into()))?;
+    let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if (200..300).contains(&status) && json.get("error").is_none() {
+        return Ok(json);
+    }
+    Err(graph_error(status, &json))
+}
+
+fn graph_error(status: u16, json: &Value) -> AppError {
+    let error = &json["error"];
+    let code = error["code"].as_i64();
+    if code == Some(190) || status == 401 {
+        return AppError::Instagram(
+            "token do Instagram inválido ou vencido: gere outro e salve no painel".into(),
+        );
+    }
+    let message = error["error_user_msg"]
+        .as_str()
+        .or_else(|| error["message"].as_str())
+        .unwrap_or("erro sem descrição");
+    match code {
+        Some(code) => AppError::Instagram(format!("{message} (HTTP {status}, código {code})")),
+        None => AppError::Instagram(format!("{message} (HTTP {status})")),
+    }
+}
+
+#[async_trait]
+impl InstagramPort for GraphInstagram {
+    fn configured(&self) -> bool {
+        self.read_token().is_some()
+    }
+
+    async fn account(&self) -> Result<InstagramAccount, AppError> {
+        let now = unix_now();
+        if let Some((at, account)) = self
+            .account_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            && now - at < ACCOUNT_CACHE_SECS
+        {
+            return Ok(account.clone());
+        }
+        let me = self
+            .call(
+                false,
+                "me?fields=user_id,username,account_type,media_count,followers_count",
+                None,
+            )
+            .await?;
+        let user_id = text_of(&me["user_id"])
+            .or_else(|| text_of(&me["id"]))
+            .ok_or_else(|| AppError::Instagram("a API não devolveu o id da conta".into()))?;
+        *self.lock_user() = Some((self.token()?, user_id.clone()));
+        // A cota é um extra: sem ela, a conta aparece do mesmo jeito.
+        let quota = self
+            .call(
+                false,
+                &format!("{user_id}/content_publishing_limit?fields=quota_usage,config"),
+                None,
+            )
+            .await
+            .ok();
+        let quota = quota.as_ref().map(|q| &q["data"][0]);
+        let account = InstagramAccount {
+            user_id,
+            username: me["username"].as_str().unwrap_or_default().to_string(),
+            account_type: me["account_type"].as_str().map(str::to_string),
+            media_count: me["media_count"].as_u64(),
+            followers: me["followers_count"].as_u64(),
+            quota_used: quota.and_then(|q| q["quota_usage"].as_u64()),
+            quota_total: quota.and_then(|q| q["config"]["quota_total"].as_u64()),
+        };
+        *self.account_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((now, account.clone()));
+        Ok(account)
+    }
+
+    async fn create_container(&self, request: &ContainerRequest) -> Result<String, AppError> {
+        let user = self.user_id().await?;
+        let created = self
+            .call(
+                true,
+                &format!("{user}/media"),
+                Some(Self::container_body(request)),
+            )
+            .await?;
+        text_of(&created["id"])
+            .ok_or_else(|| AppError::Instagram("a API não devolveu o id do contêiner".into()))
+    }
+
+    async fn container_state(&self, id: &str) -> Result<ContainerState, AppError> {
+        let state = self
+            .call(false, &format!("{id}?fields=status_code,status"), None)
+            .await?;
+        Ok(match state["status_code"].as_str().unwrap_or_default() {
+            "FINISHED" => ContainerState::Finished,
+            "PUBLISHED" => ContainerState::Published,
+            "EXPIRED" => ContainerState::Expired,
+            "ERROR" => ContainerState::Error(
+                state["status"]
+                    .as_str()
+                    .unwrap_or("erro sem descrição")
+                    .to_string(),
+            ),
+            _ => ContainerState::InProgress,
+        })
+    }
+
+    async fn publish(&self, container_id: &str) -> Result<String, AppError> {
+        let user = self.user_id().await?;
+        let published = self
+            .call(
+                true,
+                &format!("{user}/media_publish"),
+                Some(json!({ "creation_id": container_id })),
+            )
+            .await?;
+        text_of(&published["id"])
+            .ok_or_else(|| AppError::Instagram("a API não devolveu o id do post".into()))
+    }
+
+    async fn permalink(&self, media_id: &str) -> Result<Option<String>, AppError> {
+        let media = self
+            .call(false, &format!("{media_id}?fields=permalink"), None)
+            .await?;
+        Ok(media["permalink"].as_str().map(str::to_string))
+    }
+
+    async fn refresh_token(&self, now: i64) -> Result<(), AppError> {
+        let Some(file) = self.read_token() else {
+            return Ok(());
+        };
+        let last = file.refreshed_at.unwrap_or(file.saved_at);
+        if now - last < REFRESH_AFTER_SECS {
+            return Ok(());
+        }
+        {
+            let mut tried = self
+                .last_refresh_try
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if now - *tried < REFRESH_RETRY_SECS {
+                return Ok(());
+            }
+            *tried = now;
+        }
+        // Este endpoint só aceita o token na URL; ela não vai para o log.
+        let url = format!(
+            "{}/refresh_access_token?grant_type=ig_refresh_token&access_token={}",
+            self.base, file.token
+        );
+        let agent = self.agent.clone();
+        let renewed = tokio::task::spawn_blocking(move || read_response(agent.get(&url).call()))
+            .await
+            .map_err(|_| AppError::Instagram("renovação do token interrompida".into()))??;
+        let token = renewed["access_token"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| AppError::Instagram("a renovação não devolveu um token".into()))?;
+        let next = TokenFile {
+            token: token.to_string(),
+            saved_at: file.saved_at,
+            refreshed_at: Some(now),
+        };
+        // Grava por cima, no mesmo arquivo: mantém a permissão só do usuário que o plugin deu.
+        let text = serde_json::to_string(&next)
+            .map_err(|_| AppError::Instagram("token renovado ilegível".into()))?;
+        fs::write(&self.token_file, text).map_err(|e| {
+            AppError::Instagram(format!(
+                "não foi possível gravar o token renovado: {}",
+                e.kind()
+            ))
+        })?;
+        tracing::info!("token do Instagram renovado");
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ChannelPort for GraphInstagram {
+    async fn channel_status(&self) -> ChannelStatus {
+        let mut status = ChannelStatus {
+            id: "instagram",
+            kind: ChannelKind::Instagram,
+            state: ChannelState::NotConfigured,
+            features: vec![Feature::Publish],
+            account: None,
+            detail: None,
+        };
+        if !self.configured() {
+            status.detail = Some("salve o token da conta no painel".into());
+            return status;
+        }
+        match self.account().await {
+            Ok(account) => {
+                status.state = ChannelState::Connected;
+                status.account = Some(format!("@{}", account.username));
+            }
+            Err(error) => {
+                status.state = ChannelState::Disconnected;
+                status.detail = Some(error.to_string());
+            }
+        }
+        status
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use axum::extract::{Path, Query, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+
+    use super::*;
+
+    /// Corpos recebidos pelo servidor falso.
+    type Seen = Arc<Mutex<Vec<Value>>>;
+
+    fn authorized(headers: &HeaderMap) -> bool {
+        headers.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer T1")
+    }
+
+    fn denied() -> (StatusCode, Json<Value>) {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "Invalid OAuth access token", "code": 190}})),
+        )
+    }
+
+    async fn fake_graph() -> (String, Seen) {
+        let seen: Seen = Arc::default();
+        let app = Router::new()
+            .route(
+                "/v24.0/me",
+                get(|headers: HeaderMap| async move {
+                    if !authorized(&headers) {
+                        return denied();
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "user_id": 1784, "username": "loja", "account_type": "BUSINESS",
+                            "media_count": 3, "followers_count": 10
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v24.0/1784/content_publishing_limit",
+                get(|| async { Json(json!({"data": [{"quota_usage": 2, "config": {"quota_total": 100}}]})) }),
+            )
+            .route(
+                "/v24.0/1784/media",
+                post(|State(seen): State<Seen>, Json(body): Json<Value>| async move {
+                    let bad = body["image_url"].as_str().is_some_and(|u| u.contains("bad"));
+                    seen.lock().unwrap().push(body);
+                    if bad {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": {"message": "x", "error_user_msg": "Formato de mídia não suportado", "code": 9004}})),
+                        );
+                    }
+                    (StatusCode::OK, Json(json!({"id": "C9"})))
+                }),
+            )
+            .route(
+                "/v24.0/1784/media_publish",
+                post(|State(seen): State<Seen>, Json(body): Json<Value>| async move {
+                    seen.lock().unwrap().push(body);
+                    Json(json!({"id": "M1"}))
+                }),
+            )
+            .route(
+                "/v24.0/{id}",
+                get(|Path(id): Path<String>| async move {
+                    Json(match id.as_str() {
+                        "M1" => json!({"permalink": "https://www.instagram.com/p/abc/"}),
+                        "E1" => json!({"status_code": "ERROR", "status": "Error: vídeo curto"}),
+                        "X1" => json!({"status_code": "EXPIRED"}),
+                        "P1" => json!({"status_code": "PUBLISHED"}),
+                        "I1" => json!({"status_code": "IN_PROGRESS"}),
+                        _ => json!({"status_code": "FINISHED"}),
+                    })
+                }),
+            )
+            .route(
+                "/refresh_access_token",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    if q.get("access_token").map(String::as_str) == Some("T1") {
+                        (StatusCode::OK, Json(json!({"access_token": "T2", "expires_in": 5_184_000})))
+                    } else {
+                        denied()
+                    }
+                }),
+            )
+            .with_state(Arc::clone(&seen));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn token_path(name: &str, content: Option<&str>) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ig-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("instagram-token.json");
+        if let Some(content) = content {
+            fs::write(&path, content).unwrap();
+        }
+        path
+    }
+
+    #[tokio::test]
+    async fn reads_the_account_with_quota() {
+        let (base, _) = fake_graph().await;
+        let ig = GraphInstagram::with_base(
+            token_path("account", Some(r#"{"token":"T1","savedAt":1}"#)),
+            base,
+        );
+        assert!(ig.configured());
+        let account = ig.account().await.unwrap();
+        assert_eq!(account.user_id, "1784");
+        assert_eq!(account.username, "loja");
+        assert_eq!(account.followers, Some(10));
+        assert_eq!(account.quota_used, Some(2));
+        assert_eq!(account.quota_total, Some(100));
+        // Segunda vez vem do cache.
+        assert_eq!(ig.account().await.unwrap(), account);
+        let status = ig.channel_status().await;
+        assert_eq!(status.state, ChannelState::Connected);
+        assert_eq!(status.account.as_deref(), Some("@loja"));
+    }
+
+    #[tokio::test]
+    async fn publishes_through_containers() {
+        let (base, seen) = fake_graph().await;
+        // Token em texto puro também vale.
+        let ig = GraphInstagram::with_base(token_path("publish", Some("T1\n")), base);
+        let id = ig
+            .create_container(&ContainerRequest::Image {
+                url: "https://x/a.jpg".into(),
+                caption: Some("oi".into()),
+                carousel_item: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(id, "C9");
+        assert_eq!(
+            ig.container_state("C9").await.unwrap(),
+            ContainerState::Finished
+        );
+        assert_eq!(ig.publish("C9").await.unwrap(), "M1");
+        assert_eq!(
+            ig.permalink("M1").await.unwrap().as_deref(),
+            Some("https://www.instagram.com/p/abc/")
+        );
+        let bodies = seen.lock().unwrap();
+        assert_eq!(
+            bodies[0],
+            json!({"image_url": "https://x/a.jpg", "caption": "oi"})
+        );
+        assert_eq!(bodies[1], json!({"creation_id": "C9"}));
+    }
+
+    #[tokio::test]
+    async fn maps_container_states_and_errors() {
+        let (base, _) = fake_graph().await;
+        let ig = GraphInstagram::with_base(token_path("states", Some("T1")), base);
+        assert_eq!(
+            ig.container_state("E1").await.unwrap(),
+            ContainerState::Error("Error: vídeo curto".into())
+        );
+        assert_eq!(
+            ig.container_state("X1").await.unwrap(),
+            ContainerState::Expired
+        );
+        assert_eq!(
+            ig.container_state("P1").await.unwrap(),
+            ContainerState::Published
+        );
+        assert_eq!(
+            ig.container_state("I1").await.unwrap(),
+            ContainerState::InProgress
+        );
+        let error = ig
+            .create_container(&ContainerRequest::Image {
+                url: "https://x/bad.gif".into(),
+                caption: None,
+                carousel_item: true,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Formato de mídia não suportado"), "{error}");
+        assert!(error.contains("9004"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn bad_or_missing_token_gives_clear_errors_without_leaking_it() {
+        let (base, _) = fake_graph().await;
+        let ig = GraphInstagram::with_base(token_path("bad", Some("SEGREDO")), base.clone());
+        let error = ig.account().await.unwrap_err().to_string();
+        assert!(error.contains("token do Instagram inválido"), "{error}");
+        assert!(!error.contains("SEGREDO"));
+        let status = ig.channel_status().await;
+        assert_eq!(status.state, ChannelState::Disconnected);
+
+        let missing = GraphInstagram::with_base(token_path("missing", None), base.clone());
+        assert!(!missing.configured());
+        assert!(missing.publish("C9").await.is_err());
+        assert_eq!(
+            missing.channel_status().await.state,
+            ChannelState::NotConfigured
+        );
+        assert!(missing.refresh_token(i64::MAX / 2).await.is_ok());
+
+        for content in ["", "{\"token\":\"\"}", "{ quebrado", "dois tokens"] {
+            let ig = GraphInstagram::with_base(token_path("empty", Some(content)), base.clone());
+            assert!(!ig.configured(), "{content}");
+        }
+
+        let offline = GraphInstagram::with_base(
+            token_path("offline", Some("T1")),
+            "http://127.0.0.1:9".into(),
+        );
+        assert!(
+            offline
+                .account()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("não respondeu")
+        );
+    }
+
+    #[tokio::test]
+    async fn refreshes_the_token_weekly_and_keeps_it_in_the_file() {
+        let (base, _) = fake_graph().await;
+        let path = token_path("refresh", Some(r#"{"token":"T1","savedAt":1000}"#));
+        let ig = GraphInstagram::with_base(path.clone(), base);
+        // Antes de 7 dias, nada muda.
+        ig.refresh_token(1000 + 86_400).await.unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("\"T1\""));
+
+        let now = 1000 + REFRESH_AFTER_SECS + 1;
+        ig.refresh_token(now).await.unwrap();
+        let saved: TokenFile = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.token, "T2");
+        assert_eq!(saved.saved_at, 1000);
+        assert_eq!(saved.refreshed_at, Some(now));
+
+        // O T2 é recusado pelo servidor falso: a falha aparece e só tenta de novo depois de 1 h.
+        let later = now + REFRESH_AFTER_SECS + 1;
+        assert!(ig.refresh_token(later).await.is_err());
+        assert!(ig.refresh_token(later + 60).await.is_ok());
+    }
+
+    #[test]
+    fn container_bodies_follow_the_graph_api() {
+        let body = GraphInstagram::container_body;
+        assert_eq!(
+            body(&ContainerRequest::CarouselVideo { url: "u".into() }),
+            json!({"media_type": "VIDEO", "video_url": "u", "is_carousel_item": true})
+        );
+        assert_eq!(
+            body(&ContainerRequest::Reel {
+                url: "u".into(),
+                caption: None
+            }),
+            json!({"media_type": "REELS", "video_url": "u"})
+        );
+        assert_eq!(
+            body(&ContainerRequest::Story {
+                url: "u".into(),
+                video: false
+            }),
+            json!({"media_type": "STORIES", "image_url": "u"})
+        );
+        assert_eq!(
+            body(&ContainerRequest::Story {
+                url: "u".into(),
+                video: true
+            }),
+            json!({"media_type": "STORIES", "video_url": "u"})
+        );
+        assert_eq!(
+            body(&ContainerRequest::Carousel {
+                children: vec!["a".into(), "b".into()],
+                caption: Some("c".into()),
+            }),
+            json!({"media_type": "CAROUSEL", "children": "a,b", "caption": "c"})
+        );
+        assert_eq!(
+            body(&ContainerRequest::Image {
+                url: "u".into(),
+                caption: None,
+                carousel_item: true
+            }),
+            json!({"image_url": "u", "is_carousel_item": true})
+        );
+        assert_eq!(
+            graph_error(500, &Value::Null).to_string(),
+            "falha no Instagram: erro sem descrição (HTTP 500)"
+        );
+    }
+}

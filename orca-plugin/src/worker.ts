@@ -2,7 +2,7 @@
 // status, configuração, token do webhook e QR de pareamento.
 import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
 import path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -17,6 +17,7 @@ import {
   seconds,
   type Settings,
 } from './config.ts'
+import { instagramTokenFileFor, postId, postRequest, tokenFileContent } from './instagram.ts'
 import { statusLook } from './status.ts'
 import { Supervisor, type Child } from './supervisor.ts'
 
@@ -25,6 +26,8 @@ const API_TOKEN_KEY = 'apiToken'
 const API_TOKEN_FILE = 'api-token'
 const WEBHOOK_TOKEN_KEY = 'webhookToken'
 const PROBE_TIMEOUT_MS = 2_000
+/** Chamadas do painel à API do bridge (posts do Instagram). */
+const API_TIMEOUT_MS = 15_000
 
 type Context = { orca: OrcaWorkerApi; dataDir: string; supervisor: Supervisor }
 
@@ -39,6 +42,8 @@ export type Deps = {
   randomHex: () => string
   setInterval: (fn: () => void, ms: number) => unknown
   clearInterval: (handle: unknown) => void
+  /** Hora atual em milissegundos. */
+  now: () => number
 }
 
 export const realDeps: Deps = {
@@ -51,6 +56,7 @@ export const realDeps: Deps = {
   randomHex: () => randomBytes(32).toString('hex'),
   setInterval: (fn, ms) => setInterval(fn, ms),
   clearInterval: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
+  now: () => Date.now(),
 }
 
 let deps: Deps = realDeps
@@ -75,6 +81,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     return statusView()
   }) as never)
   orca.panels.handle('bridge.deleteKnowledge', (async () => deleteKnowledge()) as never)
+  orca.panels.handle('instagram.saveToken', (async (input: unknown) => saveInstagramToken(input)) as never)
+  orca.panels.handle('instagram.posts', (async () => bridgeRequest('GET', '/instagram/posts')) as never)
+  orca.panels.handle('instagram.schedule', (async (input: unknown) =>
+    bridgeRequest('POST', '/instagram/posts', postRequest(input))) as never)
+  orca.panels.handle('instagram.cancel', (async (input: unknown) =>
+    bridgeRequest('DELETE', `/instagram/posts/${postId(input)}`)) as never)
+  orca.panels.handle('instagram.publishNow', (async (input: unknown) =>
+    bridgeRequest('POST', `/instagram/posts/${postId(input)}/publish`)) as never)
   orca.panels.handle('bridge.stop', (async () => {
     current().supervisor.stop()
     return statusView()
@@ -144,6 +158,7 @@ async function startBridge(): Promise<void> {
       webhookToken,
       sessionDb: path.join(dataDir, 'whatsapp-session.db'),
       knowledgeDir: knowledgeDirFor(dataDir),
+      instagramTokenFile: instagramTokenFileFor(dataDir),
     }),
   }
   supervisor.start(settings.binary, [], env)
@@ -161,6 +176,10 @@ async function saveSettings(input: unknown): Promise<unknown> {
     sendJitterSecs: seconds(body.sendJitterSecs, 'sendJitterSecs', existing.sendJitterSecs),
     knowledgeBase: typeof body.knowledgeBase === 'boolean' ? body.knowledgeBase : existing.knowledgeBase,
     markReadOnReply: typeof body.markReadOnReply === 'boolean' ? body.markReadOnReply : existing.markReadOnReply,
+    channels:
+      typeof body.instagram === 'boolean'
+        ? { ...existing.channels, instagram: { enabled: body.instagram } }
+        : existing.channels,
   }
 
   await mkdir(current().dataDir, { recursive: true })
@@ -206,11 +225,84 @@ async function statusView(): Promise<unknown> {
       sendJitterSecs: settings.sendJitterSecs,
       knowledgeBase: settings.knowledgeBase,
       markReadOnReply: settings.markReadOnReply,
+      instagram: settings.channels.instagram.enabled,
     },
+    hasInstagramToken: await exists(instagramTokenFileFor(current().dataDir)),
+    channels: session === null || apiToken === null ? null : await fetchChannels(settings.bind, apiToken),
     knowledgeChats: await knowledgeChats(),
     session,
     qrSvg,
   }
+}
+
+/**
+ * Salva o token do Instagram no arquivo que o bridge lê (só o usuário tem acesso). Vazio remove.
+ * Vale na hora, sem reiniciar o bridge. O token nunca vai para o log.
+ */
+async function saveInstagramToken(input: unknown): Promise<unknown> {
+  const { orca, dataDir } = current()
+  const token = stringOf(objectOf(input).token)
+  const file = instagramTokenFileFor(dataDir)
+  if (token === null) {
+    await rm(file, { force: true })
+    orca.log('token do Instagram removido')
+    return statusView()
+  }
+  if (/\s/.test(token)) throw new Error('o token não pode ter espaços: cole só o token')
+  await mkdir(dataDir, { recursive: true })
+  await writeFile(file, tokenFileContent(token, Math.floor(deps.now() / 1000)), { mode: 0o600 })
+  await chmod(file, 0o600)
+  if (deps.platform === 'win32') await deps.restrictToUser(file)
+  orca.log('token do Instagram salvo')
+  return statusView()
+}
+
+/** Chama a API local do bridge pelo painel. Erro da API vira um `Error` com a mensagem dela. */
+async function bridgeRequest(method: string, route: string, body?: unknown): Promise<unknown> {
+  const { orca } = current()
+  const settings = normalizeSettings(await readSettings(settingsFile()))
+  const apiToken = await orca.secrets.get(API_TOKEN_KEY)
+  if (apiToken === null) throw new Error('o bridge ainda não iniciou')
+  const headers: Record<string, string> = { Authorization: `Bearer ${apiToken}` }
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  let response: Response
+  try {
+    response = await deps.fetch(`http://${settings.bind}${route}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
+    })
+  } catch {
+    throw new Error('a API do bridge não respondeu: confira se ele está rodando')
+  }
+  const data = (await response.json().catch(() => null)) as { error?: unknown } | null
+  if (!response.ok) {
+    throw new Error(typeof data?.error === 'string' ? data.error : `o bridge respondeu HTTP ${response.status}`)
+  }
+  return data
+}
+
+/** Canais ligados no bridge e o estado de cada um, ou `null` se a API não responde. */
+async function fetchChannels(bind: string, apiToken: string): Promise<unknown[] | null> {
+  try {
+    const response = await deps.fetch(`http://${bind}/channels`, {
+      headers: { Authorization: `Bearer ${apiToken}` },
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    })
+    if (!response.ok) return null
+    const body = (await response.json()) as unknown
+    return Array.isArray(body) ? body : null
+  } catch {
+    return null
+  }
+}
+
+async function exists(file: string): Promise<boolean> {
+  return stat(file).then(
+    () => true,
+    () => false,
+  )
 }
 
 /** Quantas conversas a base de conhecimento tem gravadas (0 se ela não existe). */

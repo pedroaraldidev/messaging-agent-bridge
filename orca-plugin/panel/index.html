@@ -21,7 +21,7 @@
     label { display: block; margin: 10px 0 4px; font-weight: 600; }
     label.check { display: flex; align-items: center; gap: 6px; font-weight: 400; margin: 8px 0; }
     label.check input { width: auto; }
-    input {
+    input, select, textarea {
       width: 100%;
       box-sizing: border-box;
       padding: 6px 8px;
@@ -32,6 +32,12 @@
       border-radius: 6px;
     }
     input:disabled { opacity: 0.45; }
+    textarea { resize: vertical; }
+    h3 { font-size: 13px; margin: 14px 0 4px; }
+    .post-meta { font-size: 12px; opacity: 0.75; }
+    .post-caption { margin: 6px 0; white-space: pre-wrap; }
+    .post-error { color: #dc2626; font-size: 12px; margin: 4px 0; }
+    a { color: #2563eb; }
     button {
       font: inherit;
       padding: 6px 12px;
@@ -71,10 +77,15 @@
 </head>
 <body>
   <h1>Messaging Agent Bridge</h1>
-  <p>Liga o WhatsApp aos bots do Orca. Roda enquanto o Orca estiver aberto.</p>
-  <p class="notice">Não oficial. O WhatsApp pode restringir ou banir a conta; prefira um número secundário.</p>
+  <p>Liga o WhatsApp e o Instagram aos bots do Orca. Roda enquanto o Orca estiver aberto.</p>
+  <p class="notice">WhatsApp: não oficial; o WhatsApp pode restringir ou banir a conta, prefira um número secundário. Instagram: API oficial da Meta.</p>
 
   <div id="error" class="error" hidden></div>
+
+  <section>
+    <h2>Canais</h2>
+    <div id="channels"><p class="notice">Inicie o bridge para ver os canais.</p></div>
+  </section>
 
   <section>
     <h2>O que falta fazer</h2>
@@ -128,6 +139,54 @@
     </div>
   </section>
 
+  <section>
+    <h2>Instagram</h2>
+    <label class="check"><input id="ig-toggle" type="checkbox" /> Ligar o canal Instagram (publicar e agendar posts)</label>
+    <p class="notice">API oficial da Meta: precisa de conta profissional (Empresa ou Criador) e de um token de acesso dela. Ligar ou desligar reinicia o bridge; a sessão do WhatsApp continua.</p>
+
+    <div id="ig-body" hidden>
+      <div class="row"><span id="ig-dot" class="dot"></span><span id="ig-text">—</span></div>
+
+      <form id="ig-token">
+        <label for="igToken">Token de acesso do Instagram</label>
+        <input id="igToken" type="password" autocomplete="off" placeholder="IGAA…" />
+        <p class="notice">Fica num arquivo só seu neste computador e não é mostrado de volta. O bridge o renova sozinho antes de vencer (60 dias).</p>
+        <button class="primary" type="submit">Salvar token</button>
+        <button id="ig-clear" type="button">Remover</button>
+      </form>
+      <details>
+        <summary>Onde consigo o token?</summary>
+        <ol>
+          <li>Em developers.facebook.com, crie um app do tipo Empresa e adicione o produto Instagram.</li>
+          <li>Em "API com login do Instagram", adicione a sua conta profissional e clique em Gerar token.</li>
+          <li>Aceite as permissões <code>instagram_business_basic</code> e <code>instagram_business_content_publish</code>, copie o token e cole acima.</li>
+        </ol>
+      </details>
+
+      <div class="card">
+        <strong>Novo post</strong>
+        <label for="ig-type">Tipo</label>
+        <select id="ig-type">
+          <option value="image">Foto</option>
+          <option value="carousel">Carrossel (2 a 10 fotos ou vídeos)</option>
+          <option value="reel">Reel</option>
+          <option value="story">Story</option>
+        </select>
+        <label for="ig-media">Mídia: uma URL pública (https) por linha</label>
+        <textarea id="ig-media" rows="3" placeholder="https://…/foto.jpg"></textarea>
+        <p class="notice">O Instagram baixa a mídia dessa URL na hora de publicar, então ela precisa estar no ar até lá. Fotos em JPEG; vídeos em MP4.</p>
+        <label for="ig-caption">Legenda</label>
+        <textarea id="ig-caption" rows="3" maxlength="2200"></textarea>
+        <label for="ig-when">Publicar em (vazio: agora)</label>
+        <input id="ig-when" type="datetime-local" />
+        <button id="ig-submit" class="primary" type="button">Agendar</button>
+      </div>
+
+      <h3>Posts</h3>
+      <div id="ig-posts"><p class="notice">Nenhum post ainda.</p></div>
+    </div>
+  </section>
+
   <details>
     <summary>Pausa entre envios pela API</summary>
     <form id="pacing">
@@ -173,6 +232,8 @@
       knowledgeBase: false,
       knowledgeChats: 0,
       kbPending: false,
+      instagram: false,
+      hasInstagramToken: false,
     };
 
     /* ---------- helpers ---------- */
@@ -449,7 +510,171 @@
 
       $('clear-token').disabled = !state.hasWebhookToken;
       renderKnowledge(view);
+      renderChannels(view.channels);
+      renderInstagram(view);
     }
+
+    /* ---------- canais ---------- */
+
+    const CHANNEL_NAMES = { whatsapp: 'WhatsApp', instagram: 'Instagram' };
+    const CHANNEL_STATES = {
+      connected: ['ok', 'conectado'],
+      awaiting_pairing: ['wait', 'aguardando o QR'],
+      not_configured: ['wait', 'falta configurar'],
+      disconnected: ['off', 'desconectado'],
+    };
+
+    function renderChannels(channels) {
+      if (!Array.isArray(channels)) {
+        $('channels').replaceChildren(h('p', { class: 'notice' }, 'Inicie o bridge para ver os canais.'));
+        return;
+      }
+      $('channels').replaceChildren(...channels.map((channel) => {
+        const [tone, label] = CHANNEL_STATES[channel.state] || ['off', channel.state];
+        const extra = channel.account || channel.detail;
+        return h('div', { class: 'row' },
+          h('span', { class: 'dot ' + tone }),
+          h('span', {}, `${CHANNEL_NAMES[channel.id] || channel.id}: ${label}${extra ? ` · ${extra}` : ''}`),
+        );
+      }));
+    }
+
+    /* ---------- Instagram ---------- */
+
+    const POST_TYPES = { image: 'Foto', carousel: 'Carrossel', reel: 'Reel', story: 'Story' };
+    const POST_STATES = {
+      scheduled: 'Agendado',
+      publishing: 'Publicando…',
+      published: 'Publicado',
+      failed: 'Falhou',
+      cancelled: 'Cancelado',
+    };
+    let igPostsTick = 0;
+
+    function renderInstagram(view) {
+      const settings = view.settings || {};
+      state.instagram = !!settings.instagram;
+      state.hasInstagramToken = !!view.hasInstagramToken;
+      if (document.activeElement !== $('ig-toggle')) $('ig-toggle').checked = state.instagram;
+      $('ig-body').hidden = !state.instagram;
+      if (!state.instagram) return;
+
+      const channel = Array.isArray(view.channels) ? view.channels.find((c) => c.id === 'instagram') : null;
+      let tone = 'off';
+      let text = 'O bridge não responde.';
+      if (channel && channel.state === 'connected') {
+        tone = 'ok';
+        text = `Conectado como ${channel.account}.`;
+      } else if (channel && channel.state === 'not_configured') {
+        tone = 'wait';
+        text = 'Falta salvar o token da conta.';
+      } else if (channel) {
+        text = channel.detail || 'Não foi possível falar com o Instagram.';
+      } else if (view.running) {
+        tone = 'wait';
+        text = 'Ligando o canal…';
+      }
+      $('ig-dot').className = 'dot ' + tone;
+      $('ig-text').textContent = text;
+      $('ig-clear').disabled = !state.hasInstagramToken;
+      $('ig-submit').disabled = !state.hasInstagramToken;
+
+      // Os posts são lidos a cada ~10 s (o status vem a cada 2 s).
+      if (igPostsTick % 5 === 0) loadPosts();
+      igPostsTick += 1;
+    }
+
+    async function loadPosts() {
+      if (!state.instagram || !state.running) return;
+      try {
+        renderPosts(await orca.plugin.request('instagram.posts', {}));
+      } catch {
+        // Bridge reiniciando ou canal sem token: a lista fica como estava.
+      }
+    }
+
+    function when(secs) {
+      return new Date(secs * 1000).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+    }
+
+    function renderPosts(posts) {
+      if (!Array.isArray(posts) || posts.length === 0) {
+        $('ig-posts').replaceChildren(h('p', { class: 'notice' }, 'Nenhum post ainda.'));
+        return;
+      }
+      $('ig-posts').replaceChildren(...posts.slice(0, 30).map((post) => {
+        const caption = post.caption.length > 160 ? post.caption.slice(0, 160) + '…' : post.caption;
+        const canPublish = post.status === 'scheduled' || post.status === 'failed';
+        return h('div', { class: 'card' },
+          h('div', { class: 'card-head' },
+            h('strong', {}, `${POST_TYPES[post.kind] || post.kind} · ${POST_STATES[post.status] || post.status}`),
+            h('span', { class: 'post-meta' }, post.status === 'published' && post.publishedAt ? when(post.publishedAt) : when(post.scheduledAt)),
+          ),
+          h('div', { class: 'post-meta' }, `${post.media.length} mídia(s)`),
+          caption ? h('div', { class: 'post-caption' }, caption) : null,
+          post.error ? h('div', { class: 'post-error' }, post.error) : null,
+          post.permalink ? h('a', { href: post.permalink, target: '_blank', rel: 'noopener' }, 'Ver no Instagram') : null,
+          h('div', {},
+            canPublish
+              ? h('button', { type: 'button', onclick: () => postAction('instagram.publishNow', post.id) }, post.status === 'failed' ? 'Tentar de novo' : 'Publicar agora')
+              : null,
+            post.status === 'scheduled'
+              ? h('button', { type: 'button', onclick: () => postAction('instagram.cancel', post.id) }, 'Cancelar')
+              : null,
+          ),
+        );
+      }));
+    }
+
+    async function postAction(name, id) {
+      try {
+        await call(name, { id });
+        await loadPosts();
+      } catch (err) {
+        showError(err);
+      }
+    }
+
+    $('ig-toggle').addEventListener('change', () => {
+      act(() => call('bridge.saveSettings', { routes: state.savedRoutes, instagram: $('ig-toggle').checked }));
+    });
+
+    $('ig-token').addEventListener('submit', (event) => {
+      event.preventDefault();
+      const token = $('igToken').value;
+      $('igToken').value = '';
+      if (token.trim() === '') {
+        showError('Cole o token antes de salvar.');
+        return;
+      }
+      act(() => call('instagram.saveToken', { token }));
+    });
+
+    $('ig-clear').addEventListener('click', () => {
+      act(() => call('instagram.saveToken', { token: '' }));
+    });
+
+    $('ig-submit').addEventListener('click', async () => {
+      const at = $('ig-when').value;
+      $('ig-submit').disabled = true;
+      try {
+        await call('instagram.schedule', {
+          type: $('ig-type').value,
+          media: $('ig-media').value,
+          caption: $('ig-caption').value,
+          // datetime-local é a hora deste computador.
+          scheduledAt: at ? Math.floor(new Date(at).getTime() / 1000) : '',
+        });
+        $('ig-media').value = '';
+        $('ig-caption').value = '';
+        $('ig-when').value = '';
+        await loadPosts();
+      } catch (err) {
+        showError(err);
+      } finally {
+        $('ig-submit').disabled = !state.hasInstagramToken;
+      }
+    });
 
     /* ---------- base de conhecimento ---------- */
 
@@ -516,7 +741,8 @@
     async function refresh() {
       if (state.busy) return;
       try {
-        render(await call('bridge.status'));
+        // Sem limpar o erro: a mensagem de uma ação fica na tela até a próxima ação.
+        render(await orca.plugin.request('bridge.status', {}));
       } catch (err) {
         showError(err);
       }

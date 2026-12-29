@@ -16,25 +16,30 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::application::error::AppError;
-use crate::application::ports::WhatsAppSessionPort;
+use crate::application::ports::{ChannelPort, WhatsAppSessionPort};
 use crate::application::use_cases::connect_session::ConnectSessionUseCase;
 use crate::application::use_cases::edit_message::{
     ActionDone, MessageActionError, MessageActionsUseCase,
 };
 use crate::application::use_cases::forward_to_webhook::{Audience, ForwardToWebhookUseCase, Route};
 use crate::application::use_cases::get_session_status::GetSessionStatusUseCase;
+use crate::application::use_cases::instagram_posts::InstagramPostsUseCase;
 use crate::application::use_cases::mark_read::{MarkReadUseCase, ReadTracker};
 use crate::application::use_cases::receive_messages::ReceiveMessagesUseCase;
 use crate::application::use_cases::send_image::{SendImageUseCase, load_image};
 use crate::application::use_cases::send_pacer::SendPacer;
 use crate::application::use_cases::send_text::SendTextUseCase;
+use crate::domain::channel::ChannelStatus;
 use crate::domain::contact::Contact;
 use crate::domain::message::{Content, IncomingMessage, Media, MediaKind};
 use crate::domain::session::SessionState;
 use crate::infra::config::Config;
+use crate::infra::instagram::GraphInstagram;
+use crate::infra::instagram::store::JsonPostStore;
 use crate::infra::webhook::HttpWebhook;
 use crate::infra::whatsapp::{WhatsAppRustSession, unix_now};
 
+mod instagram;
 mod qr;
 
 use qr::pairing_svg;
@@ -42,6 +47,9 @@ use qr::pairing_svg;
 /// Quantas mensagens recentes ficam na memória para os agentes lerem.
 const INBOX_CAPACITY: usize = 200;
 const DEFAULT_LIMIT: usize = 50;
+
+/// Posts do Instagram com a Graph API e o arquivo de posts.
+type InstagramPosts = InstagramPostsUseCase<GraphInstagram, JsonPostStore>;
 
 #[derive(Clone)]
 struct AppState {
@@ -55,6 +63,10 @@ struct AppState {
     mark_read: Arc<MarkReadUseCase<WhatsAppRustSession>>,
     /// Marca as recebidas como lidas quando o bot responde na conversa.
     mark_read_on_reply: bool,
+    /// Canais ligados, na ordem em que aparecem em `GET /channels`.
+    channels: Arc<Vec<Arc<dyn ChannelPort>>>,
+    /// Canal do Instagram; `None` quando desligado.
+    instagram: Option<Arc<InstagramPosts>>,
     token: Arc<str>,
 }
 
@@ -147,6 +159,31 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         tokio::spawn(forward.run(to_webhook));
     }
 
+    let mut channels: Vec<Arc<dyn ChannelPort>> =
+        vec![Arc::clone(&session) as Arc<dyn ChannelPort>];
+    let instagram = match &config.instagram_token_file {
+        Some(token_file) => {
+            let graph = Arc::new(GraphInstagram::new(token_file.clone()));
+            let store = JsonPostStore::new(token_file.with_file_name("instagram-posts.json"));
+            let posts = Arc::new(InstagramPostsUseCase::new(
+                Arc::clone(&graph),
+                store,
+                std::time::Duration::from_secs(5),
+            ));
+            tracing::info!(
+                token = posts.configured(),
+                "canal Instagram ligado (publicar e agendar)"
+            );
+            tokio::spawn(Arc::clone(&posts).run(unix_now));
+            channels.push(graph);
+            Some(posts)
+        }
+        None => {
+            tracing::info!("canal Instagram desligado");
+            None
+        }
+    };
+
     let state = AppState {
         status: Arc::new(status),
         send: Arc::new(send),
@@ -157,6 +194,8 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         actions: Arc::new(MessageActionsUseCase::new(Arc::clone(&session))),
         mark_read: Arc::new(mark_read),
         mark_read_on_reply: config.mark_read_on_reply,
+        channels: Arc::new(channels),
+        instagram,
         token: Arc::from(token),
     };
     let listener = tokio::net::TcpListener::bind(config.http_bind)
@@ -213,6 +252,8 @@ fn router(state: AppState) -> Router {
         .route("/messages/delete", post(delete_message))
         .route("/contacts", get(contacts))
         .route("/pairing", get(pairing))
+        .route("/channels", get(channels))
+        .merge(instagram::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
 
     Router::new()
@@ -250,6 +291,15 @@ async fn pairing(State(state): State<AppState>) -> Result<Response, ApiError> {
     let svg =
         pairing_svg(&code).map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(([(CONTENT_TYPE, "image/svg+xml")], svg).into_response())
+}
+
+/// `GET /channels`: os canais ligados (WhatsApp, Instagram...) e o estado de cada um.
+async fn channels(State(state): State<AppState>) -> Json<Vec<ChannelStatus>> {
+    let mut list = Vec::with_capacity(state.channels.len());
+    for channel in state.channels.iter() {
+        list.push(channel.channel_status().await);
+    }
+    Json(list)
 }
 
 async fn session(State(state): State<AppState>) -> Result<Json<SessionBody>, ApiError> {

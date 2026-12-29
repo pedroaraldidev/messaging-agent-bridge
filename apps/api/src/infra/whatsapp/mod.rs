@@ -20,7 +20,8 @@ use whatsapp_rust::{
 };
 
 use crate::application::error::AppError;
-use crate::application::ports::WhatsAppSessionPort;
+use crate::application::ports::{ChannelPort, WhatsAppSessionPort};
+use crate::domain::channel::{ChannelKind, ChannelState, ChannelStatus, Feature};
 use crate::domain::chat::phone_digits;
 use crate::domain::contact::Contact;
 use crate::domain::message::{Content, IncomingMessage, OutgoingImage, SentKind, SentMessage};
@@ -460,6 +461,26 @@ fn update(state: &Mutex<SessionSnapshot>, value: SessionState, pairing_code: Opt
     if let Ok(mut current) = state.lock() {
         current.state = value;
         current.pairing_code = pairing_code;
+    }
+}
+
+#[async_trait]
+impl ChannelPort for WhatsAppRustSession {
+    async fn channel_status(&self) -> ChannelStatus {
+        let state = match self.snapshot().await.map(|s| s.state) {
+            Ok(SessionState::Connected) => ChannelState::Connected,
+            Ok(SessionState::AwaitingPairing) => ChannelState::AwaitingPairing,
+            _ => ChannelState::Disconnected,
+        };
+        ChannelStatus {
+            id: "whatsapp",
+            kind: ChannelKind::Whatsapp,
+            state,
+            features: vec![Feature::Messages],
+            account: None,
+            detail: (state == ChannelState::AwaitingPairing)
+                .then(|| "escaneie o QR no painel".to_string()),
+        }
     }
 }
 

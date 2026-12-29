@@ -47,6 +47,9 @@ pub struct Config {
     pub mark_read_on_reply: bool,
     /// Rotas de webhook (`WEBHOOK_ROUTES`): cada bot com os seus números.
     pub webhook_routes: Vec<RouteConfig>,
+    /// Arquivo com o token do Instagram (`INSTAGRAM_TOKEN_FILE`). Presente: o canal do Instagram
+    /// fica ligado; o arquivo pode ainda não existir (aí o canal aparece sem configurar).
+    pub instagram_token_file: Option<PathBuf>,
 }
 
 /// Um bot e quem ele atende. `anyone` vem de `"*"` na lista de números.
@@ -99,6 +102,7 @@ impl Config {
         config.knowledge_dir = non_empty_var("KNOWLEDGE_DIR").map(PathBuf::from);
         config.mark_read_on_reply =
             non_empty_var("MARK_READ_ON_REPLY").is_none_or(|value| !is_off(&value));
+        config.instagram_token_file = non_empty_var("INSTAGRAM_TOKEN_FILE").map(PathBuf::from);
         Ok(config)
     }
 
@@ -128,6 +132,7 @@ impl Config {
             webhook_routes: Vec::new(),
             knowledge_dir: None,
             mark_read_on_reply: true,
+            instagram_token_file: None,
         })
     }
 }
@@ -249,6 +254,7 @@ mod tests {
     #[test]
     fn webhook_is_off_and_nothing_is_allowed_by_default() {
         let config = Config::parse(None).unwrap();
+        assert_eq!(config.instagram_token_file, None);
         assert_eq!(config.webhook_url, None);
         assert!(config.allowed_numbers.is_empty());
     }

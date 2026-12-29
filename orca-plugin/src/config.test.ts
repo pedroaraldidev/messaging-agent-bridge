@@ -167,3 +167,19 @@ test('marcar como lidas ao responder: ligado por padrão, só false desliga, e v
   assert.equal(bridgeEnv(normalizeSettings({}), SECRETS).MARK_READ_ON_REPLY, 'true')
   assert.equal(bridgeEnv(normalizeSettings({ markReadOnReply: false }), SECRETS).MARK_READ_ON_REPLY, 'false')
 })
+
+test('canais: o Instagram vem desligado e só liga com channels.instagram.enabled = true', () => {
+  assert.equal(DEFAULT_SETTINGS.channels.instagram.enabled, false)
+  assert.equal(normalizeSettings({ channels: { instagram: { enabled: true } } }).channels.instagram.enabled, true)
+  for (const channels of [null, 'x', { instagram: 'x' }, { instagram: null }, { instagram: { enabled: 'true' } }]) {
+    assert.equal(normalizeSettings({ channels }).channels.instagram.enabled, false)
+  }
+})
+
+test('canal Instagram ligado manda o arquivo do token ao bridge; desligado, nada', () => {
+  const on = normalizeSettings({ channels: { instagram: { enabled: true } } })
+  const file = '/data/instagram-token.json'
+  assert.equal(bridgeEnv(on, { ...SECRETS, instagramTokenFile: file }).INSTAGRAM_TOKEN_FILE, file)
+  assert.equal(bridgeEnv(on, SECRETS).INSTAGRAM_TOKEN_FILE, undefined)
+  assert.equal(bridgeEnv(normalizeSettings({}), { ...SECRETS, instagramTokenFile: file }).INSTAGRAM_TOKEN_FILE, undefined)
+})

@@ -3,7 +3,7 @@
   "id": "messaging-agent-bridge",
   "name": "Messaging Agent Bridge",
   "version": "0.1.0",
-  "description": "Liga um bot do Orca ao WhatsApp. Mensagens de números permitidos vão ao webhook do bot, e as respostas saem pela API local. Não oficial: não tem aprovação do WhatsApp.",
+  "description": "Canais para bots do Orca: WhatsApp (mensagens de números permitidos vão ao webhook do bot e as respostas saem pela API local; não oficial) e Instagram (publicar e agendar posts pela API oficial da Meta).",
   "repository": "https://github.com/pedroaraldidev/messaging-agent-bridge",
   "homepage": "https://github.com/pedroaraldidev/messaging-agent-bridge",
   "engines": {

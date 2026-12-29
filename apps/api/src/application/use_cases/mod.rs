@@ -2,6 +2,7 @@ pub mod connect_session;
 pub mod edit_message;
 pub mod forward_to_webhook;
 pub mod get_session_status;
+pub mod instagram_posts;
 pub mod mark_read;
 pub mod receive_messages;
 pub mod send_image;

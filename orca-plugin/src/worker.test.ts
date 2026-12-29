@@ -49,7 +49,7 @@ let dir: string
 let spawned: Spawned[]
 let restricted: string[]
 let intervals: { fn: () => void; cleared: boolean }[]
-let fetchImpl: (url: string) => Promise<Response>
+let fetchImpl: (url: string, init?: RequestInit) => Promise<Response>
 
 function deps(overrides: Partial<Deps> = {}): Deps {
   return {
@@ -68,9 +68,10 @@ function deps(overrides: Partial<Deps> = {}): Deps {
         },
       }
     },
-    fetch: ((url: string) => fetchImpl(url)) as typeof fetch,
+    fetch: ((url: string, init?: RequestInit) => fetchImpl(url, init)) as typeof fetch,
     restrictToUser: async (file) => void restricted.push(file),
     randomHex: () => 'a'.repeat(64),
+    now: () => 1_700_000_000_000,
     setInterval: (fn) => {
       const timer = { fn, cleared: false }
       intervals.push(timer)
@@ -134,7 +135,7 @@ test('ativa: cria o token, grava o arquivo restrito, sobe o bridge e liga a barr
   // A primeira atualização roda antes de o bridge subir.
   assert.equal((hostCalls[0] as { params: { text: string } }).params.text, 'WhatsApp: parado')
 
-  assert.equal(handlers.size, 6)
+  assert.equal(handlers.size, 11)
 
   // O timer da barra de status chama a atualização de novo; desativar para tudo.
   intervals[0].fn()
@@ -218,7 +219,16 @@ test('status com sessão pareando mostra o QR; respostas ruins viram null', asyn
   assert.equal(view.running, true)
   assert.equal(view.hasWebhookToken, false)
   assert.equal(view.knowledgeChats, 0)
-  assert.deepEqual(view.settings, { routes: '', sendIntervalSecs: 20, sendJitterSecs: 20, knowledgeBase: false, markReadOnReply: true })
+  assert.deepEqual(view.settings, {
+    routes: '',
+    sendIntervalSecs: 20,
+    sendJitterSecs: 20,
+    knowledgeBase: false,
+    markReadOnReply: true,
+    instagram: false,
+  })
+  assert.equal(view.hasInstagramToken, false)
+  assert.equal(view.channels, null)
 
   fetchImpl = async (url) =>
     url.endsWith('/session') ? Response.json({ state: 'awaiting_pairing' }) : new Response('nada')
@@ -400,5 +410,140 @@ test('as dependências reais funcionam', async () => {
   await new Promise((resolve) => setTimeout(resolve, 20))
   realDeps.clearInterval(timer)
   assert.equal(ran, true)
+  assert.equal(typeof realDeps.now(), 'number')
   await assert.rejects(realDeps.fetch('http://127.0.0.1:1/'))
+})
+
+test('instagram: token salvo restrito e fora do log, depois removido', async () => {
+  useDeps(deps())
+  const { orca, handlers, logs } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  const file = path.join(dataDir(), 'instagram-token.json')
+
+  let view = (await handlers.get('instagram.saveToken')!({ token: '  IGtoken123 ' })) as Record<string, unknown>
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { token: 'IGtoken123', savedAt: 1_700_000_000 })
+  assert.ok(restricted.includes(file))
+  assert.equal(view.hasInstagramToken, true)
+  assert.ok(logs.includes('token do Instagram salvo'))
+  assert.ok(!logs.some((l) => l.includes('IGtoken123')), 'o token nunca vai para o log')
+
+  await assert.rejects(handlers.get('instagram.saveToken')!({ token: 'dois pedaços' }), /não pode ter espaços/)
+
+  view = (await handlers.get('instagram.saveToken')!({ token: '' })) as Record<string, unknown>
+  assert.equal(view.hasInstagramToken, false)
+  await assert.rejects(stat(file))
+  assert.ok(logs.includes('token do Instagram removido'))
+})
+
+test('instagram: fora do Windows o token é salvo sem icacls', async () => {
+  useDeps(deps({ platform: 'linux', env: { XDG_DATA_HOME: dir } }))
+  const { orca, handlers } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  await handlers.get('instagram.saveToken')!({ token: 'IG' })
+  assert.deepEqual(restricted, [])
+})
+
+test('instagram: ligar o canal salva em channels e passa o arquivo do token ao bridge', async () => {
+  useDeps(deps())
+  const { orca, handlers } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+
+  await handlers.get('bridge.saveSettings')!({ routes: '', instagram: true })
+  let saved = JSON.parse(await readFile(settingsPath(), 'utf8'))
+  assert.deepEqual(saved.channels, { instagram: { enabled: true } })
+  assert.equal(spawned.at(-1)!.env.INSTAGRAM_TOKEN_FILE, path.join(dataDir(), 'instagram-token.json'))
+
+  // Sem o campo, mantém; false desliga.
+  await handlers.get('bridge.saveSettings')!({ routes: '' })
+  assert.equal(JSON.parse(await readFile(settingsPath(), 'utf8')).channels.instagram.enabled, true)
+  const view = (await handlers.get('bridge.saveSettings')!({ routes: '', instagram: false })) as {
+    settings: Record<string, unknown>
+  }
+  saved = JSON.parse(await readFile(settingsPath(), 'utf8'))
+  assert.equal(saved.channels.instagram.enabled, false)
+  assert.equal(view.settings.instagram, false)
+  assert.equal(spawned.at(-1)!.env.INSTAGRAM_TOKEN_FILE, undefined)
+})
+
+test('instagram: posts passam pela API do bridge com o token e erros viram mensagens', async () => {
+  useDeps(deps())
+  const { orca, handlers, secrets } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+
+  const calls: { url: string; method: string; body: unknown; auth: string | null; type: string | null }[] = []
+  fetchImpl = async (url, init) => {
+    const headers = new Headers(init?.headers)
+    calls.push({
+      url,
+      method: init?.method ?? 'GET',
+      body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
+      auth: headers.get('authorization'),
+      type: headers.get('content-type'),
+    })
+    return Response.json({ ok: true })
+  }
+
+  assert.deepEqual(await handlers.get('instagram.posts')!(), { ok: true })
+  await handlers.get('instagram.schedule')!({ type: 'image', media: 'https://x/a.jpg', caption: 'oi', scheduledAt: 1_800_000_000 })
+  await handlers.get('instagram.cancel')!({ id: 'ig1' })
+  await handlers.get('instagram.publishNow')!({ id: 'ig2' })
+
+  assert.deepEqual(
+    calls.map((c) => `${c.method} ${c.url}`),
+    [
+      'GET http://127.0.0.1:8080/instagram/posts',
+      'POST http://127.0.0.1:8080/instagram/posts',
+      'DELETE http://127.0.0.1:8080/instagram/posts/ig1',
+      'POST http://127.0.0.1:8080/instagram/posts/ig2/publish',
+    ],
+  )
+  assert.equal(calls[0].auth, `Bearer ${'a'.repeat(64)}`)
+  assert.equal(calls[0].type, null)
+  assert.equal(calls[1].type, 'application/json')
+  assert.deepEqual(calls[1].body, { type: 'image', media: ['https://x/a.jpg'], caption: 'oi', scheduledAt: 1_800_000_000 })
+
+  await assert.rejects(handlers.get('instagram.cancel')!({ id: '../x' }), /id de post inválido/)
+
+  fetchImpl = async () => Response.json({ error: 'post não encontrado' }, { status: 404 })
+  await assert.rejects(handlers.get('instagram.cancel')!({ id: 'ig9' }), /^Error: post não encontrado$/)
+  fetchImpl = async () => new Response('quebrado', { status: 500 })
+  await assert.rejects(handlers.get('instagram.posts')!(), /HTTP 500/)
+  fetchImpl = async () => {
+    throw new Error('recusado')
+  }
+  await assert.rejects(handlers.get('instagram.posts')!(), /não respondeu/)
+  secrets.delete('apiToken')
+  await assert.rejects(handlers.get('instagram.posts')!(), /ainda não iniciou/)
+})
+
+test('status lista os canais do bridge; respostas ruins viram null', async () => {
+  useDeps(deps())
+  const { orca, handlers } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  const channels = [{ id: 'whatsapp', state: 'connected' }, { id: 'instagram', state: 'not_configured' }]
+
+  fetchImpl = async (url) => (url.endsWith('/session') ? Response.json({ state: 'connected' }) : Response.json(channels))
+  let view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.deepEqual(view.channels, channels)
+
+  fetchImpl = async (url) => (url.endsWith('/session') ? Response.json({ state: 'connected' }) : Response.json({}))
+  view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.equal(view.channels, null)
+
+  fetchImpl = async (url) =>
+    url.endsWith('/session') ? Response.json({ state: 'connected' }) : new Response('', { status: 500 })
+  view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.equal(view.channels, null)
+
+  fetchImpl = async (url) => {
+    if (url.endsWith('/session')) return Response.json({ state: 'connected' })
+    throw new Error('caiu')
+  }
+  view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.equal(view.channels, null)
 })

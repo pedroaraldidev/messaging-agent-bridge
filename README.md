@@ -1,7 +1,9 @@
 # messaging-agent-bridge
 
-Ponte local em Rust para agentes lerem e responderem mensagens de apps de conversa.
-Hoje tem o WhatsApp; a ideia é adicionar outros canais (ex.: Instagram) no mesmo modelo.
+Ponte local em Rust para agentes lerem e responderem mensagens e publicarem em redes sociais.
+Cada rede é um **canal**: hoje o WhatsApp (mensagens) e o Instagram (publicar e agendar posts).
+`GET /channels` lista os canais ligados; novos canais entram no mesmo modelo (uma porta em
+`application`, a implementação em `infra/<canal>` e as rotas em `/<canal>/...`).
 
 > **Aviso:** a conexão com o WhatsApp usa a biblioteca não oficial `whatsapp-rust`.
 > O WhatsApp pode bloquear números que façam automação. Use só um número secundário para testes.
@@ -18,6 +20,10 @@ Hoje tem o WhatsApp; a ideia é adicionar outros canais (ex.: Instagram) no mesm
 Escuta em `127.0.0.1:8080` por padrão. Exige `Authorization: Bearer <API_TOKEN>`, exceto em `/health`.
 
 - `GET /health`: `ok`
+- `GET /channels`: canais ligados e o estado de cada um: `[{"id":"whatsapp","kind","state","features":["messages"]}, {"id":"instagram","state","features":["publish"],"account":"@usuario"}]`. `state` é `connected`, `disconnected`, `awaiting_pairing` ou `not_configured` (com o motivo em `detail`)
+
+### WhatsApp
+
 - `GET /session`: `connected`, `awaiting_pairing` ou `disconnected`
 - `GET /messages?limit=N`: mensagens recentes recebidas (texto ou mídia)
 - `POST /messages` com `{"chat": "...", "text": "..."}`: envia texto. `chat` é o JID (`5511999999999@s.whatsapp.net`) ou o `chatId` recebido. Envios a números diferentes respeitam a pausa de `SEND_INTERVAL_SECS`: a requisição fica esperando a vez. Responde `{"status":"sent","id":"..."}`, com o id da mensagem enviada (para editar ou apagar depois)
@@ -36,6 +42,26 @@ Mídia recebida é salva em `data/media/`.
 
 Os nomes para a busca ficam em `contacts.json`, ao lado do banco da sessão. Eles vêm da agenda do celular (sincronização de estado do WhatsApp; se ainda não houver nenhum nome da agenda, o bridge pede essa sincronização uma vez ao conectar), dos nomes das mensagens recebidas e do histórico, e dos nomes da base de conhecimento, quando ela está ligada.
 
+### Instagram
+
+Usa a API oficial da Meta (Instagram API com login do Instagram, `graph.instagram.com`, Graph API v24.0). Precisa de conta **profissional** (Empresa ou Criador) e de um token de acesso dela com `instagram_business_basic` e `instagram_business_content_publish`. O canal liga com `INSTAGRAM_TOKEN_FILE`; sem o arquivo do token, as rotas respondem 409 e o canal aparece como `not_configured`. Desligado, as rotas respondem 404.
+
+- `GET /instagram/account`: `{"userId","username","accountType","mediaCount","followers","quotaUsed","quotaTotal"}`. A cota é o limite da Meta de 100 posts pela API em 24 h
+- `POST /instagram/posts` com `{"type": "image" | "carousel" | "reel" | "story", "media": ["https://…"], "caption": "…", "scheduledAt": "2027-01-05T18:00:00-03:00"}`: agenda um post. Sem `scheduledAt`, publica já. `scheduledAt` aceita ISO 8601 com fuso ou segundos Unix; no passado (mais de 2 min), 400. Responde 201 com o post (`status: "scheduled"`); a publicação roda em segundo plano
+- `GET /instagram/posts?status=scheduled`: posts do mais novo para o mais antigo (filtro opcional: `scheduled`, `publishing`, `published`, `failed`, `cancelled`)
+- `GET /instagram/posts/{id}`: um post
+- `PATCH /instagram/posts/{id}` com `{"caption"?, "media"?, "scheduledAt"?}`: muda um post ainda agendado (409 nos outros)
+- `DELETE /instagram/posts/{id}`: cancela um post agendado. Publicado não volta pela API
+- `POST /instagram/posts/{id}/publish`: publica já um agendado, ou tenta de novo um que falhou
+
+Cada post vem como `{"id","kind","media":[{"url","video"}],"caption","scheduledAt","scheduledAtIso","createdAt","status"}`, mais `mediaId`, `permalink` e `publishedAt` quando publicado, e `error` quando falhou.
+
+Regras conferidas antes de agendar (erro 400 com o motivo): foto leva uma foto; reel, um vídeo; story, uma foto ou um vídeo e sem legenda; carrossel, de 2 a 10 mídias. Legenda com até 2.200 caracteres, 30 hashtags e 20 menções. A mídia precisa estar numa URL pública `https://`: o Instagram baixa dela na hora de publicar, então ela tem que continuar no ar até lá. Fotos em JPEG. `media` aceita só a URL (vídeo é deduzido de `.mp4`, `.mov` e `.m4v`, e todo reel é vídeo) ou `{"url","video"}`.
+
+O agendador roda dentro do bridge (a API do Instagram não agenda sozinha): olha a fila a cada 30 s e na hora em que entra um post para agora. Para publicar, cria o contêiner da mídia (os itens do carrossel primeiro), espera o Instagram processar (vídeo pode levar minutos) e publica. Se o bridge parar no meio de uma publicação, o post vira `failed` ao voltar, para não sair duplicado: confira no Instagram antes de tentar de novo. Os posts ficam em `instagram-posts.json`, na mesma pasta do arquivo do token (os 500 terminados mais recentes).
+
+O arquivo do token é JSON (`{"token","savedAt"}`) ou só o token em texto. O bridge o lê a cada chamada, então trocar o token vale na hora. O token de longa duração vence em 60 dias: o bridge o renova a cada 7 dias e grava o novo no mesmo arquivo. O token nunca vai para o log nem para as mensagens de erro.
+
 ## Configuração
 
 Copie `apps/api/.env.example` e ajuste. Variáveis:
@@ -51,6 +77,7 @@ Copie `apps/api/.env.example` e ajuste. Variáveis:
 
 - `MARK_READ_ON_REPLY` (padrão ligado): quando o bot responde numa conversa, marca como lidas as mensagens recebidas dela. `0` ou `false` desliga
 - `KNOWLEDGE_DIR`: (opcional) liga a base de conhecimento local. Ver abaixo
+- `INSTAGRAM_TOKEN_FILE`: (opcional) liga o canal Instagram, com o token neste arquivo. Ver "Instagram" acima
 
 ### Base de conhecimento (opcional)
 

@@ -2,7 +2,9 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 
 use crate::application::error::AppError;
+use crate::domain::channel::ChannelStatus;
 use crate::domain::contact::Contact;
+use crate::domain::instagram::{ContainerRequest, ContainerState, InstagramAccount, Post};
 use crate::domain::message::{IncomingMessage, OutgoingImage, SentMessage};
 use crate::domain::session::SessionSnapshot;
 
@@ -60,6 +62,44 @@ pub trait WhatsAppSessionPort: Send + Sync {
     async fn search_contacts(&self, _query: &str, _limit: usize) -> Result<Vec<Contact>, AppError> {
         Ok(Vec::new())
     }
+}
+
+/// Um canal do bridge (WhatsApp, Instagram...). `GET /channels` lista todos com o estado de cada um.
+#[async_trait]
+pub trait ChannelPort: Send + Sync {
+    async fn channel_status(&self) -> ChannelStatus;
+}
+
+/// Porta para a API de publicação do Instagram. A implementação com a Graph API fica em `infra`.
+#[async_trait]
+pub trait InstagramPort: Send + Sync {
+    /// Há um token salvo? Sem ele nada é chamado.
+    fn configured(&self) -> bool;
+
+    /// Conta ligada ao token, com a cota de publicação das últimas 24 h.
+    async fn account(&self) -> Result<InstagramAccount, AppError>;
+
+    /// Cria um contêiner de mídia e devolve o id dele.
+    async fn create_container(&self, request: &ContainerRequest) -> Result<String, AppError>;
+
+    async fn container_state(&self, id: &str) -> Result<ContainerState, AppError>;
+
+    /// Publica um contêiner pronto e devolve o id da mídia publicada.
+    async fn publish(&self, container_id: &str) -> Result<String, AppError>;
+
+    /// Link público da mídia publicada.
+    async fn permalink(&self, media_id: &str) -> Result<Option<String>, AppError>;
+
+    /// Renova o token de longa duração quando estiver na hora. `now` em segundos Unix.
+    async fn refresh_token(&self, _now: i64) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+
+/// Onde os posts agendados ficam guardados entre reinícios.
+pub trait PostRepository: Send + Sync {
+    fn load(&self) -> Vec<Post>;
+    fn save(&self, posts: &[Post]) -> Result<(), AppError>;
 }
 
 /// Porta para entregar mensagens ao webhook do bot. A implementação HTTP fica em `infra`.
