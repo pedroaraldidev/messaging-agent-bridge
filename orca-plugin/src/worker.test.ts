@@ -135,7 +135,7 @@ test('ativa: cria o token, grava o arquivo restrito, sobe o bridge e liga a barr
   // A primeira atualização roda antes de o bridge subir.
   assert.equal((hostCalls[0] as { params: { text: string } }).params.text, 'WhatsApp: parado')
 
-  assert.equal(handlers.size, 11)
+  assert.equal(handlers.size, 10)
 
   // O timer da barra de status chama a atualização de novo; desativar para tudo.
   intervals[0].fn()
@@ -488,7 +488,6 @@ test('instagram: posts passam pela API do bridge com o token e erros viram mensa
   }
 
   assert.deepEqual(await handlers.get('instagram.posts')!(), { ok: true })
-  await handlers.get('instagram.schedule')!({ type: 'image', media: 'https://x/a.jpg', caption: 'oi', scheduledAt: 1_800_000_000 })
   await handlers.get('instagram.cancel')!({ id: 'ig1' })
   await handlers.get('instagram.publishNow')!({ id: 'ig2' })
 
@@ -496,15 +495,13 @@ test('instagram: posts passam pela API do bridge com o token e erros viram mensa
     calls.map((c) => `${c.method} ${c.url}`),
     [
       'GET http://127.0.0.1:8080/instagram/posts',
-      'POST http://127.0.0.1:8080/instagram/posts',
       'DELETE http://127.0.0.1:8080/instagram/posts/ig1',
       'POST http://127.0.0.1:8080/instagram/posts/ig2/publish',
     ],
   )
   assert.equal(calls[0].auth, `Bearer ${'a'.repeat(64)}`)
   assert.equal(calls[0].type, null)
-  assert.equal(calls[1].type, 'application/json')
-  assert.deepEqual(calls[1].body, { type: 'image', media: ['https://x/a.jpg'], caption: 'oi', scheduledAt: 1_800_000_000 })
+  assert.equal(calls[2].type, null)
 
   await assert.rejects(handlers.get('instagram.cancel')!({ id: '../x' }), /id de post inválido/)
 

@@ -22,7 +22,6 @@ import {
   instagramUserId,
   parseTokenFile,
   postId,
-  postRequest,
   tokenFileContent,
 } from './instagram.ts'
 import { statusLook } from './status.ts'
@@ -90,8 +89,6 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('bridge.deleteKnowledge', (async () => deleteKnowledge()) as never)
   orca.panels.handle('instagram.saveToken', (async (input: unknown) => saveInstagramToken(input)) as never)
   orca.panels.handle('instagram.posts', (async () => bridgeRequest('GET', '/instagram/posts')) as never)
-  orca.panels.handle('instagram.schedule', (async (input: unknown) =>
-    bridgeRequest('POST', '/instagram/posts', postRequest(input))) as never)
   orca.panels.handle('instagram.cancel', (async (input: unknown) =>
     bridgeRequest('DELETE', `/instagram/posts/${postId(input)}`)) as never)
   orca.panels.handle('instagram.publishNow', (async (input: unknown) =>
@@ -274,19 +271,16 @@ async function saveInstagramToken(input: unknown): Promise<unknown> {
 }
 
 /** Chama a API local do bridge pelo painel. Erro da API vira um `Error` com a mensagem dela. */
-async function bridgeRequest(method: string, route: string, body?: unknown): Promise<unknown> {
+async function bridgeRequest(method: string, route: string): Promise<unknown> {
   const { orca } = current()
   const settings = normalizeSettings(await readSettings(settingsFile()))
   const apiToken = await orca.secrets.get(API_TOKEN_KEY)
   if (apiToken === null) throw new Error('o bridge ainda não iniciou')
-  const headers: Record<string, string> = { Authorization: `Bearer ${apiToken}` }
-  if (body !== undefined) headers['Content-Type'] = 'application/json'
   let response: Response
   try {
     response = await deps.fetch(`http://${settings.bind}${route}`, {
       method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: { Authorization: `Bearer ${apiToken}` },
       signal: AbortSignal.timeout(API_TIMEOUT_MS),
     })
   } catch {

@@ -167,26 +167,8 @@
         </ol>
       </details>
 
-      <div class="card">
-        <strong>Novo post</strong>
-        <label for="ig-type">Tipo</label>
-        <select id="ig-type">
-          <option value="image">Foto</option>
-          <option value="carousel">Carrossel (2 a 10 fotos ou vídeos)</option>
-          <option value="reel">Reel</option>
-          <option value="story">Story</option>
-        </select>
-        <label for="ig-media">Mídia: uma URL pública (https) por linha</label>
-        <textarea id="ig-media" rows="3" placeholder="https://…/foto.jpg"></textarea>
-        <p class="notice">O Instagram baixa a mídia dessa URL na hora de publicar, então ela precisa estar no ar até lá. Fotos em JPEG; vídeos em MP4.</p>
-        <label for="ig-caption">Legenda</label>
-        <textarea id="ig-caption" rows="3" maxlength="2200"></textarea>
-        <label for="ig-when">Publicar em (vazio: agora)</label>
-        <input id="ig-when" type="datetime-local" />
-        <button id="ig-submit" class="primary" type="button">Agendar</button>
-      </div>
-
       <h3>Posts</h3>
+      <p class="notice">Quem cria os posts é a IA, pela API local (<code>POST /instagram/posts</code>). Aqui você acompanha o que ela agendou e publicou, e pode publicar já ou cancelar.</p>
       <div id="ig-posts"><p class="notice">Nenhum post ainda.</p></div>
     </div>
   </section>
@@ -582,7 +564,6 @@
       $('ig-text').textContent = text;
       if (!state.igUserIdDirty) $('igUserId').value = view.instagramUserId || '';
       $('ig-clear').disabled = !state.hasInstagramToken;
-      $('ig-submit').disabled = !state.hasInstagramToken;
 
       // Os posts são lidos a cada ~10 s (o status vem a cada 2 s).
       if (igPostsTick % 5 === 0) loadPosts();
@@ -661,28 +642,6 @@
 
     $('ig-clear').addEventListener('click', () => {
       act(() => call('instagram.saveToken', { token: '' }));
-    });
-
-    $('ig-submit').addEventListener('click', async () => {
-      const at = $('ig-when').value;
-      $('ig-submit').disabled = true;
-      try {
-        await call('instagram.schedule', {
-          type: $('ig-type').value,
-          media: $('ig-media').value,
-          caption: $('ig-caption').value,
-          // datetime-local é a hora deste computador.
-          scheduledAt: at ? Math.floor(new Date(at).getTime() / 1000) : '',
-        });
-        $('ig-media').value = '';
-        $('ig-caption').value = '';
-        $('ig-when').value = '';
-        await loadPosts();
-      } catch (err) {
-        showError(err);
-      } finally {
-        $('ig-submit').disabled = !state.hasInstagramToken;
-      }
     });
 
     /* ---------- base de conhecimento ---------- */

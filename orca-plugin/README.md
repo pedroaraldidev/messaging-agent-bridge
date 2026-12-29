@@ -16,16 +16,16 @@ O painel "Messaging Agent Bridge" mostra se o bridge está rodando e o estado do
 - **Token do webhook:** opcional, guardado nos segredos do plugin. Vale para todas as rotas.
 - Botões para iniciar e parar o bridge.
 - **Canais:** o estado de cada canal ligado (de `GET /channels`).
-- **Instagram:** liga o canal, salva o token da conta, cria posts (tipo, URLs da mídia, legenda e data; sem data, publica já) e lista os posts com o estado, o erro ou o link, com botões para publicar já, tentar de novo e cancelar.
+- **Instagram:** liga o canal, salva o token (e o ID da conta, para token `EAA…`) e lista os posts com o estado, o erro ou o link, com botões para publicar já, tentar de novo e cancelar. Quem cria os posts é a IA, pela API local (`POST /instagram/posts`, ver o README do repositório); o painel não tem formulário de post.
 
 O painel tem um guia de como copiar a URL do webhook do bot no Orca e outro de como gerar o token do Instagram.
 
 ## Estado atual
 
 - `orca-plugin.json`: manifesto (`trusted-worker`, `pluginApi` 1, `main` em `orca-plugin/src/worker.ts`, painel em `orca-plugin/panel/index.html`).
-- `src/worker.ts`: `activate` roda o bridge e registra os handlers do painel (`bridge.status`, `bridge.saveSettings`, `bridge.saveWebhookToken`, `bridge.start`, `bridge.stop`, `bridge.deleteKnowledge` e, do Instagram, `instagram.saveToken`, `instagram.posts`, `instagram.schedule`, `instagram.cancel`, `instagram.publishNow`). `deactivate` para o processo.
+- `src/worker.ts`: `activate` roda o bridge e registra os handlers do painel (`bridge.status`, `bridge.saveSettings`, `bridge.saveWebhookToken`, `bridge.start`, `bridge.stop`, `bridge.deleteKnowledge` e, do Instagram, `instagram.saveToken`, `instagram.posts`, `instagram.cancel`, `instagram.publishNow`). `deactivate` para o processo.
 - `src/config.ts`: valida `settings.json` (inclusive os canais), lê e grava as rotas do painel, e monta o ambiente do bridge. Sem I/O.
-- `src/instagram.ts`: arquivo do token do Instagram e validação dos posts vindos do painel. Sem I/O.
+- `src/instagram.ts`: arquivo do token do Instagram (token e ID da conta) e ids de post vindos do painel. Sem I/O.
 - `src/supervisor.ts`: reinicia o processo com espera crescente (1 s a 60 s) e zera a espera depois de 5 min rodando.
 - `panel/index.html`: painel em HTML e JavaScript puro, sem etapa de build. Atualiza o status a cada 2 s.
 
