@@ -1,28 +1,63 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { bridgeEnv, dataDirFor, DEFAULT_SETTINGS, normalizeSettings, parseAllowedInput } from './config.ts'
+import {
+  bridgeEnv,
+  dataDirFor,
+  DEFAULT_SETTINGS,
+  formatRoutes,
+  normalizeSettings,
+  parseRoutesInput,
+} from './config.ts'
 
-test('numbers typed in the panel can be separated by commas, spaces or lines', () => {
-  assert.deepEqual(
-    parseAllowedInput('+55 11 99900-0002, 5511999000003;\n5511999000002  '),
-    ['5511999000002', '5511999000003'],
+const SECRETS = { apiToken: 'api', webhookToken: null, sessionDb: '/data/session.db' }
+
+test('empty settings have no routes, so nothing reaches a bot', () => {
+  assert.deepEqual(normalizeSettings({}), DEFAULT_SETTINGS)
+  assert.deepEqual(DEFAULT_SETTINGS.routes, [])
+})
+
+test('each line of the panel is one bot: its webhook and the numbers it answers', () => {
+  const routes = parseRoutesInput(
+    [
+      'https://bot-a.example/hook | +55 11 99900-0002, 5511999000003',
+      '',
+      'http://127.0.0.1:7780/hook | *',
+    ].join('\n'),
   )
-  assert.deepEqual(parseAllowedInput('  ,, \n '), [])
+
+  assert.deepEqual(routes, [
+    { webhookUrl: 'https://bot-a.example/hook', numbers: ['5511999000002', '5511999000003'] },
+    { webhookUrl: 'http://127.0.0.1:7780/hook', numbers: ['*'] },
+  ])
 })
 
-test('empty settings use the defaults and nothing is allowed', () => {
-  const settings = normalizeSettings({})
-  assert.deepEqual(settings, DEFAULT_SETTINGS)
+test('a route needs an http(s) URL, a separator and at least one number', () => {
+  assert.throws(() => parseRoutesInput('https://bot/hook'), /URL do webhook \| números/)
+  assert.throws(() => parseRoutesInput('ftp://bot/hook | 5511999000002'), /http/)
+  assert.throws(() => parseRoutesInput('https://bot/hook |  , '), /pelo menos um número/)
 })
 
-test('allowed numbers keep only digits and drop blanks', () => {
-  const settings = normalizeSettings({ allowedNumbers: ['+55 11 99900-0002', '', 42, '5511999000003'] })
-  assert.deepEqual(settings.allowedNumbers, ['5511999000002', '5511999000003'])
+test('routes saved as a list are read back and checked', () => {
+  const settings = normalizeSettings({
+    routes: [{ webhookUrl: 'https://bot/hook', numbers: ['+55 (11) 99900-0002', '*'] }],
+  })
+  assert.deepEqual(settings.routes, [{ webhookUrl: 'https://bot/hook', numbers: ['5511999000002', '*'] }])
+  assert.throws(() => normalizeSettings({ routes: [{ webhookUrl: 'ftp://x', numbers: ['1'] }] }), /http/)
 })
 
-test('webhook must be an http or https URL', () => {
-  assert.equal(normalizeSettings({ webhookUrl: 'https://bot.example/hook' }).webhookUrl, 'https://bot.example/hook')
-  assert.throws(() => normalizeSettings({ webhookUrl: 'ftp://bot/hook' }), /http/)
+test('the old single webhook in settings.json becomes one route', () => {
+  const settings = normalizeSettings({
+    webhookUrl: 'https://bot/hook',
+    allowedNumbers: ['5511999000002'],
+    allowAnyone: true,
+  })
+  assert.deepEqual(settings.routes, [{ webhookUrl: 'https://bot/hook', numbers: ['5511999000002', '*'] }])
+})
+
+test('formatRoutes shows the panel the same lines it reads', () => {
+  const text = formatRoutes([{ webhookUrl: 'https://bot/hook', numbers: ['5511999000002', '*'] }])
+  assert.equal(text, 'https://bot/hook | 5511999000002, *')
+  assert.deepEqual(parseRoutesInput(text), [{ webhookUrl: 'https://bot/hook', numbers: ['5511999000002', '*'] }])
 })
 
 test('the API only listens on loopback', () => {
@@ -47,32 +82,28 @@ test('data folder follows each system convention', () => {
   )
 })
 
-test('bridge environment carries the configuration and the secrets', () => {
+test('bridge environment carries the routes as JSON and the shared webhook token', () => {
   const settings = normalizeSettings({
-    webhookUrl: 'http://127.0.0.1:7780/hook',
-    allowedNumbers: ['5511999000002', '5511999000003'],
+    routes: [
+      { webhookUrl: 'http://127.0.0.1:7780/hook', numbers: ['5511999000002'] },
+      { webhookUrl: 'https://bot-b/hook', numbers: ['*'] },
+    ],
   })
-  const env = bridgeEnv(settings, {
-    apiToken: 'api',
-    webhookToken: 'hook',
-    sessionDb: '/data/session.db',
-  })
+  const env = bridgeEnv(settings, { apiToken: 'api', webhookToken: 'hook', sessionDb: '/data/session.db' })
 
   assert.equal(env.MODE, 'http')
   assert.equal(env.HTTP_BIND, '127.0.0.1:8080')
   assert.equal(env.API_TOKEN, 'api')
-  assert.equal(env.WEBHOOK_URL, 'http://127.0.0.1:7780/hook')
-  assert.equal(env.WEBHOOK_TOKEN, 'hook')
-  assert.equal(env.ALLOWED_NUMBERS, '5511999000002,5511999000003')
   assert.equal(env.WHATSAPP_SESSION_DB, '/data/session.db')
+  assert.equal(env.WEBHOOK_TOKEN, 'hook')
+  assert.deepEqual(JSON.parse(env.WEBHOOK_ROUTES), [
+    { url: 'http://127.0.0.1:7780/hook', numbers: ['5511999000002'] },
+    { url: 'https://bot-b/hook', numbers: ['*'] },
+  ])
 })
 
-test('without a webhook token or allowed numbers those variables are left out', () => {
-  const env = bridgeEnv(normalizeSettings({ webhookUrl: 'https://bot/hook' }), {
-    apiToken: 'api',
-    webhookToken: null,
-    sessionDb: '/data/session.db',
-  })
+test('without routes or a webhook token those variables are left out', () => {
+  const env = bridgeEnv(normalizeSettings({}), SECRETS)
+  assert.equal('WEBHOOK_ROUTES' in env, false)
   assert.equal('WEBHOOK_TOKEN' in env, false)
-  assert.equal('ALLOWED_NUMBERS' in env, false)
 })

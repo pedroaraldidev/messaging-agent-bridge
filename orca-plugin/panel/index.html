@@ -16,6 +16,8 @@
     h1 { font-size: 16px; margin: 0 0 4px; }
     h2 { font-size: 14px; margin: 20px 0 8px; }
     p { margin: 4px 0 8px; opacity: 0.8; }
+    ol { margin: 6px 0 8px; padding-left: 20px; opacity: 0.9; }
+    li { margin: 4px 0; }
     label { display: block; margin: 10px 0 4px; font-weight: 600; }
     input, textarea {
       width: 100%;
@@ -27,7 +29,7 @@
       border: 1px solid rgba(127, 127, 127, 0.5);
       border-radius: 6px;
     }
-    textarea { min-height: 64px; resize: vertical; }
+    textarea { min-height: 88px; resize: vertical; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
     button {
       font: inherit;
       padding: 6px 12px;
@@ -46,14 +48,17 @@
     .dot.wait { background: #d97706; }
     .dot.off { background: #dc2626; }
     .error { color: #dc2626; margin: 8px 0; white-space: pre-wrap; }
-    .notice { font-size: 12px; opacity: 0.7; margin-top: 16px; }
+    .notice { font-size: 12px; opacity: 0.7; margin-top: 8px; }
+    .warn { color: #b45309; font-size: 12px; margin-top: 8px; }
+    details { margin: 10px 0; }
+    summary { cursor: pointer; font-weight: 600; }
     #qr { width: 220px; height: 220px; margin: 8px 0; background: #fff; padding: 8px; border-radius: 8px; }
     #qr svg { width: 100%; height: 100%; display: block; }
   </style>
 </head>
 <body>
   <h1>Messaging Agent Bridge</h1>
-  <p>Liga o WhatsApp ao bot. Roda enquanto o Orca estiver aberto.</p>
+  <p>Liga o WhatsApp aos bots do Orca. Roda enquanto o Orca estiver aberto.</p>
   <p class="notice">Não oficial. O WhatsApp pode restringir ou banir a conta; prefira um número secundário.</p>
 
   <div id="error" class="error" hidden></div>
@@ -70,23 +75,32 @@
   <div id="pair-hint" class="notice">Quando o bridge estiver rodando e sem sessão, o QR aparece aqui.</div>
   <div id="qr" hidden></div>
 
-  <h2>Configuração</h2>
-  <form id="settings">
-    <label for="webhookUrl">URL do webhook do bot</label>
-    <input id="webhookUrl" type="url" placeholder="http://127.0.0.1:PORTA/CAMINHO" />
-
-    <label for="allowedNumbers">Números que podem falar com o bot</label>
-    <textarea id="allowedNumbers" placeholder="5511999999999, 5511888888888"></textarea>
-    <p class="notice">Com DDI e DDD, separados por vírgula ou uma linha por número. Sem números, nada chega ao bot.</p>
-
+  <h2>Bots e números</h2>
+  <form id="routes-form">
+    <label for="routes">Uma linha por bot: URL do webhook | números</label>
+    <textarea id="routes" placeholder="https://… | 5511999999999, 5511888888888&#10;https://… | *"></textarea>
+    <p class="notice">Números com DDI e DDD, separados por vírgula. <strong>*</strong> quer dizer qualquer número. Um número só vai para o primeiro bot da lista que o atende.</p>
+    <p class="warn">Com <strong>*</strong>, qualquer pessoa que mandar mensagem privada ao número chega ao bot.</p>
     <button class="primary" type="submit">Salvar</button>
   </form>
+
+  <details>
+    <summary>Como pegar a URL do webhook do bot</summary>
+    <ol>
+      <li>No Orca, abra <strong>Configurações › Bots › (nome do bot) › Webhooks</strong>.</li>
+      <li>Se o bot não tiver um webhook, peça ao próprio bot, no chat dele, para criar um webhook de recebimento de mensagens.</li>
+      <li>No card do webhook, clique em <strong>Copiar URL</strong>.</li>
+      <li>Cole a URL aqui, no começo da linha do bot, e depois de <strong>|</strong> os números dele.</li>
+    </ol>
+    <p class="warn">A URL é um segredo: quem a tiver pode mandar mensagens ao bot. Não cole em chats, prints ou suporte. Não monte a URL à mão; ela tem uma chave no final.</p>
+    <p class="notice">Passo a passo do guia do Messenger Relay, que usa o mesmo webhook do Orca. Se o nome de algum menu for diferente no seu Orca, siga o nome que estiver na tela.</p>
+  </details>
 
   <h2>Token do webhook</h2>
   <form id="token">
     <label for="webhookToken">Token (opcional)</label>
     <input id="webhookToken" type="password" autocomplete="off" />
-    <p class="notice">Guardado nos segredos do plugin. Não é mostrado de volta.</p>
+    <p class="notice">Vale para todas as rotas. Guardado nos segredos do plugin, e não é mostrado de volta.</p>
     <button class="primary" type="submit">Salvar token</button>
     <button id="clear-token" type="button">Remover</button>
   </form>
@@ -138,9 +152,9 @@
           : 'Quando o bridge estiver rodando e sem sessão, o QR aparece aqui.';
       }
 
-      if (view.settings && !document.activeElement?.closest?.('#settings')) {
-        $('webhookUrl').value = view.settings.webhookUrl;
-        $('allowedNumbers').value = view.settings.allowedNumbers;
+      // Não sobrescreve o que a pessoa está digitando.
+      if (view.settings && !$('routes-form').contains(document.activeElement)) {
+        $('routes').value = view.settings.routes;
       }
       $('clear-token').disabled = !view.hasWebhookToken;
     }
@@ -168,12 +182,9 @@
     $('start').addEventListener('click', () => act(() => call('bridge.start')));
     $('stop').addEventListener('click', () => act(() => call('bridge.stop')));
 
-    $('settings').addEventListener('submit', (event) => {
+    $('routes-form').addEventListener('submit', (event) => {
       event.preventDefault();
-      act(() => call('bridge.saveSettings', {
-        webhookUrl: $('webhookUrl').value,
-        allowedNumbers: $('allowedNumbers').value,
-      }));
+      act(() => call('bridge.saveSettings', { routes: $('routes').value }));
     });
 
     $('token').addEventListener('submit', (event) => {

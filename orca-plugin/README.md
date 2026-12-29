@@ -1,25 +1,42 @@
 # Plugin do Orca: messaging-agent-bridge
 
-Liga o WhatsApp a um bot do Orca, sem o Messenger Relay. Enquanto o Orca estiver aberto, o plugin roda o `messaging-agent-bridge` (modo `http`): cada mensagem de um número permitido é enviada ao webhook do bot, e as respostas do bot saem pela API local.
+Liga o WhatsApp a bots do Orca, sem o Messenger Relay. Enquanto o Orca estiver aberto, o plugin roda o `messaging-agent-bridge` (modo `http`). Cada mensagem privada de um número atendido vai ao webhook do bot dele, e as respostas do bot saem pela API local.
 
 > [!WARNING]
 > **Não oficial.** Não tem aprovação do WhatsApp. O WhatsApp pode restringir ou banir a conta. Use um número secundário.
 
 ## Painel
 
-O painel "Messaging Agent Bridge" mostra se o bridge está rodando e o estado do WhatsApp, mostra o QR de pareamento quando há sessão para parear, e permite editar o webhook, os números permitidos e o token do webhook. Também tem botões para iniciar e parar o bridge.
+O painel "Messaging Agent Bridge" mostra se o bridge está rodando e o estado do WhatsApp, e mostra o QR de pareamento quando há sessão para parear. Também permite:
+
+- **Bots e números:** uma linha por bot, no formato `URL do webhook | números`. Um número só vai para o primeiro bot da lista que o atende. `*` quer dizer qualquer número.
+- **Token do webhook:** opcional, guardado nos segredos do plugin. Vale para todas as rotas.
+- Botões para iniciar e parar o bridge.
+
+O painel tem um guia de como copiar a URL do webhook do bot no Orca.
 
 ## Estado atual
 
 - `orca-plugin.json`: manifesto (`trusted-worker`, `pluginApi` 1, `main` em `orca-plugin/src/worker.ts`, painel em `orca-plugin/panel/index.html`).
 - `src/worker.ts`: `activate` roda o bridge e registra os handlers do painel (`bridge.status`, `bridge.saveSettings`, `bridge.saveWebhookToken`, `bridge.start`, `bridge.stop`). `deactivate` para o processo.
-- `panel/index.html`: painel em HTML e JavaScript puro, sem etapa de build. Atualiza o status a cada 2 s.
-- `src/config.ts`: valida `settings.json` e monta o ambiente do bridge. Sem I/O.
+- `src/config.ts`: valida `settings.json`, lê e grava as rotas do painel, e monta o ambiente do bridge. Sem I/O.
 - `src/supervisor.ts`: reinicia o processo com espera crescente (1 s a 60 s) e zera a espera depois de 5 min rodando.
+- `panel/index.html`: painel em HTML e JavaScript puro, sem etapa de build. Atualiza o status a cada 2 s.
+
+## Como pegar a URL do webhook do bot
+
+1. No Orca, abra **Configurações › Bots › (nome do bot) › Webhooks**.
+2. Se o bot não tiver um webhook, peça ao próprio bot, no chat dele, para criar um webhook de recebimento de mensagens.
+3. No card do webhook, clique em **Copiar URL**.
+4. Cole a URL no painel, no começo da linha do bot, e depois de `|` os números dele.
+
+A URL é um segredo: quem a tiver pode mandar mensagens ao bot. Não monte a URL à mão.
+
+Esse passo a passo vem do guia do Messenger Relay, que usa o mesmo webhook do Orca. Se algum nome de menu for diferente no seu Orca, siga o que estiver na tela.
 
 ## Configuração
 
-Crie `settings.json` na pasta de dados do plugin:
+O painel grava `settings.json` na pasta de dados do plugin:
 
 - Windows: `%LOCALAPPDATA%\messaging-agent-bridge\settings.json`
 - macOS: `~/Library/Application Support/messaging-agent-bridge/settings.json`
@@ -27,19 +44,21 @@ Crie `settings.json` na pasta de dados do plugin:
 
 ```json
 {
-  "webhookUrl": "http://127.0.0.1:PORTA/CAMINHO",
-  "allowedNumbers": ["5511999999999"]
+  "routes": [
+    { "webhookUrl": "https://…", "numbers": ["5511999999999", "5511888888888"] },
+    { "webhookUrl": "https://…", "numbers": ["*"] }
+  ]
 }
 ```
 
-- `webhookUrl` é opcional. Sem ele, o bridge roda (para parear o telefone), mas nada chega ao bot. Copie a URL do webhook do bot no Orca. Também dá para preencher tudo pelo painel.
-- `allowedNumbers`: números com DDI e DDD. Só esses recebem mensagens no bot. Vazio: nada sai.
+- Sem rotas, o bridge sobe (para parear o telefone), mas nada chega a bot nenhum.
+- O formato antigo, com `webhookUrl` e `allowedNumbers` no mesmo nível, ainda é lido: vira uma rota.
 - `binary` (opcional): caminho do programa, se `messaging-agent-bridge` não estiver no PATH.
 - `bind` (opcional): só `127.0.0.1:porta`.
 
 O token do webhook, se o bot pedir um, vai para os segredos do plugin (chave `webhookToken`). O token da API é criado sozinho (chave `apiToken`).
 
-O programa precisa existir: `cargo install --path apps/api` na raiz do repositório.
+O programa precisa existir: `cargo install --path apps/api --force` na raiz do repositório. Reinstale depois de atualizar o repositório, senão o painel não acha o QR.
 
 ## Testes
 
@@ -47,10 +66,11 @@ O programa precisa existir: `cargo install --path apps/api` na raiz do repositó
 node --test orca-plugin/src/config.test.ts orca-plugin/src/supervisor.test.ts
 ```
 
-Os testes cobrem a validação da configuração, o ambiente do bridge e o reinício do processo. O `worker.ts` não tem teste automatizado: depende da API do Orca, que só pode ser testada instalando o plugin.
+Os testes cobrem a validação das rotas, o formato antigo, o ambiente do bridge e o reinício do processo. O `worker.ts` não tem teste automatizado: depende da API do Orca, que só pode ser testada instalando o plugin.
 
 ## Não verificado
 
-- Instalação e ativação dentro do Orca.
-- Que o Orca aceite o `orca-plugin.json` deste repositório sem ajustes.
+- Instalação e ativação dentro do Orca com a versão mais nova do painel.
+- Que os nomes dos menus do guia batem com o Orca instalado.
 - Entrega real de mensagens ao webhook de um bot do Orca.
+- Assinatura opcional do Orca (Standard Webhooks): o bridge ainda não assina as chamadas.

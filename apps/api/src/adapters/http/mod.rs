@@ -17,7 +17,7 @@ use tokio::sync::broadcast;
 
 use crate::application::error::AppError;
 use crate::application::use_cases::connect_session::ConnectSessionUseCase;
-use crate::application::use_cases::forward_to_webhook::ForwardToWebhookUseCase;
+use crate::application::use_cases::forward_to_webhook::{Audience, ForwardToWebhookUseCase, Route};
 use crate::application::use_cases::get_session_status::GetSessionStatusUseCase;
 use crate::application::use_cases::receive_messages::ReceiveMessagesUseCase;
 use crate::application::use_cases::send_text::SendTextUseCase;
@@ -64,16 +64,46 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
     let inbox = Arc::new(Mutex::new(VecDeque::with_capacity(INBOX_CAPACITY)));
     tokio::spawn(collect(incoming, Arc::clone(&inbox)));
 
-    if let Some(url) = config.webhook_url.clone() {
-        if config.allowed_numbers.is_empty() {
-            tracing::warn!(
-                "WEBHOOK_URL definido sem ALLOWED_NUMBERS: nenhuma mensagem vai ao webhook"
-            );
+    let mut routes = Vec::new();
+    for route in &config.webhook_routes {
+        if route.numbers.is_empty() && !route.anyone {
+            tracing::warn!("uma rota de webhook não tem números: ela não recebe nenhuma mensagem");
         }
-        let webhook = Arc::new(HttpWebhook::new(url, config.webhook_token.clone()));
-        let forward = ForwardToWebhookUseCase::new(webhook, config.allowed_numbers.clone());
+        let audience = if route.anyone {
+            Audience::Anyone
+        } else {
+            Audience::Numbers(route.numbers.clone())
+        };
+        routes.push(Route {
+            webhook: Arc::new(HttpWebhook::new(
+                route.url.clone(),
+                config.webhook_token.clone(),
+            )),
+            audience,
+        });
+    }
+    // WEBHOOK_URL é a rota única antiga: continua valendo, depois das rotas.
+    if let Some(url) = config.webhook_url.clone() {
+        let audience = if config.allow_anyone {
+            tracing::warn!("ALLOW_ANYONE=true: qualquer número pode conversar com o bot");
+            Audience::Anyone
+        } else {
+            if config.allowed_numbers.is_empty() {
+                tracing::warn!(
+                    "WEBHOOK_URL definido sem ALLOWED_NUMBERS: nenhuma mensagem vai ao webhook"
+                );
+            }
+            Audience::Numbers(config.allowed_numbers.clone())
+        };
+        routes.push(Route {
+            webhook: Arc::new(HttpWebhook::new(url, config.webhook_token.clone())),
+            audience,
+        });
+    }
+    if !routes.is_empty() {
+        tracing::info!("{} rota(s) de webhook ativa(s)", routes.len());
+        let forward = ForwardToWebhookUseCase::new(routes);
         tokio::spawn(forward.run(to_webhook));
-        tracing::info!("mensagens permitidas são enviadas ao webhook");
     }
 
     let state = AppState {

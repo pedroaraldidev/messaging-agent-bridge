@@ -10,8 +10,9 @@ import {
   bridgeEnv,
   DEFAULT_SETTINGS,
   dataDirFor,
+  formatRoutes,
   normalizeSettings,
-  parseAllowedInput,
+  parseRoutesInput,
   type Settings,
 } from './config.ts'
 import { Supervisor, type Child } from './supervisor.ts'
@@ -63,8 +64,8 @@ function settingsFile(): string {
 async function startBridge(): Promise<void> {
   const { orca, dataDir, supervisor } = current()
   const settings = normalizeSettings(await readSettings(settingsFile()))
-  if (settings.webhookUrl === null) {
-    orca.log('sem webhook: o bridge sobe, mas nenhuma mensagem chega ao bot')
+  if (settings.routes.length === 0) {
+    orca.log('sem rotas de bot: o bridge sobe, mas nenhuma mensagem chega a um bot')
   }
 
   const apiToken = (await orca.secrets.get(API_TOKEN_KEY)) ?? (await createSecret(orca, API_TOKEN_KEY))
@@ -82,18 +83,12 @@ async function startBridge(): Promise<void> {
 
 async function saveSettings(input: unknown): Promise<unknown> {
   const body = objectOf(input)
-  const current0 = normalizeSettings(await readSettings(settingsFile()))
-  const next: Settings = normalizeSettings({
-    ...current0,
-    webhookUrl: stringOf(body.webhookUrl),
-    allowedNumbers: parseAllowedInput(stringOf(body.allowedNumbers) ?? ''),
-  })
+  const existing = normalizeSettings(await readSettings(settingsFile()))
+  // Valida as rotas do painel antes de gravar: um erro chega à tela sem tocar no arquivo.
+  const next: Settings = { ...existing, routes: parseRoutesInput(stringOf(body.routes) ?? '') }
 
   await mkdir(current().dataDir, { recursive: true })
-  await writeFile(
-    settingsFile(),
-    `${JSON.stringify({ ...DEFAULT_SETTINGS, ...next }, null, 2)}\n`,
-  )
+  await writeFile(settingsFile(), `${JSON.stringify({ ...DEFAULT_SETTINGS, ...next }, null, 2)}\n`)
   await startBridge()
   return statusView()
 }
@@ -129,10 +124,7 @@ async function statusView(): Promise<unknown> {
   return {
     running: supervisor.running(),
     hasWebhookToken,
-    settings: {
-      webhookUrl: settings.webhookUrl ?? '',
-      allowedNumbers: settings.allowedNumbers.join(', '),
-    },
+    settings: { routes: formatRoutes(settings.routes) },
     session,
     qrSvg,
   }

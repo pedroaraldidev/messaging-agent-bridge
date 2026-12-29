@@ -31,6 +31,18 @@ pub struct Config {
     pub webhook_token: Option<String>,
     /// Números (só dígitos) cujas conversas privadas vão ao webhook. Vazio: nada sai.
     pub allowed_numbers: Vec<String>,
+    /// Libera o webhook para qualquer número (`ALLOW_ANYONE=true`). Desligado por padrão.
+    pub allow_anyone: bool,
+    /// Rotas de webhook (`WEBHOOK_ROUTES`): cada bot com os seus números.
+    pub webhook_routes: Vec<RouteConfig>,
+}
+
+/// Um bot e quem ele atende. `anyone` vem de `"*"` na lista de números.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteConfig {
+    pub url: String,
+    pub numbers: Vec<String>,
+    pub anyone: bool,
 }
 
 impl Config {
@@ -60,6 +72,11 @@ impl Config {
         config.allowed_numbers = non_empty_var("ALLOWED_NUMBERS")
             .map(|list| parse_numbers(&list))
             .unwrap_or_default();
+        config.allow_anyone = non_empty_var("ALLOW_ANYONE").is_some_and(|value| is_on(&value));
+        config.webhook_routes = match non_empty_var("WEBHOOK_ROUTES") {
+            Some(json) => parse_routes(&json)?,
+            None => Vec::new(),
+        };
         Ok(config)
     }
 
@@ -81,8 +98,51 @@ impl Config {
             webhook_url: None,
             webhook_token: None,
             allowed_numbers: Vec::new(),
+            allow_anyone: false,
+            webhook_routes: Vec::new(),
         })
     }
+}
+
+#[derive(serde::Deserialize)]
+struct RouteInput {
+    url: String,
+    numbers: Vec<String>,
+}
+
+/// `WEBHOOK_ROUTES`: lista JSON de `{"url": "...", "numbers": ["5511…", "*"]}`. `"*"` = qualquer número.
+/// A URL não aparece nas mensagens de erro: ela dá acesso ao bot.
+pub fn parse_routes(json: &str) -> Result<Vec<RouteConfig>, AppError> {
+    let inputs: Vec<RouteInput> = serde_json::from_str(json)
+        .map_err(|e| AppError::Config(format!("WEBHOOK_ROUTES inválido: {e}")))?;
+    inputs
+        .into_iter()
+        .map(|input| {
+            if !(input.url.starts_with("https://") || input.url.starts_with("http://")) {
+                return Err(AppError::Config(
+                    "cada rota de webhook precisa de uma URL http:// ou https://".into(),
+                ));
+            }
+            let anyone = input.numbers.iter().any(|n| n.trim() == "*");
+            let numbers = input
+                .numbers
+                .iter()
+                .filter(|n| n.trim() != "*")
+                .map(|n| phone_digits(n))
+                .filter(|digits| !digits.is_empty())
+                .collect();
+            Ok(RouteConfig {
+                url: input.url,
+                numbers,
+                anyone,
+            })
+        })
+        .collect()
+}
+
+/// `1` ou `true` (sem diferenciar maiúsculas) liga uma opção booleana.
+fn is_on(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true")
 }
 
 /// Lista separada por vírgula, com símbolos tirados de cada número (`+55 11 9...`).
@@ -141,6 +201,39 @@ mod tests {
         let config = Config::parse(None).unwrap();
         assert_eq!(config.webhook_url, None);
         assert!(config.allowed_numbers.is_empty());
+    }
+
+    #[test]
+    fn anyone_is_off_by_default_and_only_turned_on_by_1_or_true() {
+        assert!(!Config::parse(None).unwrap().allow_anyone);
+        assert!(is_on("true"));
+        assert!(is_on(" TRUE "));
+        assert!(is_on("1"));
+        assert!(!is_on("yes"));
+        assert!(!is_on("0"));
+    }
+
+    #[test]
+    fn routes_map_each_bot_to_its_numbers_and_star_to_anyone() {
+        let routes = parse_routes(
+            r#"[
+                {"url": "https://bot-a.example/hook", "numbers": ["+55 11 99900-0002"]},
+                {"url": "http://127.0.0.1:7780/hook", "numbers": ["*"]}
+            ]"#,
+        )
+        .unwrap();
+
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].numbers, vec!["5511999000002".to_string()]);
+        assert!(!routes[0].anyone);
+        assert!(routes[1].numbers.is_empty());
+        assert!(routes[1].anyone);
+    }
+
+    #[test]
+    fn routes_reject_bad_json_and_non_http_urls() {
+        assert!(parse_routes("não é json").is_err());
+        assert!(parse_routes(r#"[{"url": "ftp://x/hook", "numbers": []}]"#).is_err());
     }
 
     #[test]
