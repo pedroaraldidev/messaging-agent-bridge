@@ -5,12 +5,15 @@ Liga o WhatsApp a um bot do Orca, sem o Messenger Relay. Enquanto o Orca estiver
 > [!WARNING]
 > **Não oficial.** Não tem aprovação do WhatsApp. O WhatsApp pode restringir ou banir a conta. Use um número secundário.
 
-Este scaffold ainda não tem painel: o pareamento por QR e a lista de permitidos saem do `settings.json` e do log do plugin. O painel é o próximo passo.
+## Painel
+
+O painel "Messaging Agent Bridge" mostra se o bridge está rodando e o estado do WhatsApp, mostra o QR de pareamento quando há sessão para parear, e permite editar o webhook, os números permitidos e o token do webhook. Também tem botões para iniciar e parar o bridge.
 
 ## Estado atual
 
-- `orca-plugin.json`: manifesto (`trusted-worker`, `pluginApi` 1, `main` em `orca-plugin/src/worker.ts`).
-- `src/worker.ts`: `activate` lê `settings.json`, cria o segredo da API na primeira vez e roda o bridge. `deactivate` para o processo.
+- `orca-plugin.json`: manifesto (`trusted-worker`, `pluginApi` 1, `main` em `orca-plugin/src/worker.ts`, painel em `orca-plugin/panel/index.html`).
+- `src/worker.ts`: `activate` roda o bridge e registra os handlers do painel (`bridge.status`, `bridge.saveSettings`, `bridge.saveWebhookToken`, `bridge.start`, `bridge.stop`). `deactivate` para o processo.
+- `panel/index.html`: painel em HTML e JavaScript puro, sem etapa de build. Atualiza o status a cada 2 s.
 - `src/config.ts`: valida `settings.json` e monta o ambiente do bridge. Sem I/O.
 - `src/supervisor.ts`: reinicia o processo com espera crescente (1 s a 60 s) e zera a espera depois de 5 min rodando.
 
@@ -29,7 +32,7 @@ Crie `settings.json` na pasta de dados do plugin:
 }
 ```
 
-- `webhookUrl` é obrigatório. Sem ele, o bridge não inicia. Copie a URL do webhook do bot no Orca.
+- `webhookUrl` é opcional. Sem ele, o bridge roda (para parear o telefone), mas nada chega ao bot. Copie a URL do webhook do bot no Orca. Também dá para preencher tudo pelo painel.
 - `allowedNumbers`: números com DDI e DDD. Só esses recebem mensagens no bot. Vazio: nada sai.
 - `binary` (opcional): caminho do programa, se `messaging-agent-bridge` não estiver no PATH.
 - `bind` (opcional): só `127.0.0.1:porta`.

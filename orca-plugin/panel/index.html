@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Messaging Agent Bridge</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      font: 14px/1.45 system-ui, sans-serif;
+      margin: 0;
+      padding: 16px;
+      color: var(--orca-text, CanvasText);
+      background: var(--orca-bg, Canvas);
+    }
+    h1 { font-size: 16px; margin: 0 0 4px; }
+    h2 { font-size: 14px; margin: 20px 0 8px; }
+    p { margin: 4px 0 8px; opacity: 0.8; }
+    label { display: block; margin: 10px 0 4px; font-weight: 600; }
+    input, textarea {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 6px 8px;
+      font: inherit;
+      color: inherit;
+      background: transparent;
+      border: 1px solid rgba(127, 127, 127, 0.5);
+      border-radius: 6px;
+    }
+    textarea { min-height: 64px; resize: vertical; }
+    button {
+      font: inherit;
+      padding: 6px 12px;
+      margin: 8px 6px 0 0;
+      border-radius: 6px;
+      border: 1px solid rgba(127, 127, 127, 0.5);
+      background: transparent;
+      color: inherit;
+      cursor: pointer;
+    }
+    button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+    button:disabled { opacity: 0.5; cursor: default; }
+    .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: #9ca3af; }
+    .dot.ok { background: #16a34a; }
+    .dot.wait { background: #d97706; }
+    .dot.off { background: #dc2626; }
+    .error { color: #dc2626; margin: 8px 0; white-space: pre-wrap; }
+    .notice { font-size: 12px; opacity: 0.7; margin-top: 16px; }
+    #qr { width: 220px; height: 220px; margin: 8px 0; background: #fff; padding: 8px; border-radius: 8px; }
+    #qr svg { width: 100%; height: 100%; display: block; }
+  </style>
+</head>
+<body>
+  <h1>Messaging Agent Bridge</h1>
+  <p>Liga o WhatsApp ao bot. Roda enquanto o Orca estiver aberto.</p>
+  <p class="notice">Não oficial. O WhatsApp pode restringir ou banir a conta; prefira um número secundário.</p>
+
+  <div id="error" class="error" hidden></div>
+
+  <h2>Status</h2>
+  <div class="row"><span id="running-dot" class="dot"></span><span id="running-text">Verificando…</span></div>
+  <div class="row"><span id="session-dot" class="dot"></span><span id="session-text">—</span></div>
+  <div class="row">
+    <button id="start" type="button">Iniciar</button>
+    <button id="stop" type="button">Parar</button>
+  </div>
+
+  <h2>Conectar telefone</h2>
+  <div id="pair-hint" class="notice">Quando o bridge estiver rodando e sem sessão, o QR aparece aqui.</div>
+  <div id="qr" hidden></div>
+
+  <h2>Configuração</h2>
+  <form id="settings">
+    <label for="webhookUrl">URL do webhook do bot</label>
+    <input id="webhookUrl" type="url" placeholder="http://127.0.0.1:PORTA/CAMINHO" />
+
+    <label for="allowedNumbers">Números que podem falar com o bot</label>
+    <textarea id="allowedNumbers" placeholder="5511999999999, 5511888888888"></textarea>
+    <p class="notice">Com DDI e DDD, separados por vírgula ou uma linha por número. Sem números, nada chega ao bot.</p>
+
+    <button class="primary" type="submit">Salvar</button>
+  </form>
+
+  <h2>Token do webhook</h2>
+  <form id="token">
+    <label for="webhookToken">Token (opcional)</label>
+    <input id="webhookToken" type="password" autocomplete="off" />
+    <p class="notice">Guardado nos segredos do plugin. Não é mostrado de volta.</p>
+    <button class="primary" type="submit">Salvar token</button>
+    <button id="clear-token" type="button">Remover</button>
+  </form>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let busy = false;
+
+    function showError(err) {
+      const text = err && err.message ? err.message : String(err);
+      $('error').textContent = text;
+      $('error').hidden = false;
+    }
+
+    function clearError() {
+      $('error').hidden = true;
+      $('error').textContent = '';
+    }
+
+    async function call(name, input) {
+      clearError();
+      return orca.plugin.request(name, input || {});
+    }
+
+    function render(view) {
+      $('running-dot').className = 'dot ' + (view.running ? 'ok' : 'off');
+      $('running-text').textContent = view.running ? 'Bridge rodando' : 'Bridge parado';
+
+      const labels = {
+        connected: ['ok', 'WhatsApp conectado'],
+        awaiting_pairing: ['wait', 'Aguardando leitura do QR'],
+        disconnected: ['off', 'WhatsApp desconectado'],
+      };
+      const [tone, text] = labels[view.session] || ['off', 'API do bridge não responde'];
+      $('session-dot').className = 'dot ' + tone;
+      $('session-text').textContent = text;
+
+      if (view.error) showError(view.error);
+
+      if (view.qrSvg) {
+        $('qr').innerHTML = view.qrSvg;
+        $('qr').hidden = false;
+        $('pair-hint').textContent = 'No WhatsApp: Aparelhos conectados > Conectar um aparelho, e leia o código.';
+      } else {
+        $('qr').hidden = true;
+        $('qr').innerHTML = '';
+        $('pair-hint').textContent = view.session === 'connected'
+          ? 'Telefone pareado.'
+          : 'Quando o bridge estiver rodando e sem sessão, o QR aparece aqui.';
+      }
+
+      if (view.settings && !document.activeElement?.closest?.('#settings')) {
+        $('webhookUrl').value = view.settings.webhookUrl;
+        $('allowedNumbers').value = view.settings.allowedNumbers;
+      }
+      $('clear-token').disabled = !view.hasWebhookToken;
+    }
+
+    async function refresh() {
+      if (busy) return;
+      try {
+        render(await call('bridge.status'));
+      } catch (err) {
+        showError(err);
+      }
+    }
+
+    async function act(fn) {
+      busy = true;
+      try {
+        render(await fn());
+      } catch (err) {
+        showError(err);
+      } finally {
+        busy = false;
+      }
+    }
+
+    $('start').addEventListener('click', () => act(() => call('bridge.start')));
+    $('stop').addEventListener('click', () => act(() => call('bridge.stop')));
+
+    $('settings').addEventListener('submit', (event) => {
+      event.preventDefault();
+      act(() => call('bridge.saveSettings', {
+        webhookUrl: $('webhookUrl').value,
+        allowedNumbers: $('allowedNumbers').value,
+      }));
+    });
+
+    $('token').addEventListener('submit', (event) => {
+      event.preventDefault();
+      const token = $('webhookToken').value;
+      $('webhookToken').value = '';
+      act(() => call('bridge.saveWebhookToken', { token }));
+    });
+
+    $('clear-token').addEventListener('click', () => {
+      act(() => call('bridge.saveWebhookToken', { token: '' }));
+    });
+
+    refresh();
+    setInterval(refresh, 2000);
+  </script>
+</body>
+</html>

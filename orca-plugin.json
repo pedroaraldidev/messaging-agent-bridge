@@ -12,6 +12,20 @@
   "execution": "trusted-worker",
   "pluginApi": 1,
   "main": "orca-plugin/src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "bridge",
+        "title": "Messaging Agent Bridge",
+        "icon": {
+          "path": "M4 5 H20 V16 H9 L4 20 Z",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
+        "entry": "orca-plugin/panel/index.html"
+      }
+    ]
+  },
   "capabilities": [
     {
       "kind": "storage:own"
