@@ -14,15 +14,37 @@ use crate::domain::message::{Content, IncomingMessage, Media, MediaKind};
 /// Tentativas por mensagem, com pausa dobrando a cada uma (1 s, 2 s, 4 s).
 const MAX_ATTEMPTS: u32 = 4;
 
+/// Quem pode falar com o bot. `Numbers` é a lista de números (já sem símbolos); lista vazia não
+/// entrega nada. `Anyone` libera qualquer número, e só vale quando o usuário liga `ALLOW_ANYONE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Audience {
+    Numbers(Vec<String>),
+    Anyone,
+}
+
+impl Audience {
+    fn admits(&self, sender: &str) -> bool {
+        match self {
+            Self::Numbers(numbers) => numbers.iter().any(|number| number == sender),
+            Self::Anyone => true,
+        }
+    }
+}
+
+/// Um destino: o webhook de um bot e os remetentes que ele atende.
+pub struct Route<W: WebhookPort> {
+    pub webhook: Arc<W>,
+    pub audience: Audience,
+}
+
 pub struct ForwardToWebhookUseCase<W: WebhookPort> {
-    webhook: Arc<W>,
-    allowed: Vec<String>,
+    routes: Vec<Route<W>>,
 }
 
 impl<W: WebhookPort> ForwardToWebhookUseCase<W> {
-    /// `allowed` são os números já sem símbolos. Lista vazia não entrega nada.
-    pub fn new(webhook: Arc<W>, allowed: Vec<String>) -> Self {
-        Self { webhook, allowed }
+    /// As rotas são testadas na ordem; a primeira que admite o remetente recebe a mensagem.
+    pub fn new(routes: Vec<Route<W>>) -> Self {
+        Self { routes }
     }
 
     /// Lê as mensagens até o canal fechar. Cada uma sai sozinha, sem agrupar.
@@ -39,38 +61,43 @@ impl<W: WebhookPort> ForwardToWebhookUseCase<W> {
     }
 
     async fn deliver(&self, message: &IncomingMessage) {
-        let Some(payload) = payload(message, &self.allowed) else {
-            return;
-        };
-        let body = payload.to_string();
+        for route in &self.routes {
+            if let Some(payload) = payload(message, &route.audience) {
+                send(route.webhook.as_ref(), message, &payload.to_string()).await;
+                return;
+            }
+        }
+    }
+}
 
-        let mut delay = Duration::from_secs(1);
-        for attempt in 1..=MAX_ATTEMPTS {
-            match self.webhook.post(&body).await {
-                Ok(()) => return,
-                Err(e) if attempt == MAX_ATTEMPTS => {
-                    // Sem conteúdo da mensagem no log: só o id e o motivo.
-                    tracing::warn!("webhook recusou a mensagem {}: {e}", message.id);
-                    return;
-                }
-                Err(e) => {
-                    tracing::debug!("tentativa {attempt} do webhook falhou: {e}");
-                    tokio::time::sleep(delay).await;
-                    delay *= 2;
-                }
+/// Entrega o corpo ao webhook, com novas tentativas.
+async fn send<W: WebhookPort>(webhook: &W, message: &IncomingMessage, body: &str) {
+    let mut delay = Duration::from_secs(1);
+    for attempt in 1..=MAX_ATTEMPTS {
+        match webhook.post(body).await {
+            Ok(()) => return,
+            Err(e) if attempt == MAX_ATTEMPTS => {
+                // Sem conteúdo da mensagem no log: só o id e o motivo.
+                tracing::warn!("webhook recusou a mensagem {}: {e}", message.id);
+                return;
+            }
+            Err(e) => {
+                tracing::debug!("tentativa {attempt} do webhook falhou: {e}");
+                tokio::time::sleep(delay).await;
+                delay *= 2;
             }
         }
     }
 }
 
 /// Monta o corpo do webhook para uma mensagem. `None` quando ela não deve sair daqui:
-/// fora de conversa privada ou de um número permitido.
-pub fn payload(message: &IncomingMessage, allowed: &[String]) -> Option<Value> {
+/// fora de conversa privada ou de um remetente que não é admitido.
+pub fn payload(message: &IncomingMessage, audience: &Audience) -> Option<Value> {
     if !is_private_chat(&message.chat) {
         return None;
     }
     let sender = phone_digits(&message.sender);
-    if !allowed.contains(&sender) {
+    if !audience.admits(&sender) {
         return None;
     }
 
@@ -158,8 +185,8 @@ mod tests {
 
     const OWNER: &str = "5511999000002";
 
-    fn allowed() -> Vec<String> {
-        vec![OWNER.to_string()]
+    fn allowed() -> Audience {
+        Audience::Numbers(vec![OWNER.to_string()])
     }
 
     fn text(chat: &str, sender: &str, body: &str) -> IncomingMessage {
@@ -207,7 +234,16 @@ mod tests {
         assert!(payload(&text(group, &member, "oi"), &allowed()).is_none());
 
         let chat = format!("{OWNER}@s.whatsapp.net");
-        assert!(payload(&text(&chat, &chat, "oi"), &[]).is_none());
+        assert!(payload(&text(&chat, &chat, "oi"), &Audience::Numbers(Vec::new())).is_none());
+    }
+
+    #[test]
+    fn anyone_gets_private_chats_but_not_groups() {
+        let stranger = "5511888000001@s.whatsapp.net";
+        assert!(payload(&text(stranger, stranger, "oi"), &Audience::Anyone).is_some());
+
+        let group = "120363@g.us";
+        assert!(payload(&text(group, stranger, "oi"), &Audience::Anyone).is_none());
     }
 
     #[test]
@@ -275,7 +311,10 @@ mod tests {
         });
         let (tx, rx) = broadcast::channel(8);
         let chat = format!("{OWNER}@s.whatsapp.net");
-        let use_case = ForwardToWebhookUseCase::new(Arc::clone(&webhook), allowed());
+        let use_case = ForwardToWebhookUseCase::new(vec![Route {
+            webhook: Arc::clone(&webhook),
+            audience: allowed(),
+        }]);
         let task = tokio::spawn(use_case.run(rx));
 
         tx.send(text(&chat, &chat, "oi")).unwrap();
@@ -283,5 +322,43 @@ mod tests {
         task.await.unwrap();
 
         assert_eq!(webhook.bodies.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn each_message_goes_to_the_first_route_that_admits_its_sender() {
+        let bot_a = Arc::new(FlakyWebhook {
+            failures_left: Mutex::new(0),
+            bodies: Mutex::new(Vec::new()),
+        });
+        let bot_b = Arc::new(FlakyWebhook {
+            failures_left: Mutex::new(0),
+            bodies: Mutex::new(Vec::new()),
+        });
+        let (tx, rx) = broadcast::channel(8);
+        let use_case = ForwardToWebhookUseCase::new(vec![
+            Route {
+                webhook: Arc::clone(&bot_a),
+                audience: allowed(),
+            },
+            Route {
+                webhook: Arc::clone(&bot_b),
+                audience: Audience::Anyone,
+            },
+        ]);
+        let task = tokio::spawn(use_case.run(rx));
+
+        let owner = format!("{OWNER}@s.whatsapp.net");
+        let stranger = "5511888000001@s.whatsapp.net";
+        tx.send(text(&owner, &owner, "oi")).unwrap();
+        tx.send(text(stranger, stranger, "olá")).unwrap();
+        drop(tx);
+        task.await.unwrap();
+
+        let a = bot_a.bodies.lock().unwrap().clone();
+        let b = bot_b.bodies.lock().unwrap().clone();
+        assert_eq!(a.len(), 1);
+        assert_eq!(b.len(), 1);
+        assert!(a[0].contains(r#""text":"oi""#));
+        assert!(b[0].contains(r#""text":"olá""#));
     }
 }

@@ -2,22 +2,28 @@
 // Funções puras, sem I/O.
 import path from 'node:path'
 
+/**
+ * Um bot do Orca e quem ele atende. `numbers` tem números só com dígitos, e `*` quer dizer
+ * qualquer número. A URL é a do webhook do bot, copiada do Orca: ela dá acesso ao bot.
+ */
+export type Route = {
+  webhookUrl: string
+  numbers: string[]
+}
+
 export type Settings = {
   /** Programa do bridge: nome no PATH ou caminho absoluto. */
   binary: string
   /** Endereço da API local. Só loopback. */
   bind: string
-  /** Webhook do bot no Orca. Sem ele, o bridge roda mas nada chega ao bot. */
-  webhookUrl: string | null
-  /** Números (só dígitos) cujas conversas privadas vão ao webhook. */
-  allowedNumbers: string[]
+  /** Bots e os números que cada um atende. Sem rotas, nada chega a bot nenhum. */
+  routes: Route[]
 }
 
 export const DEFAULT_SETTINGS: Settings = {
   binary: 'messaging-agent-bridge',
   bind: '127.0.0.1:8080',
-  webhookUrl: null,
-  allowedNumbers: [],
+  routes: [],
 }
 
 /** Valida o conteúdo de settings.json. Lança erro com uma mensagem para o usuário. */
@@ -25,29 +31,63 @@ export function normalizeSettings(input: unknown): Settings {
   const raw: Record<string, unknown> =
     typeof input === 'object' && input !== null ? (input as Record<string, unknown>) : {}
 
-  const webhookUrl = text(raw.webhookUrl)
-  if (webhookUrl !== null && !/^https?:\/\//.test(webhookUrl)) {
-    throw new Error('webhookUrl precisa começar com http:// ou https://')
-  }
-
   const bind = text(raw.bind) ?? DEFAULT_SETTINGS.bind
   if (!/^127\.0\.0\.1:\d+$/.test(bind)) {
     throw new Error('bind precisa ser 127.0.0.1 com uma porta')
   }
 
-  const allowedNumbers = Array.isArray(raw.allowedNumbers)
-    ? raw.allowedNumbers
-        .filter((value): value is string => typeof value === 'string')
-        .map((value) => value.replace(/\D/g, ''))
-        .filter((digits) => digits !== '')
-    : []
-
   return {
     binary: text(raw.binary) ?? DEFAULT_SETTINGS.binary,
     bind,
-    webhookUrl,
-    allowedNumbers,
+    routes: Array.isArray(raw.routes) ? routesFrom(raw.routes) : legacyRoutes(raw),
   }
+}
+
+/** Rotas salvas como lista. Cada uma precisa de uma URL http(s) e de pelo menos um número. */
+function routesFrom(list: unknown[]): Route[] {
+  return list.map((item) => {
+    const entry = typeof item === 'object' && item !== null ? (item as Record<string, unknown>) : {}
+    const webhookUrl = text(entry.webhookUrl) ?? ''
+    checkUrl(webhookUrl)
+    const numbers = normalizeNumbers(Array.isArray(entry.numbers) ? entry.numbers : [])
+    if (numbers.length === 0) throw new Error('cada rota precisa de pelo menos um número, ou *')
+    return { webhookUrl, numbers }
+  })
+}
+
+/** Formato antigo, com um webhook só: vira uma rota. */
+function legacyRoutes(raw: Record<string, unknown>): Route[] {
+  const webhookUrl = text(raw.webhookUrl)
+  if (webhookUrl === null) return []
+  checkUrl(webhookUrl)
+  const listed = Array.isArray(raw.allowedNumbers) ? raw.allowedNumbers : []
+  const numbers = normalizeNumbers(raw.allowAnyone === true ? [...listed, '*'] : listed)
+  return [{ webhookUrl, numbers }]
+}
+
+/**
+ * Texto do painel, uma rota por linha: `URL do webhook | números`. Números separados por vírgula
+ * ou `;`, com ou sem DDI e símbolos. `*` vale para qualquer número.
+ */
+export function parseRoutesInput(input: string): Route[] {
+  const routes: Route[] = []
+  for (const raw of input.split('\n')) {
+    const line = raw.trim()
+    if (line === '') continue
+    const bar = line.indexOf('|')
+    if (bar < 0) throw new Error('cada linha precisa ser "URL do webhook | números"')
+    const webhookUrl = line.slice(0, bar).trim()
+    checkUrl(webhookUrl)
+    const numbers = normalizeNumbers(line.slice(bar + 1).split(/[,;]/))
+    if (numbers.length === 0) throw new Error('cada rota precisa de pelo menos um número, ou *')
+    routes.push({ webhookUrl, numbers })
+  }
+  return routes
+}
+
+/** O inverso de `parseRoutesInput`, para mostrar as rotas salvas no painel. */
+export function formatRoutes(routes: Route[]): string {
+  return routes.map((route) => `${route.webhookUrl} | ${route.numbers.join(', ')}`).join('\n')
 }
 
 /**
@@ -69,7 +109,10 @@ export function dataDirFor(
   return path.posix.join(env.XDG_DATA_HOME ?? path.posix.join(home, '.local', 'share'), name)
 }
 
-/** Variáveis de ambiente do bridge no modo `http`, a partir da configuração e dos segredos. */
+/**
+ * Variáveis de ambiente do bridge no modo `http`. As rotas vão em `WEBHOOK_ROUTES`, e o token do
+ * webhook vale para todas elas.
+ */
 export function bridgeEnv(
   settings: Settings,
   secrets: { apiToken: string; webhookToken: string | null; sessionDb: string },
@@ -81,22 +124,29 @@ export function bridgeEnv(
     WHATSAPP_SESSION_DB: secrets.sessionDb,
     RUST_LOG: 'info',
   }
-  if (settings.webhookUrl !== null) env.WEBHOOK_URL = settings.webhookUrl
+  if (settings.routes.length > 0) {
+    env.WEBHOOK_ROUTES = JSON.stringify(
+      settings.routes.map((route) => ({ url: route.webhookUrl, numbers: route.numbers })),
+    )
+  }
   if (secrets.webhookToken) env.WEBHOOK_TOKEN = secrets.webhookToken
-  if (settings.allowedNumbers.length > 0) env.ALLOWED_NUMBERS = settings.allowedNumbers.join(',')
   return env
 }
 
-/**
- * Números digitados no painel: separados por vírgula, `;` ou quebra de linha (espaços ficam, porque
- * formatam o número). Cada um vira só dígitos; repetidos e vazios saem.
- */
-export function parseAllowedInput(input: string): string[] {
-  const digits = input
-    .split(/[,;\n]+/)
-    .map((value) => value.replace(/\D/g, ''))
-    .filter((value) => value !== '');
-  return [...new Set(digits)];
+function checkUrl(url: string): void {
+  if (!/^https?:\/\//.test(url)) {
+    throw new Error('a URL do webhook precisa começar com http:// ou https://')
+  }
+}
+
+/** Números e `*`, só com dígitos; vazios e repetidos saem. */
+function normalizeNumbers(values: unknown[]): string[] {
+  const numbers = values
+    .filter((value): value is string => typeof value === 'string')
+    .map((value) => value.trim())
+    .map((value) => (value === '*' ? '*' : value.replace(/\D/g, '')))
+    .filter((value) => value !== '')
+  return [...new Set(numbers)]
 }
 
 function text(value: unknown): string | null {
