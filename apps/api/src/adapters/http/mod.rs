@@ -436,6 +436,7 @@ fn router(state: AppState) -> Router {
         .route("/messages/video", post(send_video_message))
         .route("/messages/buttons", post(send_buttons_message))
         .route("/messages/read", post(read_messages))
+        .route("/messages/react", post(react_message))
         .route("/messages/edit", post(edit_message))
         .route("/messages/delete", post(delete_message))
         .route("/contacts", get(contacts))
@@ -927,6 +928,103 @@ async fn mark_read_after_reply(state: &AppState, chat: &str) {
 }
 
 #[derive(Deserialize)]
+struct ReactBody {
+    chat: String,
+    /// Id da mensagem (o `messageId` do webhook).
+    id: String,
+    /// Emoji da reação; vazio tira a reação.
+    emoji: String,
+    /// Em grupo, quem mandou a mensagem (JID). Ausente, o bridge procura pela mensagem.
+    sender: Option<String>,
+    /// `"panel"`: reação de uma pessoa pelo painel (passa mesmo com a conversa pausada).
+    origin: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ReactDone {
+    status: &'static str,
+}
+
+/// Uma reação é um emoji só (com modificadores e junções), ou vazio para tirar.
+fn valid_reaction(emoji: &str) -> bool {
+    emoji.is_empty()
+        || (emoji.chars().count() <= 12
+            && !emoji
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_ascii_alphanumeric()))
+}
+
+/// Quem mandou a mensagem `id` num grupo: o `sender` informado (JID), a caixa de recebidas,
+/// o atendimento ou, por último, o telefone informado (`from` do webhook). Fora de grupo, só o
+/// JID informado.
+fn reaction_sender(state: &AppState, chat: &str, id: &str, sender: Option<&str>) -> Option<String> {
+    let given = sender.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(jid) = given.filter(|s| s.contains('@')) {
+        return Some(jid.to_string());
+    }
+    if !chat.ends_with("@g.us") {
+        return None;
+    }
+    let from_inbox = state.inbox.lock().ok().and_then(|queue| {
+        queue
+            .iter()
+            .rev()
+            .find(|m| m.id == id && m.chat == chat)
+            .map(|m| m.sender.clone())
+    });
+    from_inbox
+        .or_else(|| state.conversations.as_ref()?.sender_of(chat, id))
+        .or_else(|| {
+            let digits: String = given?.chars().filter(char::is_ascii_digit).collect();
+            (!digits.is_empty()).then(|| format!("{digits}@s.whatsapp.net"))
+        })
+}
+
+/// `POST /messages/react` com `{"chat", "id", "emoji", "sender"?}`: reage à mensagem (👀, ⏳,
+/// ✅...). Cada número tem uma reação por mensagem: a nova troca a anterior. Emoji vazio tira.
+/// Não passa pela pausa entre envios e não vai ao webhook.
+async fn react_message(
+    State(state): State<AppState>,
+    Json(body): Json<ReactBody>,
+) -> Result<Json<ReactDone>, ApiError> {
+    let chat = body.chat.trim();
+    let id = body.id.trim();
+    if chat.is_empty() || id.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "chat e id são obrigatórios",
+        ));
+    }
+    if !valid_reaction(&body.emoji) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "emoji precisa ser um emoji só (ou vazio para tirar a reação)",
+        ));
+    }
+    let author = conversations::author_of(body.origin.as_deref());
+    conversations::ensure_bot_may_send(&state, chat, author)?;
+    if !state.status.execute().await?.state.can_send() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "sessão não conectada"));
+    }
+    let sender = reaction_sender(&state, chat, id, body.sender.as_deref());
+    if chat.ends_with("@g.us") && sender.is_none() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "em grupo, informe sender (quem mandou a mensagem): a mensagem não está na caixa do bridge",
+        ));
+    }
+    state
+        .session
+        .react(chat, id, sender.as_deref(), &body.emoji)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    if let Some(log) = &state.conversations {
+        log.reaction(chat, id, &body.emoji);
+    }
+    Ok(Json(ReactDone { status: "reacted" }))
+}
+
+#[derive(Deserialize)]
 struct ReadBody {
     chat: String,
     /// Só estas mensagens; ausente marca todas as pendentes da conversa.
@@ -1037,4 +1135,19 @@ async fn delete_message(
         .map_err(action_error)?;
     tracing::info!(id = %done.id, chat = %done.chat, window_checked = done.window_checked, "mensagem apagada para todos");
     Ok(action_body("deleted", done))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_reaction;
+
+    #[test]
+    fn a_reaction_is_one_emoji_or_empty() {
+        for ok in ["", "👀", "⏳", "✅", "👍🏽", "👨‍💻", "❤️"] {
+            assert!(valid_reaction(ok), "{ok}");
+        }
+        for bad in ["ok", "👀 ", "✅✅✅✅✅✅✅✅✅✅✅✅✅", "a👀"] {
+            assert!(!valid_reaction(bad), "{bad}");
+        }
+    }
 }

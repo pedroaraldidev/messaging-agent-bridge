@@ -180,6 +180,10 @@
     #viewer[hidden] { display: none; }
     #viewer img { max-width: 94vw; max-height: 94vh; border-radius: 8px; }
     .bubble .fail { color: #ff9b9b; }
+    .bubble { position: relative; }
+    .bubble:has(> .reaction) { margin-bottom: 14px; }
+    .bubble .reaction { position: absolute; bottom: -13px; right: 10px; background: #2a2a31; border: 1px solid #1a1a1f; border-radius: 999px; padding: 0 6px; font-size: 14px; line-height: 22px; }
+    .bubble.bot .reaction, .bubble.owner .reaction, .bubble.operator .reaction { right: auto; left: 10px; }
     .bubble .link { background: none; border: 0; color: #b69cff; padding: 0; font-size: 11px; font-weight: 700; }
     .day { align-self: center; color: #85858f; font-size: 11px; padding: 2px 10px; border: 1px solid #26262d; border-radius: 999px; margin: 6px 0; }
     .composer { border-top: 1px solid #26262d; padding-top: 10px; }
@@ -843,7 +847,7 @@ function renderChats() {
 
   fitInbox();
   const box = $('msgs');
-  const key = conv.chat + ':' + conv.messages.length + ':' + conv.messages.map((m) => m.delivery || '').join('');
+  const key = conv.chat + ':' + conv.messages.length + ':' + conv.messages.map((m) => (m.delivery || '') + (m.reaction || '')).join('|');
   if (box.dataset.key === key) return;
   const sameChat = box.dataset.chat === conv.chat;
   box.dataset.key = key; box.dataset.chat = conv.chat;
@@ -866,7 +870,8 @@ function renderChats() {
         : group ? h('div', { class: 'who-in-group', style: `color:${senderColor(m.phone || m.sender)}` }, m.name || 'Sem nome', m.phone ? h('span', {}, maskPhone(m.phone)) : null)
         : null,
       media, m.text ? h('div', {}, m.text) : null,
-      h('div', { class: 'meta' }, ...meta)));
+      h('div', { class: 'meta' }, ...meta),
+      m.reaction ? h('span', { class: 'reaction', title: 'Reação deste número' }, m.reaction) : null));
   }
   if (!kids.length) kids.push(h('div', { class: 'empty' }, 'Sem mensagens.'));
   box.replaceChildren(...kids);
