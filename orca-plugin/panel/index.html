@@ -155,6 +155,7 @@
     .gp-groups button:hover, .gp-groups button.on { background: #24242b; }
     .gp-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid #23232a; }
     .gp-row .muted { font-size: 12px; }
+    .gp-tags { margin-left: 8px; font-size: 11px; color: #25d366; background: #16301f; border-radius: 999px; padding: 1px 8px; white-space: nowrap; }
     .gp-projects label { display: grid; grid-template-columns: auto auto minmax(0, 1fr); justify-content: start; gap: 10px; align-items: center; padding: 5px 0; cursor: pointer; }
     .gp-projects input { width: auto; margin: 0; }
     .gp-projects b { white-space: nowrap; }
@@ -617,29 +618,62 @@ function renderWaSettings(v) {
 }
 /* ---------- projetos liberados por grupo ---------- */
 /** Grupos do número aberto, projetos do Orca e o grupo em edição. */
-const gp = { conn: null, groups: null, projects: null, sel: null };
+const gp = { conn: null, groups: null, projects: null, sel: null, approval: new Set(), chats: new Set() };
+/**
+ * Nome do grupo para a tela. Dois grupos com o mesmo nome (o WhatsApp permite; uma comunidade cria
+ * o grupo de avisos com o nome dela) ganham o final do id para dar para separar.
+ */
+function groupLabel(g, all) {
+  const name = (g.name || '').trim() || 'Grupo sem nome';
+  const twins = (all || []).filter((x) => (x.name || '').trim().toLowerCase() === name.toLowerCase()).length > 1;
+  return twins ? `${name} · id …${g.jid.split('@')[0].slice(-4)}` : name;
+}
+/** O que o bridge já faz com o grupo, para reconhecer o que está em uso. */
+function groupTags(jid) {
+  const tags = [];
+  if (gp.approval.has(jid)) tags.push('aprovação do Instagram');
+  if (gp.chats.has(jid)) tags.push('tem atendimentos');
+  return tags;
+}
+async function loadGroupUse() {
+  try { gp.chats = new Set((await orca.plugin.request('chat.list', waReq()) || []).filter((c) => c.group).map((c) => c.chat)); } catch { gp.chats = new Set(); }
+  gp.approval = new Set();
+  if (waId() === 'principal') {
+    try {
+      const data = await orca.plugin.request('instagram.accounts', {});
+      for (const a of (data && data.accounts) || []) for (const g of a.groups || []) gp.approval.add(g.jid);
+    } catch { /* Instagram desligado */ }
+  }
+}
 async function loadGroupProjects(force) {
   if (gp.conn !== waId()) { gp.conn = waId(); gp.groups = null; gp.sel = null; $('gp-editor').hidden = true; }
-  if (force || !gp.groups) { try { gp.groups = await orca.plugin.request('whatsapp.groups', waReq()) || []; } catch { gp.groups = []; } }
+  if (force || !gp.groups) {
+    try { gp.groups = await orca.plugin.request('whatsapp.groups', waReq()) || []; } catch { gp.groups = []; }
+    await loadGroupUse();
+  }
   if (force || !gp.projects) { try { gp.projects = await orca.plugin.request('orca.projects', {}) || []; gp.projectsError = null; } catch (err) { gp.projects = []; gp.projectsError = err && err.message; } }
   renderGroupList();
   renderGroupProjects(state.waView || state.lastView);
 }
-function groupName(chat) { const g = (gp.groups || []).find((x) => x.jid === chat); return (g && g.name) || 'Grupo ' + maskChat(chat); }
+function groupName(chat) { const g = (gp.groups || []).find((x) => x.jid === chat); return g ? groupLabel(g, gp.groups) : 'Grupo ' + maskChat(chat); }
+function tagsView(jid) { const tags = groupTags(jid); return tags.length ? h('span', { class: 'gp-tags' }, tags.join(' · ')) : null; }
 /** Grupos já com projetos liberados, com o que cada um pode pedir. */
 function renderGroupProjects(v) {
   const map = ((v || {}).settings || {}).groupProjects || {};
   const rows = Object.entries(map).filter(([, list]) => list.length);
   $('gp-list').replaceChildren(...(rows.length ? rows.map(([chat, list]) => h('div', { class: 'gp-row' },
-    h('div', {}, h('b', {}, '👥 ' + groupName(chat)), h('div', { class: 'muted' }, list.map((p) => p.name).join(', '))),
+    h('div', {}, h('b', {}, '👥 ' + groupName(chat)), tagsView(chat), h('div', { class: 'muted' }, list.map((p) => p.name).join(', '))),
     h('button', { class: 'btn small', type: 'button', onclick: () => selectGroup(chat) }, 'Editar')))
     : [h('p', { class: 'muted' }, 'Nenhum grupo tem projetos liberados.')]));
 }
 function renderGroupList() {
   const q = $('gp-filter').value.trim().toLowerCase();
-  const list = (gp.groups || []).filter((g) => !q || (g.name || '').toLowerCase().includes(q)).slice(0, 40);
+  // Os grupos em uso (aprovação, atendimentos) vêm primeiro.
+  const used = (g) => (groupTags(g.jid).length ? 0 : 1);
+  const list = (gp.groups || []).filter((g) => !q || (g.name || '').toLowerCase().includes(q))
+    .map((g, i) => [g, i]).sort((a, b) => used(a[0]) - used(b[0]) || a[1] - b[1]).map(([g]) => g).slice(0, 40);
   $('gp-groups').replaceChildren(...(list.length ? list.map((g) => h('button', { type: 'button', class: g.jid === gp.sel ? 'on' : '', onclick: () => selectGroup(g.jid) },
-    '👥 ' + (g.name || g.jid), g.members ? h('span', { class: 'muted' }, ` · ${g.members} pessoas`) : null))
+    '👥 ' + groupLabel(g, gp.groups), g.members ? h('span', { class: 'muted' }, ` · ${g.members} pessoas`) : null, tagsView(g.jid)))
     : [h('p', { class: 'muted' }, gp.groups === null ? 'Carregando…' : gp.groups.length ? 'Nenhum grupo com esse nome.' : 'Conecte este número do WhatsApp para listar os grupos.')]));
 }
 function selectGroup(chat) {
@@ -1114,7 +1148,7 @@ async function editAccount(account) {
     groupList.replaceChildren(...(shown.length ? shown.map((g) => {
       const box = h('input', { type: 'checkbox', checked: chosen.has(g.jid) });
       box.addEventListener('change', () => { if (box.checked) chosen.add(g.jid); else chosen.delete(g.jid); });
-      return h('label', { class: 'check' }, box, ` ${g.name || g.jid}`, g.members ? h('span', { class: 'muted' }, ` · ${g.members} pessoas`) : null);
+      return h('label', { class: 'check' }, box, ` ${groupLabel(g, known)}`, g.members ? h('span', { class: 'muted' }, ` · ${g.members} pessoas`) : null);
     }) : [h('p', { class: 'muted' }, ig.groups && ig.groups.length ? 'Nenhum grupo com esse nome.' : 'Conecte o WhatsApp para listar os grupos.')]));
   };
   filter.addEventListener('input', drawGroups);
