@@ -10,10 +10,15 @@
 //! botões Aprovar e Recusar. O primeiro clique decide. Recusa cancela o post e pede o motivo, que
 //! fica gravado no post. O dono do número do bridge é sempre aprovador: ele responde na conversa
 //! consigo mesmo.
+//!
+//! No grupo de aprovação, o bot também atende comandos (ver `HELP`): foto ou vídeo com "story",
+//! "post" ou "reel" no começo da legenda vira post e a prévia vai na hora para aprovar; "fila" lista o
+//! que está agendado. Depois de publicar, o bot avisa no grupo com o link (ou com o erro).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -21,11 +26,12 @@ use serde::Deserialize;
 use super::InstagramPosts;
 use crate::application::error::AppError;
 use crate::application::ports::{ApprovalPort, WhatsAppSessionPort};
+use crate::application::use_cases::instagram_posts::NewPost;
 use crate::application::use_cases::send_image::load_image;
 use crate::application::use_cases::send_video::load_video;
 use crate::domain::chat::phone_digits;
-use crate::domain::instagram::{Post, PostKind, format_time};
-use crate::domain::message::{OutgoingButtons, ReplyEvent};
+use crate::domain::instagram::{MediaItem, Post, PostKind, PostStatus, format_time};
+use crate::domain::message::{Media, MediaKind, OutgoingButtons, ReplyEvent};
 use crate::infra::whatsapp::{WhatsAppRustSession, unix_now};
 
 const APPROVE: &str = "aprovar:";
@@ -227,6 +233,13 @@ pub async fn listen(
     // Quem recusou e ainda vai mandar o motivo: chave da pessoa → (post, conversa).
     let mut awaiting: HashMap<String, (String, String)> = HashMap::new();
     let recent: Arc<Mutex<VecDeque<String>>> = Arc::default();
+    let tracker = Tracker {
+        session: Arc::clone(&session),
+        posts: Arc::clone(&posts),
+        recent: Arc::clone(&recent),
+        following: Arc::default(),
+    };
+    let in_group = |chat: &str| config.chat.as_deref() == Some(chat);
     loop {
         let event = match replies.recv().await {
             Ok(event) => event,
@@ -236,6 +249,12 @@ pub async fn listen(
         let Some((key, by)) = approver(&config, &event) else {
             continue;
         };
+        if let Some(media) = &event.media {
+            if in_group(&event.chat) {
+                on_media(&tracker, &event.chat, &by, media).await;
+            }
+            continue;
+        }
         if let Some(id) = event.button_id.as_deref() {
             if let Some(post_id) = id.strip_prefix(APPROVE) {
                 awaiting.remove(&key);
@@ -251,6 +270,7 @@ pub async fn listen(
                     }
                 };
                 broadcast(&session, &recent, &config, &text).await;
+                tracker.follow(post_id, config.targets());
             } else if let Some(post_id) = id.strip_prefix(REJECT) {
                 match posts.reject(post_id, &by, unix_now()) {
                     Ok(_) => {
@@ -293,7 +313,286 @@ pub async fn listen(
             if posts.reject_reason(&post_id, text).is_ok() {
                 reply(&session, &recent, &event.chat, "Anotado, obrigado! 🙏").await;
             }
+            continue;
         }
+        if in_group(&event.chat) {
+            match text_command(text) {
+                Some(TextCommand::Help) => reply(&session, &recent, &event.chat, HELP).await,
+                Some(TextCommand::Queue) => {
+                    let text = queue_text(&posts.list());
+                    reply(&session, &recent, &event.chat, &text).await;
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+const HELP: &str = "🤖 *O que eu faço aqui*
+
+📸 *Foto ou vídeo* com a legenda começando por:
+• *story*: publica nos stories agora
+• *story 18h*: agenda o story para as 18h
+• *post* sua legenda: foto no feed (vídeo vira reel)
+• *post 9:30* sua legenda: agenda o post
+• *reel* sua legenda: reel (só vídeo)
+
+Eu monto e mando a prévia na hora; alguém do grupo aprova. Quando sair, aviso com o link.
+
+💬 *Texto*
+• *fila*: o que está agendado
+• *ajuda*: esta mensagem";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextCommand {
+    Help,
+    Queue,
+}
+
+/// Só a mensagem inteira vale como comando, para não pegar conversa normal do grupo.
+fn text_command(text: &str) -> Option<TextCommand> {
+    let word = text.trim().trim_start_matches(['/', '!']).to_lowercase();
+    match word.as_str() {
+        "ajuda" | "help" | "comandos" | "menu" => Some(TextCommand::Help),
+        "fila" | "agenda" | "agendados" | "posts" => Some(TextCommand::Queue),
+        _ => None,
+    }
+}
+
+fn queue_text(posts: &[Post]) -> String {
+    let mut queue: Vec<&Post> = posts
+        .iter()
+        .filter(|p| matches!(p.status, PostStatus::Scheduled | PostStatus::Publishing))
+        .collect();
+    if queue.is_empty() {
+        return "📭 Nada na fila.".into();
+    }
+    queue.sort_by_key(|p| p.scheduled_at);
+    let mut text = String::from("🗓️ *Na fila*\n");
+    for post in queue {
+        let state = match (&post.status, &post.approval) {
+            (PostStatus::Publishing, _) => "publicando",
+            (_, crate::domain::instagram::Approval::Approved { .. }) => "aprovado",
+            _ => "esperando aprovação",
+        };
+        text.push_str(&format!(
+            "\n• {} · {} · {state}",
+            kind_label(post.kind),
+            local_time(post.scheduled_at)
+        ));
+        let caption: String = post.caption.chars().take(40).collect();
+        if !caption.is_empty() {
+            let more = if caption.len() < post.caption.len() {
+                "…"
+            } else {
+                ""
+            };
+            text.push_str(&format!("\n   _{caption}{more}_"));
+        }
+    }
+    text
+}
+
+/// Comando numa legenda de foto ou vídeo do grupo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MediaCommand {
+    kind: PostKind,
+    /// Hora local (hora, minuto) para publicar; `None`: agora.
+    at: Option<(u32, u32)>,
+    caption: String,
+    /// Veio texto num story, que não tem legenda: ficou de fora.
+    dropped_text: bool,
+}
+
+/// Lê a legenda: "story", "story 18h", "post 9:30 legenda", "reel legenda". `None` quando a
+/// legenda não começa com um comando (é só conversa); `Err` quando o comando não serve para a
+/// mídia.
+fn parse_media_command(caption: &str, video: bool) -> Option<Result<MediaCommand, String>> {
+    let (first, rest) = split_word(caption);
+    let first = first.trim_start_matches(['/', '!', '#']).to_lowercase();
+    let kind = match first.as_str() {
+        "story" | "stories" | "storie" | "stori" => PostKind::Story,
+        "post" | "postar" | "feed" if video => PostKind::Reel,
+        "post" | "postar" | "feed" => PostKind::Image,
+        "reel" | "reels" if video => PostKind::Reel,
+        "reel" | "reels" => return Some(Err("reel precisa de um vídeo".into())),
+        _ => return None,
+    };
+    let (word, after) = split_word(rest);
+    let (time, after_time) = if matches!(word.to_lowercase().as_str(), "às" | "as" | "@") {
+        split_word(after)
+    } else {
+        (word, after)
+    };
+    let (at, text) = match parse_time(time) {
+        Some(at) => (Some(at), after_time),
+        None => (None, rest),
+    };
+    let text = text.trim();
+    let story = kind == PostKind::Story;
+    Some(Ok(MediaCommand {
+        kind,
+        at,
+        caption: if story {
+            String::new()
+        } else {
+            text.to_string()
+        },
+        dropped_text: story && !text.is_empty(),
+    }))
+}
+
+fn split_word(text: &str) -> (&str, &str) {
+    let text = text.trim_start();
+    match text.find(char::is_whitespace) {
+        Some(i) => (&text[..i], text[i..].trim_start()),
+        None => (text, ""),
+    }
+}
+
+/// "18h", "18h30", "18:30", "9:05".
+fn parse_time(word: &str) -> Option<(u32, u32)> {
+    let word = word.to_lowercase();
+    let (h, m) = word.split_once(':').or_else(|| word.split_once('h'))?;
+    if h.is_empty() || h.len() > 2 || m.len() > 2 {
+        return None;
+    }
+    let h: u32 = h.parse().ok()?;
+    let m: u32 = if m.is_empty() { 0 } else { m.parse().ok()? };
+    (h < 24 && m < 60).then_some((h, m))
+}
+
+/// Próxima vez que o relógio de Brasília marca `h:m` depois de `now` (hoje, ou amanhã se já
+/// passou).
+fn next_local(h: u32, m: u32, now: i64) -> i64 {
+    let local_now = now + LOCAL_OFFSET_SECS;
+    let midnight = local_now - local_now.rem_euclid(86_400);
+    let at = midnight + i64::from(h) * 3600 + i64::from(m) * 60 - LOCAL_OFFSET_SECS;
+    if at <= now { at + 86_400 } else { at }
+}
+
+fn is_jpeg(path: &Path) -> bool {
+    let mut head = [0u8; 3];
+    std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+        .is_ok()
+        && head == [0xFF, 0xD8, 0xFF]
+}
+
+/// Foto ou vídeo no grupo: se a legenda for um comando, cria o post e pede a aprovação na hora.
+async fn on_media(tracker: &Tracker, chat: &str, by: &str, media: &Media) {
+    let video = match media.kind {
+        MediaKind::Image => false,
+        MediaKind::Video => true,
+        _ => return,
+    };
+    let Some(command) = media
+        .caption
+        .as_deref()
+        .and_then(|c| parse_media_command(c, video))
+    else {
+        return;
+    };
+    let say = |text: String| async move { tracker.say(chat, &text).await };
+    let command = match command {
+        Ok(command) => command,
+        Err(e) => return say(format!("⚠️ Não deu: {e}.")).await,
+    };
+    let Some(path) = media.path.as_deref() else {
+        return say("⚠️ Não consegui baixar a mídia. Manda de novo?".into()).await;
+    };
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if !video && !is_jpeg(&path) {
+        return say("⚠️ A foto precisa ser JPEG (o Instagram só aceita JPEG).".into()).await;
+    }
+    let now = unix_now();
+    let new = NewPost {
+        kind: command.kind,
+        media: vec![MediaItem {
+            url: path.to_string_lossy().into_owned(),
+            video,
+        }],
+        caption: command.caption,
+        scheduled_at: command.at.map(|(h, m)| next_local(h, m, now)),
+    };
+    let posts = &tracker.posts;
+    let post = match posts.create(new, now) {
+        Ok(post) => post,
+        Err(e) => return say(format!("⚠️ Não deu: {e}")).await,
+    };
+    tracing::info!(id = %post.id, by, "post do Instagram pedido no grupo");
+    let mut text = format!(
+        "📝 Montei o {} que {by} pediu. Confere a prévia e aprova aqui embaixo 👇",
+        kind_label(post.kind).to_lowercase()
+    );
+    if command.dropped_text {
+        text.push_str("\n_O texto ficou de fora: story não tem legenda._");
+    }
+    say(text).await;
+    // A prévia com os botões sai já, mesmo para um post agendado mais tarde.
+    if let Err(e) = posts.request_approval_now(&post.id, now).await {
+        say(format!(
+            "⚠️ Não consegui mandar a prévia agora ({e}). Tento de novo antes do horário."
+        ))
+        .await;
+    }
+}
+
+/// Avisa no WhatsApp quando um post aprovado sai (ou falha).
+#[derive(Clone)]
+struct Tracker {
+    session: Arc<WhatsAppRustSession>,
+    posts: Arc<InstagramPosts>,
+    recent: Arc<Mutex<VecDeque<String>>>,
+    /// Posts já acompanhados, para não avisar duas vezes.
+    following: Arc<Mutex<std::collections::HashSet<String>>>,
+}
+
+impl Tracker {
+    async fn say(&self, chat: &str, text: &str) {
+        reply(&self.session, &self.recent, chat, text).await;
+    }
+
+    fn follow(&self, id: &str, chats: Vec<String>) {
+        let fresh = self
+            .following
+            .lock()
+            .is_ok_and(|mut f| f.insert(id.to_string()));
+        if !fresh {
+            return;
+        }
+        let tracker = self.clone();
+        let id = id.to_string();
+        tokio::spawn(async move {
+            let text = loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                let Ok(post) = tracker.posts.get(&id) else {
+                    break None;
+                };
+                let label = kind_label(post.kind);
+                match post.status {
+                    PostStatus::Published { permalink, .. } => {
+                        let link = permalink.map(|l| format!("\n{l}")).unwrap_or_default();
+                        break Some(format!("📢 {label} publicado!{link}"));
+                    }
+                    PostStatus::Failed { error } => {
+                        break Some(format!("⚠️ {label} não saiu: {error}"));
+                    }
+                    PostStatus::Cancelled => break None,
+                    // Parado muito depois do horário (sem aprovação, por exemplo): desiste.
+                    _ if unix_now() > post.scheduled_at + 3600 => break None,
+                    _ => {}
+                }
+            };
+            if let Some(text) = text {
+                for chat in &chats {
+                    tracker.say(chat, &text).await;
+                }
+            }
+            if let Ok(mut f) = tracker.following.lock() {
+                f.remove(&id);
+            }
+        });
     }
 }
 
@@ -401,6 +700,7 @@ mod tests {
             sender_name: Some("Nicole".into()),
             button_id: None,
             text: None,
+            media: None,
         };
         assert_eq!(
             approver(&config, &event(true, None)),
@@ -439,6 +739,7 @@ mod tests {
             sender_name: name.map(str::to_string),
             button_id: None,
             text: None,
+            media: None,
         };
         let g = "120363000@g.us";
         assert_eq!(
@@ -509,5 +810,68 @@ mod tests {
         );
         assert_eq!(kind_label(PostKind::Story), "Story");
         assert_eq!(canonical("5511912345678"), "551112345678");
+    }
+
+    #[test]
+    fn captions_become_commands_and_chat_is_ignored() {
+        let cmd = |c: &str, video| parse_media_command(c, video);
+        let ok = |kind, at, caption: &str, dropped| {
+            Some(Ok(MediaCommand {
+                kind,
+                at,
+                caption: caption.into(),
+                dropped_text: dropped,
+            }))
+        };
+        assert_eq!(cmd("story", false), ok(PostKind::Story, None, "", false));
+        assert_eq!(cmd(" Story ", true), ok(PostKind::Story, None, "", false));
+        assert_eq!(
+            cmd("story 18h", false),
+            ok(PostKind::Story, Some((18, 0)), "", false)
+        );
+        assert_eq!(
+            cmd("story às 9:05 bom dia", false),
+            ok(PostKind::Story, Some((9, 5)), "", true)
+        );
+        assert_eq!(
+            cmd("post Promo de hoje 🎉", false),
+            ok(PostKind::Image, None, "Promo de hoje 🎉", false)
+        );
+        assert_eq!(
+            cmd("post 18h30 Promo", true),
+            ok(PostKind::Reel, Some((18, 30)), "Promo", false)
+        );
+        assert_eq!(
+            cmd("/reel olha isso", true),
+            ok(PostKind::Reel, None, "olha isso", false)
+        );
+        assert!(matches!(cmd("reel", false), Some(Err(_))));
+        assert_eq!(cmd("olha que foto linda", false), None);
+        assert_eq!(cmd("", false), None);
+        assert_eq!(
+            cmd("post hoje tem", false),
+            ok(PostKind::Image, None, "hoje tem", false)
+        );
+        assert_eq!(parse_time("25h"), None);
+        assert_eq!(parse_time("12:60"), None);
+        assert_eq!(parse_time("7h"), Some((7, 0)));
+    }
+
+    #[test]
+    fn times_are_brasilia_and_roll_to_tomorrow() {
+        // 30/12/2026 15:00 em Brasília = 18:00 UTC.
+        let now = 1_798_653_600;
+        assert_eq!(local_time(now), "30/12 15:00");
+        assert_eq!(local_time(next_local(18, 0, now)), "30/12 18:00");
+        assert_eq!(local_time(next_local(9, 30, now)), "31/12 09:30");
+        assert_eq!(next_local(15, 0, now), now + 86_400);
+    }
+
+    #[test]
+    fn text_commands_only_when_the_whole_message_is_the_command() {
+        assert_eq!(text_command(" Fila "), Some(TextCommand::Queue));
+        assert_eq!(text_command("/ajuda"), Some(TextCommand::Help));
+        assert_eq!(text_command("tem fila hoje?"), None);
+        assert_eq!(queue_text(&[]), "📭 Nada na fila.");
     }
 }

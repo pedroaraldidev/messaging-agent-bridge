@@ -81,6 +81,15 @@ Cada mídia pode ser:
 
 O agendador roda dentro do bridge (a API do Instagram não agenda sozinha): olha a fila a cada 30 s e na hora em que entra um post para agora. Para publicar, cria o contêiner da mídia (os itens do carrossel primeiro), espera o Instagram processar (vídeo pode levar minutos) e publica. Se o bridge parar no meio de uma publicação, o post vira `failed` ao voltar, para não sair duplicado: confira no Instagram antes de tentar de novo. Os posts ficam em `instagram-posts.json`, na mesma pasta do arquivo do token (os 500 terminados mais recentes).
 
+**Aprovação pelo WhatsApp e comandos no grupo.** Com `instagram-approval.json` ao lado do token (`{"chat": "<id>@g.us", "leadMinutes": 5}`, ou `{"approvers": ["5554…"]}` para aprovar no privado), só sai post aprovado: `leadMinutes` antes do horário, o bridge manda a prévia com os botões Aprovar e Recusar. No grupo, o bot também atende comandos de qualquer participante (inclusive do dono, pelo celular):
+
+- Foto ou vídeo com a legenda começando por `story` (ou `story 18h`, `story às 9:30`): story agora ou no horário
+- `post <legenda>` ou `post 18h30 <legenda>`: foto no feed (vídeo vira reel). `reel <legenda>`: reel
+- O bot monta o post e manda a prévia na hora, com Aprovar e Recusar (mesmo se for agendado). Quando sai, responde com o link (ou com o erro)
+- Texto `fila`: o que está agendado. `ajuda`: os comandos
+
+Horários são de Brasília. Se o horário já passou hoje, fica para amanhã. Foto precisa ser JPEG (as do WhatsApp são). Legenda que não começa com um comando é ignorada, então a conversa normal do grupo não vira post. Carrossel ainda não sai pelo grupo, só pela API.
+
 O arquivo do token é JSON (`{"token","savedAt","userId"?}`) ou só o token em texto. O bridge o lê a cada chamada, então trocar o token vale na hora. O token nunca vai para o log nem para as mensagens de erro. Os dois tipos de token da Meta valem:
 
 - `IGAA…` (login do Instagram): chamadas em `graph.instagram.com`, conta de `/me`. Vence em 60 dias; o bridge o renova a cada 7 dias e grava o novo no mesmo arquivo.

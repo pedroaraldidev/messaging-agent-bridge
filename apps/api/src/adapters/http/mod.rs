@@ -233,6 +233,10 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
             }
             let posts = Arc::new(posts);
             if let Some(config) = approval {
+                // Fotos e vídeos do grupo de aprovação viram post com "story"/"post"/"reel".
+                if let Some(chat) = &config.chat {
+                    session.watch_media_in(chat);
+                }
                 tokio::spawn(approval::listen(
                     Arc::clone(&session),
                     Arc::clone(&posts),

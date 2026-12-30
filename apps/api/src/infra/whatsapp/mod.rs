@@ -3,6 +3,7 @@
 
 mod media;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -52,6 +53,9 @@ pub struct WhatsAppRustSession {
     incoming: broadcast::Sender<IncomingMessage>,
     /// Cliques e textos para a aprovação de posts (inclusive do próprio número).
     replies: broadcast::Sender<ReplyEvent>,
+    /// Conversas cujas fotos e vídeos também vão em `replies`, já baixados (o grupo de
+    /// aprovação, onde uma foto com "story" na legenda vira post).
+    media_chats: Arc<Mutex<HashSet<String>>>,
     /// Base de conhecimento local, quando o dono liga a opção. `None`: nada é gravado.
     knowledge: Option<Arc<KnowledgeStore>>,
     /// Nomes para a busca de contatos, em `contacts.json` ao lado da sessão.
@@ -87,6 +91,7 @@ impl WhatsAppRustSession {
             client: Arc::new(Mutex::new(None)),
             incoming,
             replies,
+            media_chats: Arc::default(),
             knowledge: None,
             contacts,
             sent,
@@ -111,6 +116,14 @@ impl WhatsAppRustSession {
     pub fn with_knowledge(mut self, dir: PathBuf) -> Self {
         self.knowledge = Some(Arc::new(KnowledgeStore::new(dir)));
         self
+    }
+
+    /// Passa a mandar em `replies` as fotos e os vídeos desta conversa (baixados), inclusive os
+    /// que o dono manda pelo celular.
+    pub fn watch_media_in(&self, chat: &str) {
+        if let Ok(mut chats) = self.media_chats.lock() {
+            chats.insert(chat.to_string());
+        }
     }
 
     /// Liga o registro do atendimento: o que o dono escrever pelo celular numa conversa com um
@@ -349,6 +362,7 @@ const STATUS_BROADCAST: &str = "status@broadcast";
 async fn forward(
     tx: &broadcast::Sender<IncomingMessage>,
     replies: &broadcast::Sender<ReplyEvent>,
+    media_chats: &Mutex<HashSet<String>>,
     sent: &SentLog,
     activity: &ActivityLog,
     ctx: &MessageContext,
@@ -385,12 +399,22 @@ async fn forward(
     {
         remember_live(store, ctx).await;
     }
+    // Foto ou vídeo numa conversa vigiada (o grupo de aprovação): baixa uma vez só, para a
+    // aprovação e, se for o caso, para o webhook. O que o próprio bridge mandou (as prévias)
+    // não volta.
+    let watched = media_chats.lock().is_ok_and(|chats| chats.contains(&chat))
+        && !(source.is_from_me && sent.contains(&ctx.info.id));
+    let command_media = if watched && has_photo_or_video(&ctx.message) {
+        media::media_of(ctx, media_dir).await
+    } else {
+        None
+    };
     // Cliques e textos vão para a aprovação de posts, inclusive os do próprio número (é assim
     // que o dono responde na conversa consigo mesmo). Nada disso vai ao webhook por aqui.
     if chat != STATUS_BROADCAST {
         let button_id = button_reply_id(&ctx.message);
         let text = text_of(&ctx.message);
-        if button_id.is_some() || text.is_some() {
+        if button_id.is_some() || text.is_some() || command_media.is_some() {
             if button_id.is_some() {
                 activity.record(ActivityKind::ButtonClick, Some(&chat), unix_now());
             }
@@ -406,6 +430,7 @@ async fn forward(
                 sender_name: Some(ctx.info.push_name.to_string()).filter(|n| !n.is_empty()),
                 button_id,
                 text,
+                media: command_media.clone(),
             });
         }
     }
@@ -432,7 +457,11 @@ async fn forward(
         tracing::info!(id = %ctx.info.id, "ignorada: status do WhatsApp");
         return;
     }
-    let Some(content) = content_of(ctx, media_dir).await else {
+    let content = match command_media {
+        Some(media) => Some(Content::Media(media)),
+        None => content_of(ctx, media_dir).await,
+    };
+    let Some(content) = content else {
         tracing::info!(
             id = %ctx.info.id,
             kinds = ?message_kinds(&ctx.message),
@@ -454,6 +483,11 @@ async fn forward(
         timestamp: ctx.info.timestamp.as_secs(),
         content,
     });
+}
+
+fn has_photo_or_video(message: &wa::Message) -> bool {
+    let message = base_message(message);
+    message.image_message.as_option().is_some() || message.video_message.as_option().is_some()
 }
 
 /// Conversa do dono consigo mesmo ("Você"): a conversa é o próprio remetente.
@@ -720,6 +754,7 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         let client_slot = Arc::clone(&self.client);
         let incoming = self.incoming.clone();
         let replies = self.replies.clone();
+        let media_chats = Arc::clone(&self.media_chats);
         let sent_live = Arc::clone(&self.sent);
         let activity_live = Arc::clone(&self.activity);
         let media_dir = self.media_dir.clone();
@@ -821,6 +856,7 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
             .on_message(move |ctx| {
                 let tx = incoming.clone();
                 let replies = replies.clone();
+                let media_chats = Arc::clone(&media_chats);
                 let sent = Arc::clone(&sent_live);
                 let activity = Arc::clone(&activity_live);
                 let media_dir = media_dir.clone();
@@ -831,6 +867,7 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
                     forward(
                         &tx,
                         &replies,
+                        &media_chats,
                         &sent,
                         &activity,
                         &ctx,

@@ -344,6 +344,42 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
         Ok(updated)
     }
 
+    /// Pede a aprovação já, sem esperar a antecedência configurada (o post foi pedido agora,
+    /// e quem pediu quer ver a prévia). Sem aprovação ligada, não faz nada. Se o envio falhar,
+    /// o agendador tenta de novo na hora de sempre.
+    pub async fn request_approval_now(&self, id: &str, now: i64) -> Result<(), PostError> {
+        let Some((port, _)) = &self.approval else {
+            return Ok(());
+        };
+        let post = {
+            let mut posts = self.lock();
+            let post = posts
+                .iter_mut()
+                .find(|p| p.id == id)
+                .ok_or(PostError::NotFound)?;
+            if post.status != PostStatus::Scheduled
+                || post.approval != Approval::Pending
+                || post.approval_requested_at.is_some()
+            {
+                return Ok(());
+            }
+            post.approval_requested_at = Some(now);
+            let post = post.clone();
+            self.persist(&mut posts)?;
+            post
+        };
+        if let Err(e) = port.request(&post).await {
+            tracing::warn!(id, "pedido de aprovação falhou: {e}");
+            let mut posts = self.lock();
+            if let Some(p) = posts.iter_mut().find(|p| p.id == id) {
+                p.approval_requested_at = None;
+            }
+            return Err(PostError::Remote(e.to_string()));
+        }
+        tracing::info!(id, "pedido de aprovação enviado");
+        Ok(())
+    }
+
     /// Manda o pedido de aprovação dos posts que vão sair em breve (uma vez por post). Uma falha
     /// no envio tenta de novo na próxima volta do agendador.
     pub async fn request_approvals(&self, now: i64) {
@@ -1393,5 +1429,21 @@ mod tests {
             posts.get(&post.id).unwrap().status,
             PostStatus::Published { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn approval_can_be_asked_right_away_and_only_once() {
+        let (_api, gate, posts) = with_approval();
+        let post = posts.create(new_post(Some(50_000)), 100).unwrap();
+        posts.request_approval_now(&post.id, 100).await.unwrap();
+        posts.request_approval_now(&post.id, 101).await.unwrap();
+        posts.request_approvals(49_900).await;
+        assert_eq!(*gate.asked.lock().unwrap(), vec![post.id.clone()]);
+
+        let other = posts.create(new_post(Some(50_000)), 100).unwrap();
+        gate.fail.store(true, Ordering::SeqCst);
+        assert!(posts.request_approval_now(&other.id, 100).await.is_err());
+        posts.request_approvals(49_900).await; // na hora de sempre, tenta de novo
+        assert_eq!(gate.asked.lock().unwrap().len(), 2);
     }
 }

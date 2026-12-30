@@ -41,6 +41,8 @@ pub struct ReplyEvent {
     pub sender_name: Option<String>,
     pub button_id: Option<String>,
     pub text: Option<String>,
+    /// Foto ou vídeo (já baixado), só nas conversas vigiadas (o grupo de aprovação).
+    pub media: Option<Media>,
 }
 
 /// Mensagem com botões de resposta rápida (experimental: o WhatsApp pode não mostrar os botões
