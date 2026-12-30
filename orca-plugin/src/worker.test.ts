@@ -135,7 +135,7 @@ test('ativa: cria o token, grava o arquivo restrito, sobe o bridge e liga a barr
   // A primeira atualização roda antes de o bridge subir.
   assert.equal((hostCalls[0] as { params: { text: string } }).params.text, 'WhatsApp: parado')
 
-  assert.equal(handlers.size, 23)
+  assert.equal(handlers.size, 26)
 
   // O timer da barra de status chama a atualização de novo; desativar para tudo.
   intervals[0].fn()
@@ -714,4 +714,109 @@ test('instagram: cada conta fala com as rotas dela; a principal, com as de sempr
     'GET http://127.0.0.1:8080/instagram/posts',
   ])
   await assert.rejects(handlers.get('instagram.posts')!({ account: '../x' }), /conta inválida/)
+})
+
+test('números de WhatsApp: adicionar, configurar, conversar, apagar base e remover', async () => {
+  useDeps(deps())
+  const { orca, handlers, logs } = fakeOrca()
+  await mkdir(dataDir(), { recursive: true })
+  await writeFile(settingsPath(), JSON.stringify({ routes: [{ webhookUrl: 'https://bot/principal', numbers: ['*'] }] }))
+  activate(orca)
+  await flush(logsOf(orca))
+  assert.equal(spawned.length, 1)
+  assert.equal(spawned[0].env.WHATSAPP_CONNECTIONS, undefined)
+
+  const urls: string[] = []
+  fetchImpl = async (url) => {
+    urls.push(url)
+    if (url.endsWith('/session')) {
+      return url.includes(':8080') ? Response.json({ state: 'connected', phone: '5511' }) : Response.json({ state: 'awaiting_pairing' })
+    }
+    if (url.endsWith('/pairing')) return new Response('<svg>qr</svg>')
+    return Response.json([])
+  }
+
+  await assert.rejects(handlers.get('whatsapp.addConnection')!({ name: ' ' }), /nome/)
+  const added = (await handlers.get('whatsapp.addConnection')!({ name: 'Loja' })) as { id: string; connections: Record<string, unknown>[] }
+  assert.equal(added.id, 'loja')
+  assert.deepEqual(
+    added.connections.map((c) => [c.id, c.session, c.running]),
+    [
+      ['principal', 'connected', true],
+      ['loja', 'awaiting_pairing', true],
+    ],
+  )
+  // Backup do settings antes da mudança, com as rotas de antes.
+  const backup = JSON.parse(await readFile(`${settingsPath()}.bak`, 'utf8'))
+  assert.equal(backup.whatsappConnections, undefined)
+  assert.equal(backup.routes[0].webhookUrl, 'https://bot/principal')
+
+  const main = spawned.filter((c) => c.env.CONNECTION_ID === undefined).at(-1)!
+  assert.deepEqual(JSON.parse(main.env.WHATSAPP_CONNECTIONS), [{ id: 'loja', name: 'Loja', bind: '127.0.0.1:8081' }])
+  assert.equal(main.env.WHATSAPP_SESSION_DB, path.join(dataDir(), 'whatsapp-session.db'))
+  const loja = spawned.filter((c) => c.env.CONNECTION_ID === 'loja').at(-1)!
+  const lojaDir = path.join(dataDir(), 'whatsapp', 'loja')
+  assert.equal(loja.env.WHATSAPP_SESSION_DB, path.join(lojaDir, 'whatsapp-session.db'))
+  assert.equal(loja.env.HTTP_BIND, '127.0.0.1:8081')
+  assert.equal(loja.env.WEBHOOK_ROUTES, undefined)
+  assert.ok((await stat(lojaDir)).isDirectory())
+  assert.ok(logs.some((l) => l.includes('iniciando o número loja com 0 rota(s)')))
+
+  // Status e QR do número novo.
+  const view = (await handlers.get('bridge.status')!({ connection: 'loja' })) as Record<string, unknown>
+  assert.deepEqual(view.connection, { id: 'loja', name: 'Loja', main: false })
+  assert.equal(view.qrSvg, '<svg>qr</svg>')
+  assert.equal(view.running, true)
+  assert.equal((view.settings as { instagram: boolean }).instagram, false)
+  await assert.rejects(handlers.get('bridge.status')!({ connection: 'nada' }).then((v) => {
+    throw new Error((v as { error: string }).error)
+  }), /desconhecida: nada/)
+
+  // Configurar o número novo não mexe no principal; Instagram não liga nele.
+  await handlers.get('bridge.saveSettings')!({ connection: 'loja', routes: 'https://bot/loja | *', knowledgeBase: true, instagram: true })
+  const saved = JSON.parse(await readFile(settingsPath(), 'utf8'))
+  assert.equal(saved.routes[0].webhookUrl, 'https://bot/principal')
+  assert.equal(saved.channels.instagram.enabled, false)
+  assert.equal(saved.whatsappConnections[0].routes[0].webhookUrl, 'https://bot/loja')
+  const lojaNow = spawned.filter((c) => c.env.CONNECTION_ID === 'loja').at(-1)!
+  assert.equal(lojaNow.env.KNOWLEDGE_DIR, path.join(lojaDir, 'knowledge'))
+  assert.equal(lojaNow.env.CONNECTION_NAME, 'Loja')
+
+  // Pedidos do painel vão direto ao processo do número.
+  urls.length = 0
+  await handlers.get('chat.list')!({ connection: 'loja' })
+  await handlers.get('chat.send')!({ connection: 'loja', chat: '1@s.whatsapp.net', text: 'oi' })
+  await handlers.get('chat.list')!()
+  await handlers.get('whatsapp.groups')!({ connection: 'loja' })
+  await handlers.get('bridge.activity')!({ connection: 'loja', days: 1 })
+  assert.deepEqual(
+    urls.map((u) => new URL(u).port + new URL(u).pathname),
+    ['8081/conversations', '8081/messages', '8080/conversations', '8081/groups', '8081/activity'],
+  )
+
+  // Base de conhecimento separada.
+  await mkdir(path.join(lojaDir, 'knowledge'), { recursive: true })
+  await writeFile(path.join(lojaDir, 'knowledge', 'a.jsonl'), '{}')
+  assert.equal(((await handlers.get('bridge.status')!({ connection: 'loja' })) as { knowledgeChats: number }).knowledgeChats, 1)
+  assert.equal(((await handlers.get('bridge.status')!()) as { knowledgeChats: number }).knowledgeChats, 0)
+  await assert.rejects(handlers.get('bridge.deleteKnowledge')!({ connection: 'loja' }), /desligue/)
+  await handlers.get('bridge.saveSettings')!({ connection: 'loja', routes: '', knowledgeBase: false })
+  await handlers.get('bridge.deleteKnowledge')!({ connection: 'loja' })
+  assert.ok(logs.some((l) => l === 'base de conhecimento do número loja apagada'))
+
+  // O log do processo do número sai com o id dele na frente.
+  const exited = spawned.filter((c) => c.env.CONNECTION_ID === 'loja').at(-1)!
+  exited.exit?.(1)
+  assert.ok(logs.some((l) => l.startsWith('[loja] ')))
+
+  // Parar para todos; remover tira o processo, mas deixa os arquivos.
+  await handlers.get('bridge.stop')!({ connection: 'loja' })
+  assert.ok(spawned.filter((c) => c !== exited).every((c) => c.killed))
+  await assert.rejects(handlers.get('whatsapp.removeConnection')!({}), /principal não pode/)
+  const after = (await handlers.get('whatsapp.removeConnection')!({ connection: 'loja' })) as { id: string }[]
+  assert.deepEqual(after.map((c) => c.id), ['principal'])
+  assert.deepEqual(JSON.parse(await readFile(settingsPath(), 'utf8')).whatsappConnections, [])
+  assert.ok((await stat(path.join(lojaDir, 'whatsapp-session.db')).catch(() => null)) === null)
+  assert.ok((await stat(lojaDir)).isDirectory())
+  assert.ok(spawned.filter((c) => c.env.CONNECTION_ID === 'loja' && c !== exited).every((c) => c.killed))
 })

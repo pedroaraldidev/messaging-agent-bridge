@@ -2,13 +2,18 @@
 // status, configuração, token do webhook e QR de pareamento.
 import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
 import path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   bridgeEnv,
+  connectionDirFor,
+  connectionSettings,
   DEFAULT_SETTINGS,
+  MAIN_CONNECTION,
+  newConnection,
+  withConnectionFields,
   dataDirFor,
   formatRoutes,
   activityDays,
@@ -47,7 +52,19 @@ const PROBE_TIMEOUT_MS = 2_000
 /** Chamadas do painel à API do bridge (posts do Instagram). */
 const API_TIMEOUT_MS = 15_000
 
-type Context = { orca: OrcaWorkerApi; dataDir: string; supervisor: Supervisor }
+/** `supervisor` roda o número principal; `extras`, um processo por número a mais. */
+type Context = { orca: OrcaWorkerApi; dataDir: string; supervisor: Supervisor; extras: Map<string, Supervisor> }
+
+/** Para qual número de WhatsApp vai um pedido do painel (`connection`; sem ele, o principal). */
+type Target = {
+  id: string
+  name: string
+  main: boolean
+  /** Configuração deste número no formato de `Settings`. */
+  settings: Settings
+  /** Pasta de dados deste número. */
+  dir: string
+}
 
 /** O que o worker usa do sistema. Os testes trocam por versões falsas. */
 export type Deps = {
@@ -89,44 +106,50 @@ export default function activate(orca: OrcaWorkerApi): void {
   const log = (line: string) => orca.log(line)
   const dataDir = dataDirFor(deps.platform, deps.env, deps.homedir())
   const supervisor = new Supervisor((command, args, env) => deps.spawn(command, args, env, log), log)
-  context = { orca, dataDir, supervisor }
+  context = { orca, dataDir, supervisor, extras: new Map() }
 
-  orca.panels.handle('bridge.status', (async () => statusView()) as never)
+  orca.panels.handle('bridge.status', (async (input: unknown) => statusView(input)) as never)
   orca.panels.handle('bridge.saveSettings', (async (input: unknown) => saveSettings(input)) as never)
   orca.panels.handle('bridge.saveWebhookToken', (async (input: unknown) => saveWebhookToken(input)) as never)
   orca.panels.handle('bridge.start', (async () => {
     await startBridge()
     return statusView()
   }) as never)
-  orca.panels.handle('bridge.deleteKnowledge', (async () => deleteKnowledge()) as never)
+  orca.panels.handle('bridge.deleteKnowledge', (async (input: unknown) => deleteKnowledge(input)) as never)
+  // Números de WhatsApp: cada um é uma conexão (processo, sessão, rotas e base próprios).
+  orca.panels.handle('whatsapp.connections', (async () => connectionsView()) as never)
+  orca.panels.handle('whatsapp.addConnection', (async (input: unknown) => addConnection(input)) as never)
+  orca.panels.handle('whatsapp.removeConnection', (async (input: unknown) => removeConnection(input)) as never)
   orca.panels.handle('instagram.saveToken', (async (input: unknown) => saveInstagramToken(input)) as never)
   orca.panels.handle('instagram.accounts', (async () => accountsView()) as never)
   orca.panels.handle('instagram.saveAccount', (async (input: unknown) => saveAccount(input)) as never)
   orca.panels.handle('instagram.deleteAccount', (async (input: unknown) => deleteAccount(input)) as never)
-  orca.panels.handle('whatsapp.groups', (async () => bridgeRequest('GET', '/groups')) as never)
+  orca.panels.handle('whatsapp.groups', (async (input: unknown) => bridgeRequest('GET', '/groups', undefined, input)) as never)
   orca.panels.handle('instagram.posts', (async (input: unknown) => bridgeRequest('GET', `${accountRoute(input)}/posts`)) as never)
   orca.panels.handle('instagram.account', (async (input: unknown) => bridgeRequest('GET', `${accountRoute(input)}/account`)) as never)
   orca.panels.handle('bridge.activity', (async (input: unknown) =>
-    bridgeRequest('GET', `/activity?since=${Math.floor(deps.now() / 1000) - activityDays(input) * 86_400}`)) as never)
+    bridgeRequest('GET', `/activity?since=${Math.floor(deps.now() / 1000) - activityDays(input) * 86_400}`, undefined, input)) as never)
   orca.panels.handle('instagram.cancel', (async (input: unknown) =>
     bridgeRequest('DELETE', `${accountRoute(input)}/posts/${postId(input)}`)) as never)
   orca.panels.handle('instagram.publishNow', (async (input: unknown) =>
     bridgeRequest('POST', `${accountRoute(input)}/posts/${postId(input)}/publish`)) as never)
   // Atendimentos: conversas com os bots, a conversa inteira e as ações do painel.
-  orca.panels.handle('chat.list', (async () => bridgeRequest('GET', '/conversations')) as never)
-  orca.panels.handle('chat.messages', (async (input: unknown) => bridgeRequest('GET', messagesRoute(input))) as never)
+  orca.panels.handle('chat.list', (async (input: unknown) => bridgeRequest('GET', '/conversations', undefined, input)) as never)
+  orca.panels.handle('chat.messages', (async (input: unknown) =>
+    bridgeRequest('GET', messagesRoute(input), undefined, input)) as never)
   orca.panels.handle('chat.pause', (async (input: unknown) =>
-    bridgeRequest('POST', '/conversations/pause', { chat: chatOf(input) })) as never)
+    bridgeRequest('POST', '/conversations/pause', { chat: chatOf(input) }, input)) as never)
   orca.panels.handle('chat.resume', (async (input: unknown) =>
-    bridgeRequest('POST', '/conversations/resume', { chat: chatOf(input) })) as never)
+    bridgeRequest('POST', '/conversations/resume', { chat: chatOf(input) }, input)) as never)
   orca.panels.handle('chat.redeliver', (async (input: unknown) =>
-    bridgeRequest('POST', '/conversations/redeliver', redeliverOf(input))) as never)
-  orca.panels.handle('chat.send', (async (input: unknown) => bridgeRequest('POST', '/messages', replyOf(input))) as never)
+    bridgeRequest('POST', '/conversations/redeliver', redeliverOf(input), input)) as never)
+  orca.panels.handle('chat.send', (async (input: unknown) =>
+    bridgeRequest('POST', '/messages', replyOf(input), input)) as never)
   orca.panels.handle('chat.read', (async (input: unknown) =>
-    bridgeRequest('POST', '/messages/read', { chat: chatOf(input) })) as never)
-  orca.panels.handle('bridge.stop', (async () => {
-    current().supervisor.stop()
-    return statusView()
+    bridgeRequest('POST', '/messages/read', { chat: chatOf(input) }, input)) as never)
+  orca.panels.handle('bridge.stop', (async (input: unknown) => {
+    stopAll()
+    return statusView(input)
   }) as never)
 
   void startBridge().catch((err: unknown) => log(`o bridge não iniciou: ${message(err)}`))
@@ -141,7 +164,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 export async function deactivate(): Promise<void> {
   if (statusTimer !== null) deps.clearInterval(statusTimer)
   statusTimer = null
-  context?.supervisor.stop()
+  if (context !== null) stopAll()
   context = null
 }
 
@@ -171,6 +194,41 @@ function settingsFile(): string {
   return path.join(current().dataDir, 'settings.json')
 }
 
+/** Para todos os números. */
+function stopAll(): void {
+  const { supervisor, extras } = current()
+  supervisor.stop()
+  for (const extra of extras.values()) extra.stop()
+}
+
+/** O número de WhatsApp de um pedido do painel. Sem `connection`, o principal. */
+function targetOf(settings: Settings, input: unknown): Target {
+  const id = stringOf(objectOf(input).connection) ?? MAIN_CONNECTION
+  if (id === MAIN_CONNECTION) {
+    return { id, name: '', main: true, settings, dir: current().dataDir }
+  }
+  const connection = settings.whatsappConnections.find((c) => c.id === id)
+  if (connection === undefined) throw new Error(`conexão de WhatsApp desconhecida: ${id}`)
+  return {
+    id,
+    name: connection.name,
+    main: false,
+    settings: connectionSettings(settings, connection),
+    dir: connectionDirFor(current().dataDir, id),
+  }
+}
+
+/**
+ * Grava settings.json, guardando antes o arquivo anterior em settings.json.bak (o último estado
+ * antes desta mudança).
+ */
+async function writeSettings(next: Settings): Promise<void> {
+  await mkdir(current().dataDir, { recursive: true })
+  const file = settingsFile()
+  if (await exists(file)) await copyFile(file, `${file}.bak`)
+  await writeFile(file, `${JSON.stringify({ ...DEFAULT_SETTINGS, ...next }, null, 2)}\n`)
+}
+
 /** Liga o bridge com a configuração salva. Roda mesmo sem webhook, para dar para parear o telefone. */
 async function startBridge(): Promise<void> {
   const { orca, dataDir, supervisor } = current()
@@ -186,6 +244,7 @@ async function startBridge(): Promise<void> {
     orca.log(`não foi possível gravar o arquivo do token: ${message(err)}`),
   )
   const webhookToken = await orca.secrets.get(WEBHOOK_TOKEN_KEY)
+  const extras = settings.whatsappConnections
   const env = {
     ...baseEnv(),
     ...bridgeEnv(settings, {
@@ -194,17 +253,102 @@ async function startBridge(): Promise<void> {
       sessionDb: path.join(dataDir, 'whatsapp-session.db'),
       knowledgeDir: knowledgeDirFor(dataDir),
       instagramTokenFile: instagramTokenFileFor(dataDir),
+      peers: extras.map((c) => ({ id: c.id, name: c.name, bind: `127.0.0.1:${c.port}` })),
     }),
   }
   supervisor.start(settings.binary, [], env)
+  await startExtras(settings, apiToken, webhookToken)
+}
+
+/** Um processo por número além do principal; para os que saíram da configuração. */
+async function startExtras(settings: Settings, apiToken: string, webhookToken: string | null): Promise<void> {
+  const { orca, dataDir, extras } = current()
+  for (const [id, extra] of extras) {
+    if (!settings.whatsappConnections.some((c) => c.id === id)) {
+      extra.stop()
+      extras.delete(id)
+    }
+  }
+  for (const connection of settings.whatsappConnections) {
+    const dir = connectionDirFor(dataDir, connection.id)
+    await mkdir(dir, { recursive: true })
+    const env = {
+      ...baseEnv(),
+      ...bridgeEnv(connectionSettings(settings, connection), {
+        apiToken,
+        webhookToken,
+        sessionDb: path.join(dir, 'whatsapp-session.db'),
+        knowledgeDir: knowledgeDirFor(dir),
+        connection: { id: connection.id, name: connection.name },
+      }),
+    }
+    let extra = extras.get(connection.id)
+    if (extra === undefined) {
+      const prefix = `[${connection.id}] `
+      const log = (line: string) => orca.log(prefix + line)
+      extra = new Supervisor((command, args, env) => deps.spawn(command, args, env, log), log)
+      extras.set(connection.id, extra)
+    }
+    orca.log(`iniciando o número ${connection.id} com ${connection.routes.length} rota(s) de bot`)
+    extra.start(settings.binary, [], env)
+  }
+}
+
+/** Os números de WhatsApp para o painel: o principal e os outros, com o estado de cada um. */
+async function connectionsView(): Promise<unknown> {
+  const { orca, supervisor, extras } = current()
+  const settings = normalizeSettings(await readSettings(settingsFile()))
+  const apiToken = await orca.secrets.get(API_TOKEN_KEY)
+  const probe = async (bind: string) => (apiToken === null ? NO_SESSION : await probeSession(bind, apiToken))
+  const main = await probe(settings.bind)
+  const list = [
+    { id: MAIN_CONNECTION, name: '', main: true, running: supervisor.running(), session: main.state, phone: main.phone },
+  ]
+  for (const connection of settings.whatsappConnections) {
+    const info = await probe(`127.0.0.1:${connection.port}`)
+    list.push({
+      id: connection.id,
+      name: connection.name,
+      main: false,
+      running: extras.get(connection.id)?.running() ?? false,
+      session: info.state,
+      phone: info.phone,
+    })
+  }
+  return list
+}
+
+/** Cria um número novo (sem sessão: o painel mostra o QR para parear) e liga o processo dele. */
+async function addConnection(input: unknown): Promise<unknown> {
+  const settings = normalizeSettings(await readSettings(settingsFile()))
+  const connection = newConnection(settings, stringOf(objectOf(input).name) ?? '')
+  await writeSettings({ ...settings, whatsappConnections: [...settings.whatsappConnections, connection] })
+  current().orca.log(`número de WhatsApp adicionado: ${connection.id}`)
+  await startBridge()
+  return { id: connection.id, connections: await connectionsView() }
+}
+
+/**
+ * Tira um número (nunca o principal): para o processo e sai da configuração. A pasta dele (sessão,
+ * base e atendimentos) fica no disco.
+ */
+async function removeConnection(input: unknown): Promise<unknown> {
+  const settings = normalizeSettings(await readSettings(settingsFile()))
+  const target = targetOf(settings, input)
+  if (target.main) throw new Error('o número principal não pode ser removido')
+  await writeSettings({ ...settings, whatsappConnections: settings.whatsappConnections.filter((c) => c.id !== target.id) })
+  current().orca.log(`número de WhatsApp removido: ${target.id} (os arquivos ficam em ${target.dir})`)
+  await startBridge()
+  return connectionsView()
 }
 
 async function saveSettings(input: unknown): Promise<unknown> {
   const body = objectOf(input)
-  const existing = normalizeSettings(await readSettings(settingsFile()))
+  const all = normalizeSettings(await readSettings(settingsFile()))
+  const target = targetOf(all, input)
+  const existing = target.settings
   // Valida as rotas do painel antes de gravar: um erro chega à tela sem tocar no arquivo.
-  const next: Settings = {
-    ...existing,
+  let next = withConnectionFields(all, target.id, {
     routes: parseRoutesInput(stringOf(body.routes) ?? ''),
     // Campos ausentes no painel mantêm o valor salvo.
     sendIntervalSecs: seconds(body.sendIntervalSecs, 'sendIntervalSecs', existing.sendIntervalSecs),
@@ -212,16 +356,15 @@ async function saveSettings(input: unknown): Promise<unknown> {
     knowledgeBase: typeof body.knowledgeBase === 'boolean' ? body.knowledgeBase : existing.knowledgeBase,
     markReadOnReply: typeof body.markReadOnReply === 'boolean' ? body.markReadOnReply : existing.markReadOnReply,
     conversationLog: typeof body.conversationLog === 'boolean' ? body.conversationLog : existing.conversationLog,
-    channels:
-      typeof body.instagram === 'boolean'
-        ? { ...existing.channels, instagram: { enabled: body.instagram } }
-        : existing.channels,
+  })
+  // O Instagram só roda no número principal.
+  if (target.main && typeof body.instagram === 'boolean') {
+    next = { ...next, channels: { ...next.channels, instagram: { enabled: body.instagram } } }
   }
 
-  await mkdir(current().dataDir, { recursive: true })
-  await writeFile(settingsFile(), `${JSON.stringify({ ...DEFAULT_SETTINGS, ...next }, null, 2)}\n`)
+  await writeSettings(next)
   await startBridge()
-  return statusView()
+  return statusView(input)
 }
 
 async function saveWebhookToken(input: unknown): Promise<unknown> {
@@ -237,16 +380,18 @@ async function saveWebhookToken(input: unknown): Promise<unknown> {
 }
 
 /** Estado para o painel. Nunca devolve tokens. */
-async function statusView(): Promise<unknown> {
-  const { orca, supervisor } = current()
+async function statusView(input?: unknown): Promise<unknown> {
+  const { orca, supervisor, extras } = current()
   const hasWebhookToken = (await orca.secrets.get(WEBHOOK_TOKEN_KEY)) !== null
 
-  let settings: Settings
+  let target: Target
   try {
-    settings = normalizeSettings(await readSettings(settingsFile()))
+    target = targetOf(normalizeSettings(await readSettings(settingsFile())), input)
   } catch (err) {
     return { running: supervisor.running(), hasWebhookToken, error: message(err), session: null, qrSvg: null }
   }
+  const settings = target.settings
+  const running = target.main ? supervisor.running() : (extras.get(target.id)?.running() ?? false)
 
   const apiToken = await orca.secrets.get(API_TOKEN_KEY)
   const probe = apiToken === null ? NO_SESSION : await probeSession(settings.bind, apiToken)
@@ -254,7 +399,8 @@ async function statusView(): Promise<unknown> {
   const qrSvg = session === 'awaiting_pairing' && apiToken !== null ? await fetchQr(settings.bind, apiToken) : null
 
   return {
-    running: supervisor.running(),
+    connection: { id: target.id, name: target.name, main: target.main },
+    running,
     hasWebhookToken,
     settings: {
       routes: formatRoutes(settings.routes),
@@ -268,7 +414,7 @@ async function statusView(): Promise<unknown> {
     hasInstagramToken: await exists(instagramTokenFileFor(current().dataDir)),
     instagramUserId: parseTokenFile(await readFile(instagramTokenFileFor(current().dataDir), 'utf8').catch(() => ''))?.userId ?? null,
     channels: session === null || apiToken === null ? null : await fetchChannels(settings.bind, apiToken),
-    knowledgeChats: await knowledgeChats(),
+    knowledgeChats: await knowledgeChats(target.dir),
     session,
     phone: probe.phone,
     qrSvg,
@@ -392,9 +538,10 @@ async function writePrivate(file: string, content: string): Promise<void> {
 }
 
 /** Chama a API local do bridge pelo painel. Erro da API vira um `Error` com a mensagem dela. */
-async function bridgeRequest(method: string, route: string, body?: unknown): Promise<unknown> {
+async function bridgeRequest(method: string, route: string, body?: unknown, input?: unknown): Promise<unknown> {
   const { orca } = current()
-  const settings = normalizeSettings(await readSettings(settingsFile()))
+  // Vai direto ao processo do número pedido (sem passar pelo principal).
+  const settings = targetOf(normalizeSettings(await readSettings(settingsFile())), input).settings
   const apiToken = await orca.secrets.get(API_TOKEN_KEY)
   if (apiToken === null) throw new Error('o bridge ainda não iniciou')
   const headers: Record<string, string> = { Authorization: `Bearer ${apiToken}` }
@@ -440,9 +587,9 @@ async function exists(file: string): Promise<boolean> {
 }
 
 /** Quantas conversas a base de conhecimento tem gravadas (0 se ela não existe). */
-async function knowledgeChats(): Promise<number> {
+async function knowledgeChats(dir: string): Promise<number> {
   try {
-    const files = await readdir(knowledgeDirFor(current().dataDir))
+    const files = await readdir(knowledgeDirFor(dir))
     return files.filter((name) => name.endsWith('.jsonl')).length
   } catch {
     return 0
@@ -450,15 +597,15 @@ async function knowledgeChats(): Promise<number> {
 }
 
 /** Apaga a base de conhecimento. Só com a opção desligada, para o bridge não estar gravando nela. */
-async function deleteKnowledge(): Promise<unknown> {
-  const { orca, dataDir } = current()
-  const settings = normalizeSettings(await readSettings(settingsFile()))
-  if (settings.knowledgeBase) {
+async function deleteKnowledge(input?: unknown): Promise<unknown> {
+  const { orca } = current()
+  const target = targetOf(normalizeSettings(await readSettings(settingsFile())), input)
+  if (target.settings.knowledgeBase) {
     throw new Error('desligue a base de conhecimento antes de apagá-la')
   }
-  await rm(knowledgeDirFor(dataDir), { recursive: true, force: true })
-  orca.log('base de conhecimento apagada')
-  return statusView()
+  await rm(knowledgeDirFor(target.dir), { recursive: true, force: true })
+  orca.log(target.main ? 'base de conhecimento apagada' : `base de conhecimento do número ${target.id} apagada`)
+  return statusView(input)
 }
 
 /** Estado da sessão segundo a API do bridge, ou `null` se ela não responde. */

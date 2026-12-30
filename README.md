@@ -22,10 +22,23 @@ Escuta em `127.0.0.1:8080` por padrão. Exige `Authorization: Bearer <API_TOKEN>
 - `GET /health`: `ok`
 - `GET /channels`: canais ligados e o estado de cada um: `[{"id":"whatsapp","kind","state","features":["messages"]}, {"id":"instagram","state","features":["publish"],"account":"@usuario"}]`. `state` é `connected`, `disconnected`, `awaiting_pairing` ou `not_configured` (com o motivo em `detail`)
 
+### Vários números de WhatsApp (conexões)
+
+Cada número de WhatsApp é uma conexão, com processo, sessão, rotas de bot, configurações, base de conhecimento e atendimentos próprios. A de sempre se chama `principal`; as outras são criadas no painel (Conexões › + Nova conexão › WhatsApp).
+
+- A API de todos os números fica em `127.0.0.1:8080`, com o mesmo token. Para falar com outro número, informe a conexão de um destes jeitos: parâmetro `?connection=loja`, cabeçalho `X-Connection: loja` ou campo `"connection": "loja"` no corpo JSON. Vale para todas as rotas do WhatsApp (`/session`, `/messages`, `/messages/image`, `/messages/video`, `/messages/buttons`, `/messages/read`, `/messages/edit`, `/messages/delete`, `/contacts`, `/groups`, `/pairing`, `/activity`, `/conversations...`)
+- **Sem `connection`, o pedido vai ao número principal**, como antes: quem já usa a API não precisa mudar nada
+- Conexão desconhecida: 404 com a lista em `GET /connections`. Conexão parada: 502
+- `GET /connections`: `[{"id":"principal","name":"","state":"connected","phone":"55...","main":true}, {"id":"loja","name":"Loja","state":"awaiting_pairing","main":false}]`. `state` é `connected`, `awaiting_pairing`, `disconnected` ou `offline` (o processo do número não respondeu)
+- O webhook diz de qual número veio cada mensagem: `"connection"` e `"connectionName"` no corpo (e em cada item de `messages`). Para responder pelo mesmo número, mande o mesmo `connection` no `POST /messages`. Enquanto o principal é o único número, o corpo dele fica como sempre, sem esses campos
+- O Instagram roda só no número principal
+
+Por dentro: o principal escuta em `127.0.0.1:8080` e repassa os pedidos com `connection` ao processo do outro número (`127.0.0.1:8081`, `8082`...). Cada número guarda tudo em `<pasta de dados>/whatsapp/<id>/` (sessão, `knowledge/`, `conversations.jsonl`, `activity.jsonl`, contatos e mídia); o principal continua na pasta de dados, como sempre.
+
 ### WhatsApp
 
-- `GET /session`: `connected`, `awaiting_pairing` ou `disconnected`
-- `GET /messages?limit=N`: mensagens recentes recebidas (texto ou mídia)
+- `GET /session`: `{"state","connection","connectionName","phone"}`, com `state` igual a `connected`, `awaiting_pairing` ou `disconnected`
+- `GET /messages?limit=N`: mensagens recentes recebidas (texto ou mídia), cada uma com a `connection` que a recebeu
 - `POST /messages` com `{"chat": "...", "text": "..."}`: envia texto. `chat` é o JID (`5511999999999@s.whatsapp.net`) ou o `chatId` recebido. Envios a números diferentes respeitam a pausa de `SEND_INTERVAL_SECS`: a requisição fica esperando a vez. Responde `{"status":"sent","id":"..."}`, com o id da mensagem enviada (para editar ou apagar depois)
 
 - `POST /messages/image` com `{"chat": "...", "path": "C:\\caminho\\foto.png", "caption": "opcional"}`: envia uma imagem PNG ou JPEG desta máquina, de até 16 MB. O tipo é conferido pelo conteúdo, não pela extensão. Segue a mesma pausa entre envios do texto. Erros de arquivo respondem 400 antes de entrar na fila. Responde `{"status":"sent","id":"..."}`, como o texto
@@ -90,7 +103,9 @@ Cada mídia pode ser:
 - **O caminho completo de um arquivo nesta máquina** (ex.: `C:\\artes\\post.jpg`), sem configurar nada. O bridge confere na hora de agendar se o arquivo existe e se a foto é JPEG (400 se não), e precisa que o arquivo continue lá até publicar:
   - **Vídeo** vai direto para os servidores da Meta (upload "resumable"), sem URL pública.
   - **Foto** precisa de URL, então o bridge a serve num link aleatório de um servidor interno (só em `127.0.0.1`, que só responde aos arquivos daquela publicação) e abre um túnel público até ele, sem cadastro: primeiro o `cloudflared`, se estiver instalado; depois o pinggy, pelo `ssh` que já vem no sistema. Antes de mandar o link ao Instagram, o bridge confere que ele abre e entrega o arquivo inteiro; se nenhum túnel funcionar, o post vira `failed` com o motivo. O túnel fecha assim que a publicação termina. O link do pinggy gratuito leva o IP público da máquina no nome; só o Instagram o vê.
-  - `INSTAGRAM_MEDIA_TUNNELS` escolhe os túneis e a ordem (padrão `cloudflared,pinggy`); `off` desliga e aí só valem URLs.
+  - `CONNECTION_ID` (padrão `principal`) e `CONNECTION_NAME`: qual número este processo atende. Letras minúsculas, dígitos e `-`
+- `WHATSAPP_CONNECTIONS`: (só no principal) os outros números, para repassar os pedidos com `connection`: `[{"id":"loja","name":"Loja","bind":"127.0.0.1:8081"}]`. O plugin do Orca preenche sozinho
+- `INSTAGRAM_MEDIA_TUNNELS` escolhe os túneis e a ordem (padrão `cloudflared,pinggy`); `off` desliga e aí só valem URLs.
 
 O agendador roda dentro do bridge (a API do Instagram não agenda sozinha): olha a fila a cada 30 s e na hora em que entra um post para agora. Para publicar, cria o contêiner da mídia (os itens do carrossel primeiro), espera o Instagram processar (vídeo pode levar minutos) e publica. Se o bridge parar no meio de uma publicação, o post vira `failed` ao voltar, para não sair duplicado: confira no Instagram antes de tentar de novo. Os posts ficam em `instagram-posts.json`, na mesma pasta do arquivo do token (os 500 terminados mais recentes).
 

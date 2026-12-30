@@ -10,6 +10,8 @@ use crate::infra::instagram::media_host::Tunnel;
 const DEFAULT_SESSION_DB: &str = "data/whatsapp-session.db";
 /// Só localhost por padrão: quem alcança a API pode mandar mensagens pelo número.
 const DEFAULT_HTTP_BIND: &str = "127.0.0.1:8080";
+/// Conexão de WhatsApp de sempre: a que atende sem `connection` no pedido.
+pub const DEFAULT_CONNECTION: &str = "principal";
 /// Padrão do intervalo entre envios a números diferentes: 20 s mais até 20 s aleatórios.
 pub const DEFAULT_SEND_INTERVAL_SECS: u64 = 20;
 pub const DEFAULT_SEND_JITTER_SECS: u64 = 20;
@@ -57,6 +59,52 @@ pub struct Config {
     /// Túneis para entregar fotos locais ao Instagram (`INSTAGRAM_MEDIA_TUNNELS`, padrão
     /// `cloudflared,pinggy`; `off` desliga e aí só valem URLs `https://`).
     pub instagram_media_tunnels: Vec<Tunnel>,
+    /// Esta conexão de WhatsApp (`CONNECTION_ID`, padrão `principal`) e o nome dela no painel
+    /// (`CONNECTION_NAME`).
+    pub connection_id: String,
+    pub connection_name: String,
+    /// As outras conexões de WhatsApp, cada uma num processo do bridge (`WHATSAPP_CONNECTIONS`, lista
+    /// JSON de `{"id", "name", "bind"}`). Pedidos com `connection` são repassados a elas.
+    pub peers: Vec<Peer>,
+}
+
+/// Outra conexão de WhatsApp: outro processo do bridge, em outro endereço local.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct Peer {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub bind: String,
+}
+
+/// `WHATSAPP_CONNECTIONS`: só endereços locais (127.0.0.1) e ids válidos.
+pub fn parse_peers(json: &str) -> Result<Vec<Peer>, AppError> {
+    let peers: Vec<Peer> = serde_json::from_str(json)
+        .map_err(|e| AppError::Config(format!("WHATSAPP_CONNECTIONS inválido: {e}")))?;
+    for peer in &peers {
+        if !valid_connection_id(&peer.id) {
+            return Err(AppError::Config(format!(
+                "conexão com id inválido: {}",
+                peer.id
+            )));
+        }
+        if !peer.bind.starts_with("127.0.0.1:") {
+            return Err(AppError::Config(format!(
+                "a conexão {} precisa estar em 127.0.0.1",
+                peer.id
+            )));
+        }
+    }
+    Ok(peers)
+}
+
+/// Letras minúsculas, números e `-`, até 40.
+pub fn valid_connection_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 40
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Um bot e quem ele atende. `anyone` vem de `"*"` na lista de números.
@@ -114,6 +162,16 @@ impl Config {
         config.conversation_log =
             non_empty_var("CONVERSATION_LOG").is_none_or(|value| !is_off(&value));
         config.instagram_token_file = non_empty_var("INSTAGRAM_TOKEN_FILE").map(PathBuf::from);
+        if let Some(id) = non_empty_var("CONNECTION_ID") {
+            if !valid_connection_id(&id) {
+                return Err(AppError::Config(format!("CONNECTION_ID inválido: {id}")));
+            }
+            config.connection_id = id;
+        }
+        config.connection_name = non_empty_var("CONNECTION_NAME").unwrap_or_default();
+        if let Some(json) = non_empty_var("WHATSAPP_CONNECTIONS") {
+            config.peers = parse_peers(&json)?;
+        }
         if let Ok(list) = std::env::var("INSTAGRAM_MEDIA_TUNNELS") {
             config.instagram_media_tunnels = Tunnel::parse_list(&list)
                 .map_err(|e| AppError::Config(format!("INSTAGRAM_MEDIA_TUNNELS: {e}")))?;
@@ -150,6 +208,9 @@ impl Config {
             conversation_log: true,
             instagram_token_file: None,
             instagram_media_tunnels: vec![Tunnel::Cloudflared, Tunnel::Pinggy],
+            connection_id: DEFAULT_CONNECTION.into(),
+            connection_name: String::new(),
+            peers: Vec::new(),
         })
     }
 }
@@ -337,5 +398,32 @@ mod tests {
             parse_numbers("+55 11 99900-0002, 5511999000003,,"),
             vec!["5511999000002".to_string(), "5511999000003".to_string()]
         );
+    }
+
+    #[test]
+    fn principal_is_the_connection_by_default() {
+        let config = Config::parse(None).unwrap();
+        assert_eq!(config.connection_id, "principal");
+        assert!(config.peers.is_empty());
+    }
+
+    #[test]
+    fn connection_ids_are_short_lowercase_slugs() {
+        assert!(valid_connection_id("loja-2"));
+        assert!(!valid_connection_id(""));
+        assert!(!valid_connection_id("Loja"));
+        assert!(!valid_connection_id("../x"));
+        assert!(!valid_connection_id(&"a".repeat(41)));
+    }
+
+    #[test]
+    fn peers_must_listen_on_localhost() {
+        let peers =
+            parse_peers(r#"[{"id":"loja","name":"Loja","bind":"127.0.0.1:8081"}]"#).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].name, "Loja");
+        assert!(parse_peers(r#"[{"id":"loja","bind":"0.0.0.0:8081"}]"#).is_err());
+        assert!(parse_peers(r#"[{"id":"Loja!","bind":"127.0.0.1:8081"}]"#).is_err());
+        assert!(parse_peers("nao json").is_err());
     }
 }

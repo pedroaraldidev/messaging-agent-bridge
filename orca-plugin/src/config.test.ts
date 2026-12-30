@@ -4,6 +4,11 @@ import { test } from 'node:test'
 import {
   activityDays,
   bridgeEnv,
+  connectionDirFor,
+  connectionSettings,
+  newConnection,
+  validConnectionId,
+  withConnectionFields,
   dataDirFor,
   DEFAULT_SETTINGS,
   formatRoutes,
@@ -198,4 +203,82 @@ test('registro de atendimentos: ligado por padrão, só false desliga, e vai ao 
   assert.equal(normalizeSettings({ conversationLog: false }).conversationLog, false)
   assert.equal(bridgeEnv(normalizeSettings({}), SECRETS).CONVERSATION_LOG, 'true')
   assert.equal(bridgeEnv(normalizeSettings({ conversationLog: false }), SECRETS).CONVERSATION_LOG, 'false')
+})
+
+test('each extra WhatsApp number is its own connection, with its own port and folder', () => {
+  const settings = normalizeSettings({
+    knowledgeBase: true,
+    channels: { instagram: { enabled: true } },
+    whatsappConnections: [
+      { id: 'loja', name: 'Loja', port: 8081, routes: [{ webhookUrl: 'https://bot/loja', numbers: ['*'] }], knowledgeBase: true },
+    ],
+  })
+  const [loja] = settings.whatsappConnections
+  assert.equal(loja.name, 'Loja')
+  assert.equal(loja.markReadOnReply, true)
+  assert.equal(loja.sendIntervalSecs, 20)
+
+  const view = connectionSettings(settings, loja)
+  assert.equal(view.bind, '127.0.0.1:8081')
+  assert.equal(view.routes[0].webhookUrl, 'https://bot/loja')
+  // Instagram fica só no principal.
+  assert.equal(view.channels.instagram.enabled, false)
+  assert.equal(connectionDirFor('/data', 'loja'), path.join('/data', 'whatsapp', 'loja'))
+
+  const env = bridgeEnv(view, { ...SECRETS, connection: { id: 'loja', name: 'Loja' }, instagramTokenFile: '/x' })
+  assert.equal(env.CONNECTION_ID, 'loja')
+  assert.equal(env.CONNECTION_NAME, 'Loja')
+  assert.equal(env.HTTP_BIND, '127.0.0.1:8081')
+  assert.equal(env.INSTAGRAM_TOKEN_FILE, undefined)
+  assert.equal(env.WHATSAPP_CONNECTIONS, undefined)
+
+  // O principal fica como hoje e só ganha a lista dos outros números.
+  const main = bridgeEnv(settings, { ...SECRETS, peers: [{ id: 'loja', name: 'Loja', bind: '127.0.0.1:8081' }] })
+  assert.equal(main.CONNECTION_ID, undefined)
+  assert.deepEqual(JSON.parse(main.WHATSAPP_CONNECTIONS), [{ id: 'loja', name: 'Loja', bind: '127.0.0.1:8081' }])
+  assert.equal(bridgeEnv(settings, { ...SECRETS, peers: [] }).WHATSAPP_CONNECTIONS, undefined)
+  assert.equal(bridgeEnv(view, { ...SECRETS, connection: { id: 'x', name: '' } }).CONNECTION_NAME, undefined)
+})
+
+test('connections need a valid unique id and a port of their own', () => {
+  assert.ok(validConnectionId('loja-2'))
+  assert.ok(!validConnectionId('Loja'))
+  assert.deepEqual(normalizeSettings({ whatsappConnections: 'x' }).whatsappConnections, [])
+  assert.equal(normalizeSettings({ whatsappConnections: [{ id: 'a', port: 8081 }] }).whatsappConnections[0].name, 'a')
+  assert.throws(() => normalizeSettings({ whatsappConnections: [null] }), /id inválido/)
+  assert.throws(() => normalizeSettings({ whatsappConnections: [{ id: 'principal', port: 8081 }] }), /repetida/)
+  assert.throws(
+    () => normalizeSettings({ whatsappConnections: [{ id: 'a', port: 8081 }, { id: 'a', port: 8082 }] }),
+    /repetida/,
+  )
+  assert.throws(() => normalizeSettings({ whatsappConnections: [{ id: 'a', port: 8080 }] }), /porta só dela/)
+  assert.throws(() => normalizeSettings({ whatsappConnections: [{ id: 'a', port: 80 }] }), /porta só dela/)
+  assert.throws(
+    () => normalizeSettings({ whatsappConnections: [{ id: 'a', port: 8081 }, { id: 'b', port: 8081 }] }),
+    /porta só dela/,
+  )
+})
+
+test('a new connection gets a slug from its name and the next free port', () => {
+  const settings = normalizeSettings({ whatsappConnections: [{ id: 'loja', port: 8081 }] })
+  const next = newConnection(settings, '  Loja ')
+  assert.equal(next.id, 'loja-2')
+  assert.equal(next.port, 8082)
+  assert.equal(next.name, 'Loja')
+  assert.deepEqual(next.routes, [])
+  assert.equal(newConnection(settings, 'Atendimento São João').id, 'atendimento-sao-joao')
+  assert.equal(newConnection(settings, '!!!').id, 'whatsapp')
+  assert.equal(newConnection(settings, 'Principal').id, 'principal-2')
+  assert.throws(() => newConnection(settings, '  '), /nome/)
+  assert.throws(() => newConnection(settings, 'x'.repeat(61)), /grande/)
+})
+
+test('connection fields go to the right number', () => {
+  const settings = normalizeSettings({ whatsappConnections: [{ id: 'loja', port: 8081 }] })
+  const fields = { routes: [], sendIntervalSecs: 1, sendJitterSecs: 2, knowledgeBase: true, markReadOnReply: false, conversationLog: false }
+  assert.equal(withConnectionFields(settings, 'principal', fields).sendIntervalSecs, 1)
+  const changed = withConnectionFields(settings, 'loja', fields)
+  assert.equal(changed.sendIntervalSecs, 20)
+  assert.equal(changed.whatsappConnections[0].sendIntervalSecs, 1)
+  assert.throws(() => withConnectionFields(settings, 'outra', fields), /desconhecida/)
 })
