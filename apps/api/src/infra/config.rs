@@ -65,6 +65,8 @@ pub struct RouteConfig {
     pub url: String,
     pub numbers: Vec<String>,
     pub anyone: bool,
+    /// Grupos (`…@g.us`) atendidos por este bot.
+    pub groups: Vec<String>,
 }
 
 impl Config {
@@ -189,10 +191,16 @@ pub fn parse_routes(json: &str) -> Result<Vec<RouteConfig>, AppError> {
                 ));
             }
             let anyone = input.numbers.iter().any(|n| n.trim() == "*");
+            let groups = input
+                .numbers
+                .iter()
+                .map(|n| n.trim().to_string())
+                .filter(|n| n.ends_with("@g.us"))
+                .collect();
             let numbers = input
                 .numbers
                 .iter()
-                .filter(|n| n.trim() != "*")
+                .filter(|n| n.trim() != "*" && !n.trim().ends_with("@g.us"))
                 .map(|n| phone_digits(n))
                 .filter(|digits| !digits.is_empty())
                 .collect();
@@ -200,6 +208,7 @@ pub fn parse_routes(json: &str) -> Result<Vec<RouteConfig>, AppError> {
                 url: input.url,
                 numbers,
                 anyone,
+                groups,
             })
         })
         .collect()
@@ -302,7 +311,7 @@ mod tests {
     fn routes_map_each_bot_to_its_numbers_and_star_to_anyone() {
         let routes = parse_routes(
             r#"[
-                {"url": "https://bot-a.example/hook", "numbers": ["+55 11 99900-0002"]},
+                {"url": "https://bot-a.example/hook", "numbers": ["+55 11 99900-0002", " 120363@g.us "]},
                 {"url": "http://127.0.0.1:7780/hook", "numbers": ["*"]}
             ]"#,
         )
@@ -311,6 +320,7 @@ mod tests {
         assert_eq!(routes.len(), 2);
         assert_eq!(routes[0].numbers, vec!["5511999000002".to_string()]);
         assert!(!routes[0].anyone);
+        assert_eq!(routes[0].groups, vec!["120363@g.us".to_string()]);
         assert!(routes[1].numbers.is_empty());
         assert!(routes[1].anyone);
     }

@@ -118,12 +118,18 @@ impl WhatsAppRustSession {
         self
     }
 
-    /// Passa a mandar em `replies` as fotos e os vídeos desta conversa (baixados), inclusive os
-    /// que o dono manda pelo celular.
+    /// Grupo de projeto: passa a mandar em `replies` as fotos e os vídeos dele (baixados), e o que
+    /// o dono escreve lá pelo celular também vai ao bot.
     pub fn watch_media_in(&self, chat: &str) {
         if let Ok(mut chats) = self.media_chats.lock() {
             chats.insert(chat.to_string());
         }
+    }
+
+    /// Põe uma mensagem na fila das recebidas, como se tivesse chegado (vai ao bot pela rota da
+    /// conversa). É assim que o bridge conta ao bot de um grupo que pediram ajuste num post.
+    pub fn inject(&self, message: IncomingMessage) {
+        let _ = self.incoming.send(message);
     }
 
     /// Liga o registro do atendimento: o que o dono escrever pelo celular numa conversa com um
@@ -435,9 +441,12 @@ async fn forward(
         }
     }
     // O dono respondendo pelo celular numa conversa do atendimento: aparece no painel. O que o
-    // próprio bridge enviou já foi anotado no envio.
+    // próprio bridge enviou já foi anotado no envio. Num grupo de projeto, o que ele escreve vai
+    // ao bot como pedido (e é anotado assim).
+    let project_group = media_chats.lock().is_ok_and(|chats| chats.contains(&chat));
     if source.is_from_me
         && !is_self_chat(source)
+        && !project_group
         && !sent.contains(&ctx.info.id)
         && let Some(log) = conversations
     {
@@ -448,8 +457,11 @@ async fn forward(
         }
     }
     // Do próprio número, só passa o que o dono escreve na conversa consigo mesmo (é o canal de
-    // comando dele com o bot). O que o bridge enviou não volta, para não virar laço.
-    if source.is_from_me && (!is_self_chat(source) || sent.contains(&ctx.info.id)) {
+    // comando dele com o bot) e nos grupos de projeto (onde ele pede posts ao bot). O que o bridge
+    // enviou não volta, para não virar laço.
+    if source.is_from_me
+        && (!(is_self_chat(source) || project_group) || sent.contains(&ctx.info.id))
+    {
         tracing::info!(id = %ctx.info.id, "ignorada: enviada por este próprio número");
         return;
     }

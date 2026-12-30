@@ -36,6 +36,9 @@ impl Audience {
 pub struct Route<W: WebhookPort> {
     pub webhook: Arc<W>,
     pub audience: Audience,
+    /// Grupos do WhatsApp (`…@g.us`) atendidos por este bot: qualquer participante fala com ele
+    /// (os grupos de projeto do Instagram).
+    pub groups: Vec<String>,
 }
 
 pub struct ForwardToWebhookUseCase<W: WebhookPort> {
@@ -89,7 +92,9 @@ impl<W: WebhookPort> ForwardToWebhookUseCase<W> {
 
     async fn deliver_inner(&self, message: &IncomingMessage, fresh: bool) -> bool {
         for (index, route) in self.routes.iter().enumerate() {
-            if let Some(payload) = payload(message, &route.audience) {
+            let payload =
+                payload(message, &route.audience).or_else(|| group_payload(message, &route.groups));
+            if let Some(payload) = payload {
                 if let (Some(attendance), true) = (&self.attendance, fresh) {
                     attendance.incoming(message);
                     if attendance.is_paused(&message.chat) {
@@ -159,7 +164,16 @@ pub fn payload(message: &IncomingMessage, audience: &Audience) -> Option<Value> 
     if !audience.admits(&sender) {
         return None;
     }
+    Some(body_for(message))
+}
 
+/// Corpo para uma mensagem de um grupo atendido pela rota. `None` fora desses grupos.
+pub fn group_payload(message: &IncomingMessage, groups: &[String]) -> Option<Value> {
+    groups.contains(&message.chat).then(|| body_for(message))
+}
+
+fn body_for(message: &IncomingMessage) -> Value {
+    let sender = message.sender_number();
     let mut entry = json!({
         "channel": "whatsapp",
         "chatId": message.chat,
@@ -179,7 +193,7 @@ pub fn payload(message: &IncomingMessage, audience: &Audience) -> Option<Value> 
     // Mensagem única: o corpo traz os próprios campos e `messages` com ela mesma.
     let mut body = entry.clone();
     body["messages"] = json!([entry]);
-    Some(body)
+    body
 }
 
 fn apply_media(entry: &mut Value, media: &Media) {
@@ -298,6 +312,20 @@ mod tests {
     }
 
     #[test]
+    fn project_groups_reach_their_bot_from_any_member() {
+        let group = "120363@g.us";
+        let stranger = "5511888000001@s.whatsapp.net";
+        let groups = vec![group.to_string()];
+        let body = group_payload(&text(group, stranger, "story sobre promo"), &groups)
+            .expect("grupo do projeto vai ao bot");
+        assert_eq!(body["chatId"], group);
+        assert_eq!(body["from"], "5511888000001");
+        assert_eq!(body["text"], "story sobre promo");
+        assert!(group_payload(&text("outro@g.us", stranger, "oi"), &groups).is_none());
+        assert!(group_payload(&text(stranger, stranger, "oi"), &groups).is_none());
+    }
+
+    #[test]
     fn lid_sender_matches_by_its_phone_number() {
         let lid = "225172284010570@lid";
         let mut message = text(lid, lid, "oi");
@@ -387,6 +415,7 @@ mod tests {
         let use_case = ForwardToWebhookUseCase::new(vec![Route {
             webhook: Arc::clone(&webhook),
             audience: allowed(),
+            groups: Vec::new(),
         }]);
         let task = tokio::spawn(Arc::new(use_case).run(rx));
 
@@ -412,10 +441,12 @@ mod tests {
             Route {
                 webhook: Arc::clone(&bot_a),
                 audience: allowed(),
+                groups: Vec::new(),
             },
             Route {
                 webhook: Arc::clone(&bot_b),
                 audience: Audience::Anyone,
+                groups: Vec::new(),
             },
         ]);
         let task = tokio::spawn(Arc::new(use_case).run(rx));
@@ -478,6 +509,7 @@ mod tests {
             let use_case = ForwardToWebhookUseCase::new(vec![Route {
                 webhook: Arc::clone(&bot),
                 audience: allowed(),
+                groups: Vec::new(),
             }])
             .with_attendance(Arc::clone(&attendance) as Arc<dyn AttendancePort>);
 
@@ -507,6 +539,7 @@ mod tests {
         let use_case = ForwardToWebhookUseCase::new(vec![Route {
             webhook: Arc::clone(&bot),
             audience: allowed(),
+            groups: Vec::new(),
         }])
         .with_attendance(Arc::clone(&attendance) as Arc<dyn AttendancePort>);
 

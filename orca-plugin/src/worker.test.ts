@@ -135,7 +135,7 @@ test('ativa: cria o token, grava o arquivo restrito, sobe o bridge e liga a barr
   // A primeira atualização roda antes de o bridge subir.
   assert.equal((hostCalls[0] as { params: { text: string } }).params.text, 'WhatsApp: parado')
 
-  assert.equal(handlers.size, 19)
+  assert.equal(handlers.size, 23)
 
   // O timer da barra de status chama a atualização de novo; desativar para tudo.
   intervals[0].fn()
@@ -638,4 +638,55 @@ test('atendimentos: conversas, ações e resposta pelo painel passam pela API do
   await handlers.get('bridge.saveSettings')!({ routes: '', conversationLog: false })
   assert.equal(JSON.parse(await readFile(settingsPath(), 'utf8')).conversationLog, false)
   assert.equal(spawned.at(-1)!.env.CONVERSATION_LOG, 'false')
+})
+
+test('instagram: contas com grupos, bot e token próprio; a principal não sai', async () => {
+  useDeps(deps())
+  const { orca, handlers, logs } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  await handlers.get('bridge.saveSettings')!({ routes: 'https://bot-a/hook | 5511999990000', instagram: true })
+
+  fetchImpl = async (url) => {
+    if (url.endsWith('/groups')) return Response.json([{ jid: '1203@g.us', name: 'Projeto Loja' }])
+    if (url.endsWith('/instagram/accounts')) return Response.json([{ id: 'loja', username: 'loja_ig' }])
+    throw new Error('sem rede')
+  }
+  const before = spawned.length
+  const view = (await handlers.get('instagram.saveAccount')!({
+    name: 'Loja',
+    niche: 'moda',
+    hashtags: '#moda look',
+    groups: ['1203@g.us'],
+    bot: 0,
+    token: 'EAAloja',
+    userId: '17841400000000001',
+  })) as { accounts: Record<string, unknown>[]; bots: unknown[] }
+  assert.ok(spawned.length > before, 'salvar reinicia o bridge')
+
+  const file = path.join(dataDir(), 'instagram-accounts.json')
+  const saved = JSON.parse(await readFile(file, 'utf8'))
+  assert.deepEqual(saved.accounts.map((a: { id: string }) => a.id), ['principal', 'loja'])
+  assert.equal(saved.accounts[1].botUrl, 'https://bot-a/hook')
+  assert.ok(restricted.includes(file))
+  const token = path.join(dataDir(), 'instagram', 'loja', 'instagram-token.json')
+  assert.deepEqual(JSON.parse(await readFile(token, 'utf8')), {
+    token: 'EAAloja',
+    savedAt: 1_700_000_000,
+    userId: '17841400000000001',
+  })
+  assert.ok(!logs.some((l) => l.includes('EAAloja')), 'o token nunca vai para o log')
+
+  const loja = view.accounts[1]
+  assert.equal(loja.bot, 0)
+  assert.equal(loja.hasToken, true)
+  assert.equal(loja.username, 'loja_ig')
+  assert.deepEqual(loja.groups, [{ jid: '1203@g.us', name: 'Projeto Loja' }])
+  assert.equal(JSON.stringify(view).includes('https://bot-a'), false, 'a URL do bot não vai ao painel')
+  assert.deepEqual(view.bots, [{ index: 0, numbers: ['5511999990000'] }])
+
+  await assert.rejects(handlers.get('instagram.deleteAccount')!({ id: 'principal' }), /principal/)
+  const after = (await handlers.get('instagram.deleteAccount')!({ id: 'loja' })) as { accounts: unknown[] }
+  assert.equal(after.accounts.length, 1)
+  await assert.rejects(stat(token))
 })

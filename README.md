@@ -60,12 +60,25 @@ Com `CONVERSATION_LOG` ligado (padrão), o bridge anota as conversas que passam 
 Usa a API oficial da Meta (Instagram API com login do Instagram, `graph.instagram.com`, Graph API v24.0). Precisa de conta **profissional** (Empresa ou Criador) e de um token de acesso dela com `instagram_business_basic` e `instagram_business_content_publish`. O canal liga com `INSTAGRAM_TOKEN_FILE`; sem o arquivo do token, as rotas respondem 409 e o canal aparece como `not_configured`. Desligado, as rotas respondem 404.
 
 - `GET /instagram/account`: `{"userId","username","accountType","mediaCount","followers","quotaUsed","quotaTotal"}`. A cota é o limite da Meta de 100 posts pela API em 24 h
-- `POST /instagram/posts` com `{"type": "image" | "carousel" | "reel" | "story", "media": ["https://…"], "caption": "…", "scheduledAt": "2027-01-05T18:00:00-03:00"}`: agenda um post. Sem `scheduledAt`, publica já. `scheduledAt` aceita ISO 8601 com fuso ou segundos Unix; no passado (mais de 2 min), 400. Responde 201 com o post (`status: "scheduled"`); a publicação roda em segundo plano
+- `POST /instagram/posts` com `{"type": "image" | "carousel" | "reel" | "story", "media": ["https://…"], "caption": "…", "scheduledAt": "2027-01-05T18:00:00-03:00", "approval": "now"}`: agenda um post. Sem `scheduledAt`, publica já. `scheduledAt` aceita ISO 8601 com fuso ou segundos Unix; no passado (mais de 2 min), 400. `"approval": "now"` manda a prévia para aprovar na hora, sem esperar a antecedência. Responde 201 com o post (`status: "scheduled"`); a publicação roda em segundo plano
 - `GET /instagram/posts?status=scheduled`: posts do mais novo para o mais antigo (filtro opcional: `scheduled`, `publishing`, `published`, `failed`, `cancelled`)
 - `GET /instagram/posts/{id}`: um post
-- `PATCH /instagram/posts/{id}` com `{"caption"?, "media"?, "scheduledAt"?}`: muda um post ainda agendado (409 nos outros)
+- `PATCH /instagram/posts/{id}` com `{"caption"?, "media"?, "scheduledAt"?, "approval"?}`: muda um post ainda agendado (409 nos outros). A mudança pede aprovação de novo
 - `DELETE /instagram/posts/{id}`: cancela um post agendado. Publicado não volta pela API
 - `POST /instagram/posts/{id}/publish`: publica já um agendado, ou tenta de novo um que falhou
+- `GET /instagram/trends?hashtags=a,b&limit=10`: posts em alta (`top_media`) nas hashtags, do mais engajado para o menos (`{"hashtags","niche","posts":[{"hashtag","id","caption","mediaType","permalink","likes","comments","timestamp"}],"errors"}`). Sem `hashtags`, usa as da conta. Só com token `EAA…`, e o app da Meta precisa do recurso *Instagram Public Content Access*. A Meta permite 30 hashtags diferentes por conta a cada 7 dias
+- `GET /instagram/accounts?group=<id>@g.us`: as contas (`{"id","name","niche","hashtags","groups","username","main","configured","hasBot"}`), ou só as de um grupo
+
+**Várias contas.** Cada rota acima também existe por conta, em `/instagram/{conta}/...` (por exemplo, `POST /instagram/loja/posts`); sem a conta, vale a principal. As contas ficam em `instagram-accounts.json`, ao lado do token, e o painel as edita:
+
+```json
+{"accounts": [
+  {"id": "principal", "name": "Digital", "niche": "marketing digital", "hashtags": ["marketingdigital"], "groups": ["1203…@g.us"], "botUrl": "https://…"},
+  {"id": "loja", "name": "Loja", "groups": ["1203…@g.us"]}
+]}
+```
+
+A `principal` usa `instagram-token.json` e `instagram-posts.json`. As outras ficam em `instagram/<id>/`, com os mesmos nomes. `groups` são os grupos do WhatsApp do projeto: lá chegam os pedidos e as prévias. `botUrl` é o webhook do bot do Orca que atende esses grupos: o que a equipe escreve lá vai a ele (de qualquer participante, inclusive do dono pelo celular). Sem o arquivo, só existe a principal, com o grupo de `instagram-approval.json`. O roteiro para o bot está em [`orca-plugin/BOT-INSTAGRAM.md`](orca-plugin/BOT-INSTAGRAM.md).
 
 Cada post vem como `{"id","kind","media":[{"url","video"}],"caption","scheduledAt","scheduledAtIso","createdAt","status"}`, mais `mediaId`, `permalink` e `publishedAt` quando publicado, e `error` quando falhou.
 
@@ -81,14 +94,15 @@ Cada mídia pode ser:
 
 O agendador roda dentro do bridge (a API do Instagram não agenda sozinha): olha a fila a cada 30 s e na hora em que entra um post para agora. Para publicar, cria o contêiner da mídia (os itens do carrossel primeiro), espera o Instagram processar (vídeo pode levar minutos) e publica. Se o bridge parar no meio de uma publicação, o post vira `failed` ao voltar, para não sair duplicado: confira no Instagram antes de tentar de novo. Os posts ficam em `instagram-posts.json`, na mesma pasta do arquivo do token (os 500 terminados mais recentes).
 
-**Aprovação pelo WhatsApp e comandos no grupo.** Com `instagram-approval.json` ao lado do token (`{"chat": "<id>@g.us", "leadMinutes": 5}`, ou `{"approvers": ["5554…"]}` para aprovar no privado), só sai post aprovado: `leadMinutes` antes do horário, o bridge manda a prévia com os botões Aprovar e Recusar. No grupo, o bot também atende comandos de qualquer participante (inclusive do dono, pelo celular):
+**Aprovação pelo WhatsApp e comandos no grupo.** Com grupos na conta, ou com `instagram-approval.json` ao lado do token (`{"chat": "<id>@g.us", "leadMinutes": 5}`, ou `{"approvers": ["5554…"]}` para aprovar no privado), só sai post aprovado. `leadMinutes` antes do horário (ou na hora, com `"approval": "now"`), o bridge manda a prévia com os botões **Aprovar**, **Ajustar** e **Recusar**. O primeiro clique decide. Ajustar e Recusar cancelam o post e pedem o motivo, que fica gravado. Se a conta tem bot, o bridge conta a ele numa mensagem (`[bridge] … pediu ajuste …`, com a mídia e a legenda), para ele refazer. No grupo, o bridge também atende comandos de qualquer participante:
 
 - Foto ou vídeo com a legenda começando por `story` (ou `story 18h`, `story às 9:30`): story agora ou no horário
 - `post <legenda>` ou `post 18h30 <legenda>`: foto no feed (vídeo vira reel). `reel <legenda>`: reel
-- O bot monta o post e manda a prévia na hora, com Aprovar e Recusar (mesmo se for agendado). Quando sai, responde com o link (ou com o erro)
+- Com mais de uma conta no grupo, a legenda diz qual (`story loja`); senão, o bridge pergunta com botões
+- O bridge monta o post e manda a prévia na hora (mesmo se for agendado). Quando sai, responde com o link (ou com o erro)
 - Texto `fila`: o que está agendado. `ajuda`: os comandos
 
-Horários são de Brasília. Se o horário já passou hoje, fica para amanhã. Foto precisa ser JPEG (as do WhatsApp são). Legenda que não começa com um comando é ignorada, então a conversa normal do grupo não vira post. Carrossel ainda não sai pelo grupo, só pela API.
+O resto vai ao bot do grupo: pedidos sem foto ("story sobre a promoção", "me dá ideias"), edição de imagem, temas do que está em alta. Horários são de Brasília. Se o horário já passou hoje, fica para amanhã. Foto precisa ser JPEG (as do WhatsApp são). Carrossel ainda não sai pelos comandos com foto, só pelo bot ou pela API.
 
 O arquivo do token é JSON (`{"token","savedAt","userId"?}`) ou só o token em texto. O bridge o lê a cada chamada, então trocar o token vale na hora. O token nunca vai para o log nem para as mensagens de erro. Os dois tipos de token da Meta valem:
 
