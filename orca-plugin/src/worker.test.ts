@@ -135,7 +135,7 @@ test('ativa: cria o token, grava o arquivo restrito, sobe o bridge e liga a barr
   // A primeira atualização roda antes de o bridge subir.
   assert.equal((hostCalls[0] as { params: { text: string } }).params.text, 'WhatsApp: parado')
 
-  assert.equal(handlers.size, 12)
+  assert.equal(handlers.size, 19)
 
   // O timer da barra de status chama a atualização de novo; desativar para tudo.
   intervals[0].fn()
@@ -225,6 +225,7 @@ test('status com sessão pareando mostra o QR; respostas ruins viram null', asyn
     sendJitterSecs: 20,
     knowledgeBase: false,
     markReadOnReply: true,
+    conversationLog: true,
     instagram: false,
   })
   assert.equal(view.hasInstagramToken, false)
@@ -594,4 +595,47 @@ test('painel: atividade do WhatsApp por período, conta do Instagram e número c
   assert.equal(view.phone, '5511900004820')
   fetchImpl = async (url) => (url.endsWith('/session') ? Response.json({ state: 'connected', phone: 5 }) : Response.json([]))
   assert.equal(((await handlers.get('bridge.status')!()) as Record<string, unknown>).phone, null)
+})
+
+test('atendimentos: conversas, ações e resposta pelo painel passam pela API do bridge', async () => {
+  useDeps(deps())
+  const { orca, handlers } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+
+  const calls: { route: string; body: unknown; type: string | null }[] = []
+  fetchImpl = async (url, init) => {
+    calls.push({
+      route: `${init?.method ?? 'GET'} ${url.replace('http://127.0.0.1:8080', '')}`,
+      body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
+      type: new Headers(init?.headers).get('content-type'),
+    })
+    return Response.json({ ok: true })
+  }
+  const chat = '123@lid'
+  await handlers.get('chat.list')!()
+  await handlers.get('chat.messages')!({ chat })
+  await handlers.get('chat.pause')!({ chat })
+  await handlers.get('chat.resume')!({ chat })
+  await handlers.get('chat.redeliver')!({ chat, id: 'A1' })
+  await handlers.get('chat.send')!({ chat, text: 'deixa comigo' })
+  await handlers.get('chat.read')!({ chat })
+
+  assert.deepEqual(calls, [
+    { route: 'GET /conversations', body: undefined, type: null },
+    { route: 'GET /conversations/messages?chat=123%40lid&limit=300', body: undefined, type: null },
+    { route: 'POST /conversations/pause', body: { chat }, type: 'application/json' },
+    { route: 'POST /conversations/resume', body: { chat }, type: 'application/json' },
+    { route: 'POST /conversations/redeliver', body: { chat, id: 'A1' }, type: 'application/json' },
+    { route: 'POST /messages', body: { chat, text: 'deixa comigo', origin: 'panel' }, type: 'application/json' },
+    { route: 'POST /messages/read', body: { chat }, type: 'application/json' },
+  ])
+  await assert.rejects(handlers.get('chat.pause')!({ chat: 'x' }), /conversa inválida/)
+  await assert.rejects(handlers.get('chat.send')!({ chat, text: '' }), /escreva a mensagem/)
+
+  // Registro de atendimentos: ligado por padrão, a opção do painel vai para settings e ambiente.
+  assert.equal(((await handlers.get('bridge.status')!()) as { settings: Record<string, unknown> }).settings.conversationLog, true)
+  await handlers.get('bridge.saveSettings')!({ routes: '', conversationLog: false })
+  assert.equal(JSON.parse(await readFile(settingsPath(), 'utf8')).conversationLog, false)
+  assert.equal(spawned.at(-1)!.env.CONVERSATION_LOG, 'false')
 })

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::application::error::AppError;
-use crate::application::ports::{ChannelPort, WhatsAppSessionPort};
+use crate::application::ports::{AttendancePort, ChannelPort, WhatsAppSessionPort};
 use crate::application::use_cases::connect_session::ConnectSessionUseCase;
 use crate::application::use_cases::edit_message::{
     ActionDone, MessageActionError, MessageActionsUseCase,
@@ -37,6 +37,7 @@ use crate::domain::message::{Content, IncomingMessage, Media, MediaKind, Outgoin
 use crate::domain::session::SessionState;
 use crate::infra::activity::ActivityEvent;
 use crate::infra::config::Config;
+use crate::infra::conversations::{Author, ConversationLog};
 use crate::infra::instagram::GraphInstagram;
 use crate::infra::instagram::media_host::TunnelMediaHost;
 use crate::infra::instagram::store::JsonPostStore;
@@ -44,6 +45,7 @@ use crate::infra::webhook::HttpWebhook;
 use crate::infra::whatsapp::{WhatsAppRustSession, unix_now};
 
 mod approval;
+mod conversations;
 mod instagram;
 mod qr;
 
@@ -73,6 +75,10 @@ struct AppState {
     channels: Arc<Vec<Arc<dyn ChannelPort>>>,
     /// Canal do Instagram; `None` quando desligado.
     instagram: Option<Arc<InstagramPosts>>,
+    /// Registro do atendimento (painel); `None` com `CONVERSATION_LOG` desligado.
+    conversations: Option<Arc<ConversationLog>>,
+    /// Repasse ao webhook, para o painel reenviar uma mensagem; `None` sem rotas.
+    forward: Option<Arc<ForwardToWebhookUseCase<HttpWebhook>>>,
     token: Arc<str>,
 }
 
@@ -89,6 +95,21 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
             session = session.with_knowledge(dir.clone());
         }
         None => tracing::info!("base de conhecimento desligada"),
+    }
+    let conversations = if config.conversation_log {
+        tracing::info!("registro de atendimentos ligado (30 dias, só nesta máquina)");
+        Some(Arc::new(ConversationLog::open(
+            config
+                .whatsapp_session_db
+                .with_file_name("conversations.jsonl"),
+            unix_now,
+        )))
+    } else {
+        tracing::info!("registro de atendimentos desligado");
+        None
+    };
+    if let Some(log) = &conversations {
+        session = session.with_conversations(Arc::clone(log));
     }
     let session = Arc::new(session);
     let connect = ConnectSessionUseCase::new(Arc::clone(&session));
@@ -160,11 +181,18 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
             audience,
         });
     }
-    if !routes.is_empty() {
+    let forward = if routes.is_empty() {
+        None
+    } else {
         tracing::info!("{} rota(s) de webhook ativa(s)", routes.len());
-        let forward = ForwardToWebhookUseCase::new(routes);
-        tokio::spawn(forward.run(to_webhook));
-    }
+        let mut forward = ForwardToWebhookUseCase::new(routes);
+        if let Some(log) = &conversations {
+            forward = forward.with_attendance(Arc::clone(log) as Arc<dyn AttendancePort>);
+        }
+        let forward = Arc::new(forward);
+        tokio::spawn(Arc::clone(&forward).run(to_webhook));
+        Some(forward)
+    };
 
     let mut channels: Vec<Arc<dyn ChannelPort>> =
         vec![Arc::clone(&session) as Arc<dyn ChannelPort>];
@@ -238,6 +266,8 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         mark_read_on_reply: config.mark_read_on_reply,
         channels: Arc::new(channels),
         instagram,
+        conversations,
+        forward,
         token: Arc::from(token),
     };
     let listener = tokio::net::TcpListener::bind(config.http_bind)
@@ -299,6 +329,7 @@ fn router(state: AppState) -> Router {
         .route("/activity", get(activity))
         .route("/pairing", get(pairing))
         .route("/channels", get(channels))
+        .merge(conversations::routes())
         .merge(instagram::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
 
@@ -453,8 +484,9 @@ async fn send_image_message(
     if body.chat.trim().is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "chat vazio"));
     }
+    conversations::ensure_bot_may_send(&state, &body.chat, Author::Bot)?;
     // Valida antes de entrar na fila, para um erro de arquivo não custar a pausa.
-    let image = load_image(Path::new(&body.path), body.caption)
+    let image = load_image(Path::new(&body.path), body.caption.clone())
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     if !state.status.execute().await?.state.can_send() {
@@ -466,6 +498,14 @@ async fn send_image_message(
         .execute(&body.chat, image)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    conversations::record_sent(
+        &state,
+        &body.chat,
+        &id,
+        Author::Bot,
+        body.caption.as_deref(),
+        Some(("image", Path::new(&body.path))),
+    );
     mark_read_after_reply(&state, &body.chat).await;
     Ok(Json(SentBody { status: "sent", id }))
 }
@@ -493,6 +533,7 @@ async fn send_buttons_message(
     if body.chat.trim().is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "chat vazio"));
     }
+    conversations::ensure_bot_may_send(&state, &body.chat, Author::Bot)?;
     let buttons: Vec<(Option<String>, String)> =
         body.buttons.into_iter().map(|b| (b.id, b.text)).collect();
     let message = OutgoingButtons::new(&body.text, body.footer.as_deref(), &buttons)
@@ -506,6 +547,9 @@ async fn send_buttons_message(
         .send_buttons(&body.chat, message)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let labels: Vec<&str> = buttons.iter().map(|(_, text)| text.as_str()).collect();
+    let shown = format!("{}\n[ {} ]", body.text, labels.join(" | "));
+    conversations::record_sent(&state, &body.chat, &id, Author::Bot, Some(&shown), None);
     mark_read_after_reply(&state, &body.chat).await;
     Ok(Json(SentBody { status: "sent", id }))
 }
@@ -518,8 +562,9 @@ async fn send_video_message(
     if body.chat.trim().is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "chat vazio"));
     }
+    conversations::ensure_bot_may_send(&state, &body.chat, Author::Bot)?;
     // Valida antes de entrar na fila, para um erro de arquivo não custar a pausa.
-    let video = load_video(Path::new(&body.path), body.caption)
+    let video = load_video(Path::new(&body.path), body.caption.clone())
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     if !state.status.execute().await?.state.can_send() {
@@ -531,6 +576,14 @@ async fn send_video_message(
         .execute(&body.chat, video)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    conversations::record_sent(
+        &state,
+        &body.chat,
+        &id,
+        Author::Bot,
+        body.caption.as_deref(),
+        Some(("video", Path::new(&body.path))),
+    );
     mark_read_after_reply(&state, &body.chat).await;
     Ok(Json(SentBody { status: "sent", id }))
 }
@@ -618,6 +671,9 @@ async fn messages(
 struct SendBody {
     chat: String,
     text: String,
+    /// `panel`: resposta de uma pessoa pelo painel (passa mesmo com a conversa pausada).
+    /// Ausente: o bot.
+    origin: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -634,6 +690,8 @@ async fn send_message(
     if body.text.trim().is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "mensagem vazia"));
     }
+    let author = conversations::author_of(body.origin.as_deref());
+    conversations::ensure_bot_may_send(&state, &body.chat, author)?;
     if !state.status.execute().await?.state.can_send() {
         return Err(ApiError::new(StatusCode::CONFLICT, "sessão não conectada"));
     }
@@ -644,6 +702,7 @@ async fn send_message(
         .execute(&body.chat, &body.text)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    conversations::record_sent(&state, &body.chat, &id, author, Some(&body.text), None);
     mark_read_after_reply(&state, &body.chat).await;
     Ok(Json(SentBody { status: "sent", id }))
 }

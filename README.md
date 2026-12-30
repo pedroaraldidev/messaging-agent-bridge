@@ -42,6 +42,19 @@ Mídia recebida é salva em `data/media/`.
 
 Os nomes para a busca ficam em `contacts.json`, ao lado do banco da sessão. Eles vêm da agenda do celular (sincronização de estado do WhatsApp; se ainda não houver nenhum nome da agenda, o bridge pede essa sincronização uma vez ao conectar), dos nomes das mensagens recebidas e do histórico, e dos nomes da base de conhecimento, quando ela está ligada.
 
+### Atendimentos (painel)
+
+Com `CONVERSATION_LOG` ligado (padrão), o bridge anota as conversas que passam pelos bots: cada mensagem do cliente que casou com uma rota (e se o webhook a aceitou, em quantas tentativas, ou o erro), cada envio pela API (texto, imagem, vídeo, botões) e o que o dono escrever pelo celular nessas conversas. O texto fica só nesta máquina, em `conversations.jsonl` ao lado da sessão, por 30 dias.
+
+- `GET /conversations`: `[{"chat","name","phone","lastTs","lastAuthor","preview","messages","paused","status"}]`, da mais recente para a mais antiga. `status` é `waiting` (o cliente escreveu por último), `failed` (a última dele não chegou ao bot), `paused` ou `answered`. `lastAuthor` é `customer`, `bot`, `owner` (celular) ou `operator` (painel)
+- `GET /conversations/messages?chat=...&limit=N`: `{"chat","paused","messages":[...]}`, as últimas N (padrão 200, máximo 1000). Do cliente vêm também `delivery` (`pending`, `delivered`, `failed`, `paused`), `attempts` e `error`
+- `POST /conversations/pause` com `{"chat"}`: uma pessoa assume a conversa. As mensagens do cliente ficam só no registro, sem ir ao bot, e os envios do bot para ela respondem 409. Fica gravado em `paused-chats.json`, então vale depois de reiniciar
+- `POST /conversations/resume` com `{"chat"}`: devolve a conversa ao bot
+- `POST /conversations/redeliver` com `{"chat","id"?}`: manda de novo ao bot uma mensagem do cliente (sem `id`, a última dele), mesmo com a conversa pausada. Responde 202; o resultado aparece na conversa
+- `POST /messages` aceita `"origin": "panel"`: é a resposta de uma pessoa pelo painel. Passa mesmo com a conversa pausada e aparece como `operator`
+
+`chat` pode vir como `@lid` ou como `<telefone>@s.whatsapp.net`: os dois caem na mesma conversa depois que o cliente escreve. Com o registro desligado, as rotas `/conversations` respondem 404 e nada é gravado.
+
 ### Instagram
 
 Usa a API oficial da Meta (Instagram API com login do Instagram, `graph.instagram.com`, Graph API v24.0). Precisa de conta **profissional** (Empresa ou Criador) e de um token de acesso dela com `instagram_business_basic` e `instagram_business_content_publish`. O canal liga com `INSTAGRAM_TOKEN_FILE`; sem o arquivo do token, as rotas respondem 409 e o canal aparece como `not_configured`. Desligado, as rotas respondem 404.
@@ -87,6 +100,7 @@ Copie `apps/api/.env.example` e ajuste. Variáveis:
 - `SEND_INTERVAL_SECS` (padrão `20`) e `SEND_JITTER_SECS` (padrão `20`): pausa mínima entre envios a números diferentes no `POST /messages`, mais uma variação aleatória de até `SEND_JITTER_SECS`. Os envios esperam numa fila. Respostas a quem já escreveu para o bot desde que o bridge subiu, e envios seguidos ao mesmo número, saem sem espera. `0` nos dois desliga
 
 - `MARK_READ_ON_REPLY` (padrão ligado): quando o bot responde numa conversa, marca como lidas as mensagens recebidas dela. `0` ou `false` desliga
+- `CONVERSATION_LOG` (padrão ligado): registro de atendimentos para o painel (texto das conversas com os bots, 30 dias). `0` ou `false` desliga. Ver "Atendimentos" acima
 - `KNOWLEDGE_DIR`: (opcional) liga a base de conhecimento local. Ver abaixo
 - `INSTAGRAM_TOKEN_FILE`: (opcional) liga o canal Instagram, com o token neste arquivo. Ver "Instagram" acima
 - `INSTAGRAM_MEDIA_TUNNELS` (padrão `cloudflared,pinggy`): túneis para entregar fotos locais ao Instagram, na ordem. `off` desliga

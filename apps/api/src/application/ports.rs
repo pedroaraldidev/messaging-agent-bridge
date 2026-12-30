@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 
 use crate::application::error::AppError;
+use crate::domain::attendance::Delivery;
 use crate::domain::channel::ChannelStatus;
 use crate::domain::contact::{Contact, Group};
 use crate::domain::instagram::{ContainerRequest, ContainerState, InstagramAccount, Post};
@@ -172,4 +173,15 @@ pub trait PostRepository: Send + Sync {
 pub trait WebhookPort: Send + Sync {
     /// Envia o corpo JSON já montado. `Err` quando o destino recusou ou não respondeu.
     async fn post(&self, body: &str) -> Result<(), AppError>;
+}
+
+/// Registro do atendimento: as mensagens que vão aos bots e o resultado de cada entrega. Também
+/// diz quais conversas estão pausadas (atendidas por uma pessoa, sem o bot).
+pub trait AttendancePort: Send + Sync {
+    /// A conversa está pausada: nada dela vai ao bot.
+    fn is_paused(&self, chat: &str) -> bool;
+    /// Uma mensagem casou com a rota de um bot e vai ser entregue (ou segurada, se pausada).
+    fn incoming(&self, message: &IncomingMessage);
+    /// Como terminou a entrega da mensagem `message`.
+    fn delivery(&self, message: &IncomingMessage, outcome: Delivery);
 }

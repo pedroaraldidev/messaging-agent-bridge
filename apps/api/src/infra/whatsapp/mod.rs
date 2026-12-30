@@ -31,6 +31,7 @@ use crate::domain::message::{
 use crate::domain::session::{SessionSnapshot, SessionState};
 use crate::infra::activity::{ActivityEvent, ActivityKind, ActivityLog};
 use crate::infra::contacts::ContactBook;
+use crate::infra::conversations::ConversationLog;
 use crate::infra::knowledge::{KnowledgeEntry, KnowledgeStore, Source};
 use crate::infra::sent_log::SentLog;
 
@@ -59,6 +60,9 @@ pub struct WhatsAppRustSession {
     sent: Arc<SentLog>,
     /// Atividade para o painel (só tipo, hora e conversa), em `activity.jsonl` ao lado da sessão.
     activity: Arc<ActivityLog>,
+    /// Registro do atendimento (painel), para anotar o que o dono escreve pelo celular nas
+    /// conversas com os bots. `None`: desligado.
+    conversations: Option<Arc<ConversationLog>>,
 }
 
 /// Dias de histórico pedidos na pareação com a base de conhecimento ligada (o WhatsApp corta no
@@ -87,6 +91,7 @@ impl WhatsAppRustSession {
             contacts,
             sent,
             activity,
+            conversations: None,
         }
     }
 
@@ -105,6 +110,13 @@ impl WhatsAppRustSession {
     /// `dir`, e pede o histórico completo na próxima pareação.
     pub fn with_knowledge(mut self, dir: PathBuf) -> Self {
         self.knowledge = Some(Arc::new(KnowledgeStore::new(dir)));
+        self
+    }
+
+    /// Liga o registro do atendimento: o que o dono escrever pelo celular numa conversa com um
+    /// bot também aparece no painel.
+    pub fn with_conversations(mut self, log: Arc<ConversationLog>) -> Self {
+        self.conversations = Some(log);
         self
     }
 
@@ -184,6 +196,28 @@ fn button_reply(message: &wa::Message) -> Option<String> {
         return filled(reply.title.clone()).or(reply.single_select_reply.selected_row_id.clone());
     }
     None
+}
+
+/// Tipo da mídia de uma mensagem (para o painel), quando ela tem uma.
+fn media_label(message: &wa::Message) -> Option<&'static str> {
+    let message = base_message(message);
+    if message.image_message.as_option().is_some() {
+        Some("image")
+    } else if message.video_message.as_option().is_some() {
+        Some("video")
+    } else if let Some(audio) = message.audio_message.as_option() {
+        Some(if audio.ptt == Some(true) {
+            "voice"
+        } else {
+            "audio"
+        })
+    } else if message.document_message.as_option().is_some() {
+        Some("document")
+    } else if message.sticker_message.as_option().is_some() {
+        Some("sticker")
+    } else {
+        None
+    }
 }
 
 /// Mensagem de verdade dentro dos envelopes do WhatsApp: enviada de outro aparelho deste
@@ -321,6 +355,7 @@ async fn forward(
     media_dir: &Path,
     knowledge: Option<&Arc<KnowledgeStore>>,
     contacts: &ContactBook,
+    conversations: Option<&Arc<ConversationLog>>,
 ) {
     let source = &ctx.info.source;
     let chat = source.chat.to_string();
@@ -372,6 +407,19 @@ async fn forward(
                 button_id,
                 text,
             });
+        }
+    }
+    // O dono respondendo pelo celular numa conversa do atendimento: aparece no painel. O que o
+    // próprio bridge enviou já foi anotado no envio.
+    if source.is_from_me
+        && !is_self_chat(source)
+        && !sent.contains(&ctx.info.id)
+        && let Some(log) = conversations
+    {
+        let text = knowledge_text(&ctx.message);
+        let media = media_label(&ctx.message);
+        if text.is_some() || media.is_some() {
+            log.owner_message(&chat, &ctx.info.id, text.as_deref(), media);
         }
     }
     // Do próprio número, só passa o que o dono escreve na conversa consigo mesmo (é o canal de
@@ -681,6 +729,7 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         let contacts_history = Arc::clone(&self.contacts);
         let contacts_agenda = Arc::clone(&self.contacts);
         let contacts_connected = Arc::clone(&self.contacts);
+        let conversations_live = self.conversations.clone();
 
         // Nome do aparelho na lista "Aparelhos conectados" do celular. Só vale na pareação inicial.
         let device_props = match &self.knowledge {
@@ -777,6 +826,7 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
                 let media_dir = media_dir.clone();
                 let knowledge = knowledge.clone();
                 let contacts = Arc::clone(&contacts_live);
+                let conversations = conversations_live.clone();
                 async move {
                     forward(
                         &tx,
@@ -787,6 +837,7 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
                         &media_dir,
                         knowledge.as_ref(),
                         &contacts,
+                        conversations.as_ref(),
                     )
                     .await;
                 }

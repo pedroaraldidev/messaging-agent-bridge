@@ -116,6 +116,41 @@
     #qr svg { width: 100%; height: 100%; display: block; }
     .modal { position: fixed; inset: 0; background: rgba(0,0,0,0.6); display: flex; align-items: center; justify-content: center; }
     .modal .card { width: min(460px, 92vw); }
+    .inbox { display: grid; grid-template-columns: 320px 1fr; gap: 16px; height: calc(100vh - 290px); min-height: 460px; }
+    @media (max-width: 860px) { .inbox { grid-template-columns: 1fr; height: auto; } }
+    .inbox .panel { margin: 0; display: flex; flex-direction: column; min-height: 0; padding: 14px; }
+    .chat-filter { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+    .chat-filter button { background: #1c1c22; border: 1px solid #2c2c33; border-radius: 999px; padding: 4px 10px; font-size: 12px; color: #9a9aa6; font-weight: 600; }
+    .chat-filter button.on { color: #ececf1; border-color: #b69cff; }
+    .chat-list { overflow-y: auto; flex: 1; margin: 0 -6px; }
+    .chat-row { display: block; width: 100%; text-align: left; background: none; border: 0; border-radius: 10px; padding: 10px; }
+    .chat-row:hover { background: #1d1d23; }
+    .chat-row.sel { background: #24242b; }
+    .chat-row .top1 { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+    .chat-row .top1 b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .chat-row .top1 span { color: #85858f; font-size: 11px; flex: none; }
+    .chat-row .prev { color: #9a9aa6; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+    .chat-row .pill { margin-top: 5px; padding: 1px 8px; font-size: 11px; }
+    .pill.err { color: #ff9b9b; border-color: #4a2525; background: #2a1416; }
+    .pill.pause { color: #9cc3ff; border-color: #1f3554; background: #121d2c; }
+    .conv-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid #26262d; flex-wrap: wrap; }
+    .conv-head .who b { font-size: 16px; }
+    .conv-head .btns { display: flex; gap: 8px; flex-wrap: wrap; }
+    .msgs { flex: 1; overflow-y: auto; padding: 14px 4px; display: flex; flex-direction: column; gap: 8px; }
+    .bubble { max-width: 78%; padding: 8px 12px; border-radius: 14px; white-space: pre-wrap; word-wrap: break-word; }
+    .bubble .by { font-size: 11px; font-weight: 700; margin-bottom: 2px; opacity: 0.8; }
+    .bubble .meta { font-size: 11px; color: #9a9aa6; margin-top: 4px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .bubble.customer { align-self: flex-start; background: #202027; border-bottom-left-radius: 4px; }
+    .bubble.bot { align-self: flex-end; background: #2e2546; border-bottom-right-radius: 4px; }
+    .bubble.owner, .bubble.operator { align-self: flex-end; background: #173326; border-bottom-right-radius: 4px; }
+    .bubble .media { color: #b7b7c0; font-style: italic; }
+    .bubble .fail { color: #ff9b9b; }
+    .bubble .link { background: none; border: 0; color: #b69cff; padding: 0; font-size: 11px; font-weight: 700; }
+    .day { align-self: center; color: #85858f; font-size: 11px; padding: 2px 10px; border: 1px solid #26262d; border-radius: 999px; margin: 6px 0; }
+    .composer { border-top: 1px solid #26262d; padding-top: 10px; }
+    .composer .line { display: flex; gap: 8px; align-items: flex-end; }
+    .composer textarea { min-height: 44px; max-height: 140px; resize: none; }
+    .composer .hint { margin-top: 6px; }
     [hidden] { display: none !important; }
   </style>
 </head>
@@ -152,7 +187,46 @@
         <div><h1>WhatsApp</h1><p id="wa-sub" class="sub"></p></div>
         <div class="seg" id="wa-range"><button data-days="7" class="on" type="button">7 dias</button><button data-days="30" type="button">30 dias</button></div>
       </div>
-      <div class="tabs"><button class="tab on" data-tab="wa-overview" type="button">Visão geral</button><button class="tab" data-tab="wa-settings" type="button">Configurações</button></div>
+      <div class="tabs"><button class="tab on" data-tab="wa-overview" type="button">Visão geral</button><button class="tab" data-tab="wa-chats" type="button">Atendimentos <span id="chats-badge" class="muted"></span></button><button class="tab" data-tab="wa-settings" type="button">Configurações</button></div>
+
+      <div id="wa-chats" hidden>
+        <div id="chats-off" class="panel" hidden>
+          <h2>Registro de atendimentos desligado</h2>
+          <p class="muted">Ligue em Configurações › Atendimentos para acompanhar aqui as conversas com os bots.</p>
+        </div>
+        <div id="chats-on" class="inbox">
+          <div class="panel">
+            <div class="chat-filter" id="chat-filter">
+              <button data-f="all" class="on" type="button">Todas</button>
+              <button data-f="waiting" type="button">Aguardando bot</button>
+              <button data-f="failed" type="button">Falhas</button>
+              <button data-f="paused" type="button">Pausadas</button>
+            </div>
+            <div id="chat-list" class="chat-list"></div>
+          </div>
+          <div class="panel">
+            <div id="conv-empty" class="empty">Escolha uma conversa à esquerda.</div>
+            <div id="conv" hidden style="display:flex;flex-direction:column;flex:1;min-height:0">
+              <div class="conv-head">
+                <div class="who"><b id="conv-name"></b> <span id="conv-state"></span><div id="conv-sub" class="muted" style="font-size:12px"></div></div>
+                <div class="btns">
+                  <button id="conv-read" class="btn small" type="button" title="Tiques azuis nas mensagens do cliente">✓✓ Marcar como lida</button>
+                  <button id="conv-redeliver" class="btn small" type="button" title="Manda de novo ao bot a última mensagem do cliente">↻ Reenviar ao bot</button>
+                  <button id="conv-pause" class="btn small" type="button"></button>
+                </div>
+              </div>
+              <div id="msgs" class="msgs"></div>
+              <div class="composer">
+                <div class="line">
+                  <textarea id="reply" rows="1" placeholder="Responder como você (Enter envia, Shift+Enter quebra a linha)"></textarea>
+                  <button id="reply-send" class="btn primary" type="button">Enviar</button>
+                </div>
+                <p id="reply-hint" class="hint"></p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
 
       <div id="wa-overview">
         <div id="wa-pair" class="panel" hidden>
@@ -182,6 +256,11 @@
           <label class="check"><input id="kb" type="checkbox" /> Gravar as conversas neste computador para os bots consultarem</label>
           <p id="kb-status" class="hint"></p>
           <button id="kb-delete" class="btn small danger" type="button" hidden>Apagar a base</button>
+        </div>
+        <div class="panel">
+          <h2>Atendimentos</h2>
+          <label class="check"><input id="convlog" type="checkbox" /> Registrar as conversas com os bots para acompanhar no painel</label>
+          <p class="hint">Guarda o texto das mensagens que vão aos bots e das respostas por 30 dias, só neste computador (<code>conversations.jsonl</code>). Mudar reinicia o bridge; a sessão do WhatsApp continua.</p>
         </div>
         <div class="panel">
           <h2>Envios</h2>
@@ -249,14 +328,14 @@
   <div id="helpbox" class="modal" hidden>
     <div class="card">
       <h2>Como funciona</h2>
-      <p class="muted">O bridge roda no seu computador enquanto o Orca estiver aberto. O WhatsApp leva as mensagens aos bots do Orca e devolve as respostas. O Instagram publica e agenda os posts que a IA cria, sempre com aprovação. Os números do painel mostram só tipos e horários: o conteúdo das mensagens não é guardado para o painel.</p>
+      <p class="muted">O bridge roda no seu computador enquanto o Orca estiver aberto. O WhatsApp leva as mensagens aos bots do Orca e devolve as respostas. O Instagram publica e agenda os posts que a IA cria, sempre com aprovação. Os números da visão geral mostram só tipos e horários. Em Atendimentos, o painel mostra as conversas com os bots (texto guardado por 30 dias, só neste computador; dá para desligar nas configurações): pause o bot para assumir uma conversa, responda pelo painel e reenvie ao bot uma mensagem que não chegou.</p>
       <button id="help-close" class="btn" type="button">Entendi</button>
     </div>
   </div>
 
 <script>
 const $ = (id) => document.getElementById(id);
-const state = { view: null, days: 7, activity: [], posts: [], account: null, accountError: null, routesDraft: null, busy: false };
+const state = { view: null, days: 7, activity: [], posts: [], account: null, accountError: null, routesDraft: null, busy: false, chats: [], chatsOff: false, chatsError: null, chatSel: null, conv: null, chatFilter: 'all' };
 
 /* ---------- utilidades ---------- */
 function h(tag, props, ...kids) {
@@ -403,6 +482,7 @@ function renderWhatsApp(v) {
   }) : [h('div', { class: 'empty' }, 'Nenhuma atividade no período.')]));
 
   renderWaSettings(v);
+  if (chatsVisible()) renderChats();
 }
 
 function parseRoutes(text) {
@@ -425,6 +505,7 @@ function renderWaSettings(v) {
   $('kb-delete').hidden = !!s.knowledgeBase || !v.knowledgeChats;
   for (const [id, key] of [['interval', 'sendIntervalSecs'], ['jitter', 'sendJitterSecs']]) if (document.activeElement !== $(id) && typeof s[key] === 'number') $(id).value = s[key];
   if (document.activeElement !== $('markread')) $('markread').checked = s.markReadOnReply !== false;
+  if (document.activeElement !== $('convlog')) $('convlog').checked = s.conversationLog !== false;
   $('clear-webhook-token').disabled = !v.hasWebhookToken;
 }
 function routesText() { return state.routesDraft.filter((r) => r.url.trim()).map((r) => `${r.url.trim()} | ${r.numbers.trim()}`).join('\n'); }
@@ -486,6 +567,112 @@ function renderInstagram(v) {
   $('clear-ig-token').disabled = !v.hasInstagramToken;
 }
 
+/* ---------- Atendimentos ---------- */
+const CHAT_STATUS = {
+  waiting: ['wait', 'Aguardando bot'], failed: ['err', 'Falha na entrega'],
+  paused: ['pause', 'Pausada · você atende'], answered: ['ok', 'Respondida'],
+};
+const AUTHOR = { customer: 'Cliente', bot: '🤖 Bot', owner: '📱 Você (celular)', operator: '🧑 Você (painel)' };
+const MEDIA = { image: '📷 imagem', video: '🎬 vídeo', audio: '🎵 áudio', voice: '🎤 áudio de voz', document: '📄 documento', sticker: '🟡 figurinha' };
+function chatsVisible() { return route() === 'whatsapp' && !$('wa-chats').hidden; }
+function chatTitle(c) { return (c && c.name) || (c && c.phone ? maskPhone(c.phone) : maskChat(c && c.chat)); }
+function shortWhen(secs) {
+  const d = new Date(secs * 1000), now = new Date();
+  return d.toDateString() === now.toDateString() ? d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
+}
+async function loadChats() {
+  try { state.chats = await orca.plugin.request('chat.list', {}) || []; state.chatsOff = false; }
+  catch (err) { state.chats = []; state.chatsOff = /desligado/.test(err && err.message || ''); state.chatsError = state.chatsOff ? null : err && err.message; }
+  if (state.chatSel) {
+    try { state.conv = await orca.plugin.request('chat.messages', { chat: state.chatSel }); }
+    catch (err) { state.conv = null; state.chatsError = err && err.message; }
+  }
+}
+function renderChats() {
+  const waiting = state.chats.filter((c) => c.status === 'waiting' || c.status === 'failed').length;
+  $('chats-badge').textContent = waiting ? `(${waiting})` : '';
+  $('chats-off').hidden = !state.chatsOff;
+  $('chats-on').hidden = state.chatsOff;
+  if (state.chatsOff) return;
+
+  for (const b of $('chat-filter').querySelectorAll('button')) b.classList.toggle('on', b.dataset.f === state.chatFilter);
+  const list = state.chats.filter((c) => state.chatFilter === 'all' || c.status === state.chatFilter);
+  $('chat-list').replaceChildren(...(list.length ? list.map((c) => {
+    const [tone, label] = CHAT_STATUS[c.status] || ['off', c.status];
+    const who = c.lastAuthor === 'customer' ? '' : `${(AUTHOR[c.lastAuthor] || '').replace(/^\S+ /, '')}: `;
+    return h('button', { class: 'chat-row' + (c.chat === state.chatSel ? ' sel' : ''), type: 'button', onclick: () => openChat(c.chat) },
+      h('div', { class: 'top1' }, h('b', {}, chatTitle(c)), h('span', {}, shortWhen(c.lastTs))),
+      h('div', { class: 'prev' }, who + (c.preview || '')),
+      h('span', { class: 'pill ' + tone }, label));
+  }) : [h('div', { class: 'empty' }, state.chatsError || (state.chats.length ? 'Nada neste filtro.' : 'Nenhuma conversa com os bots nos últimos 30 dias.'))]));
+
+  const conv = state.conv;
+  const summary = state.chats.find((c) => c.chat === state.chatSel);
+  $('conv-empty').hidden = !!conv;
+  $('conv').hidden = !conv;
+  if (!conv) return;
+  const [tone, label] = CHAT_STATUS[summary ? summary.status : conv.paused ? 'paused' : 'answered'] || ['off', ''];
+  $('conv-name').textContent = chatTitle(summary || { chat: conv.chat });
+  $('conv-state').replaceChildren(h('span', { class: 'pill ' + tone }, label));
+  $('conv-sub').textContent = `${summary && summary.phone ? maskPhone(summary.phone) : maskChat(conv.chat)} · ${conv.messages.length} mensagem(ns)`;
+  $('conv-pause').textContent = conv.paused ? '▶ Devolver ao bot' : '⏸ Pausar bot e assumir';
+  $('conv-pause').className = 'btn small' + (conv.paused ? ' primary' : '');
+  const lastCustomer = conv.messages.slice().reverse().find((m) => m.author === 'customer');
+  $('conv-redeliver').hidden = !lastCustomer || lastCustomer.delivery === 'pending';
+  $('reply-hint').textContent = conv.paused
+    ? 'Conversa pausada: o bot não recebe as mensagens do cliente nem consegue enviar aqui. Só você responde.'
+    : 'O bot continua atendendo. Para responder sozinho, pause o bot antes.';
+
+  const box = $('msgs');
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  const key = conv.chat + ':' + conv.messages.length + ':' + conv.messages.map((m) => m.delivery || '').join('');
+  if (box.dataset.key === key) return;
+  const sameChat = box.dataset.chat === conv.chat;
+  box.dataset.key = key; box.dataset.chat = conv.chat;
+  const kids = [];
+  let lastDay = null;
+  for (const m of conv.messages) {
+    const day = new Date(m.ts * 1000).toLocaleDateString('pt-BR', { weekday: 'short', day: '2-digit', month: '2-digit' });
+    if (day !== lastDay) { kids.push(h('div', { class: 'day' }, day)); lastDay = day; }
+    const media = m.media ? h('div', { class: 'media' }, (MEDIA[m.media.kind] || m.media.kind) + (m.media.fileName ? ` · ${m.media.fileName}` : '')) : null;
+    const meta = [h('span', {}, new Date(m.ts * 1000).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }))];
+    if (m.author === 'customer') {
+      if (m.delivery === 'delivered') meta.push(h('span', {}, `✓ entregue ao bot${m.attempts > 1 ? ` (tentativa ${m.attempts})` : ''}`));
+      else if (m.delivery === 'pending') meta.push(h('span', {}, '… enviando ao bot'));
+      else if (m.delivery === 'paused') meta.push(h('span', {}, '⏸ não foi ao bot (pausada)'));
+      else if (m.delivery === 'failed') meta.push(h('span', { class: 'fail' }, `⚠ não chegou ao bot${m.error ? `: ${m.error}` : ''}`));
+      if (m.id && (m.delivery === 'failed' || m.delivery === 'paused')) meta.push(h('button', { class: 'link', type: 'button', onclick: () => chatAction('chat.redeliver', { id: m.id }) }, 'Reenviar ao bot'));
+    }
+    kids.push(h('div', { class: 'bubble ' + m.author },
+      m.author === 'customer' ? null : h('div', { class: 'by' }, AUTHOR[m.author] || m.author),
+      media, m.text ? h('div', {}, m.text) : null,
+      h('div', { class: 'meta' }, ...meta)));
+  }
+  if (!kids.length) kids.push(h('div', { class: 'empty' }, 'Sem mensagens.'));
+  box.replaceChildren(...kids);
+  if (!sameChat || atBottom) box.scrollTop = box.scrollHeight;
+}
+async function openChat(chat) {
+  state.chatSel = chat; state.conv = null; $('msgs').dataset.key = '';
+  renderChats();
+  await loadChats(); renderChats();
+}
+async function chatAction(name, extra) {
+  if (!state.chatSel) return;
+  try { await call(name, { chat: state.chatSel, ...(extra || {}) }); }
+  catch (err) { showError(err); }
+  await loadChats(); renderChats();
+}
+async function sendReply() {
+  const text = $('reply').value;
+  if (!text.trim() || !state.chatSel) return;
+  $('reply-send').disabled = true;
+  try { await call('chat.send', { chat: state.chatSel, text }); $('reply').value = ''; }
+  catch (err) { showError(err); }
+  finally { $('reply-send').disabled = false; }
+  await loadChats(); renderChats();
+}
+
 /* ---------- dados ---------- */
 async function loadActivity() { try { state.activity = await orca.plugin.request('bridge.activity', { days: state.days }) || []; } catch { state.activity = []; } }
 async function loadInstagram() {
@@ -507,6 +694,7 @@ async function refresh() {
   if (state.busy) return;
   try {
     const v = await orca.plugin.request('bridge.status', {});
+    if (chatsVisible()) await loadChats();
     if (tick % 10 === 0) { if (route() === 'whatsapp') await loadActivity(); if ((v.settings || {}).instagram) await loadInstagram(); }
     tick++;
     render(v);
@@ -548,6 +736,15 @@ $('save-ig-token').addEventListener('click', () => {
   act(() => call('instagram.saveToken', { token, userId }));
 });
 $('clear-ig-token').addEventListener('click', () => act(() => call('instagram.saveToken', { token: '' })));
+
+$('convlog').addEventListener('change', () => act(() => call('bridge.saveSettings', { routes: state.lastView.settings.routes, conversationLog: $('convlog').checked })));
+$('chat-filter').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; state.chatFilter = b.dataset.f; renderChats(); });
+$('conv-pause').addEventListener('click', () => chatAction(state.conv && state.conv.paused ? 'chat.resume' : 'chat.pause'));
+$('conv-read').addEventListener('click', () => chatAction('chat.read'));
+$('conv-redeliver').addEventListener('click', () => chatAction('chat.redeliver'));
+$('reply-send').addEventListener('click', sendReply);
+$('reply').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendReply(); } });
+document.querySelector('[data-tab="wa-chats"]').addEventListener('click', async () => { await loadChats(); renderChats(); });
 
 showPage();
 refresh();

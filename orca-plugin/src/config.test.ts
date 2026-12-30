@@ -191,3 +191,11 @@ test('dias de atividade do painel: de 1 a 90, padrão 7', () => {
   for (const days of [0, 91, 1.5, 'x', null]) assert.equal(activityDays({ days }), 7)
   assert.equal(activityDays(undefined), 7)
 })
+
+test('registro de atendimentos: ligado por padrão, só false desliga, e vai ao ambiente', () => {
+  assert.equal(DEFAULT_SETTINGS.conversationLog, true)
+  assert.equal(normalizeSettings({ conversationLog: 'nao' }).conversationLog, true)
+  assert.equal(normalizeSettings({ conversationLog: false }).conversationLog, false)
+  assert.equal(bridgeEnv(normalizeSettings({}), SECRETS).CONVERSATION_LOG, 'true')
+  assert.equal(bridgeEnv(normalizeSettings({ conversationLog: false }), SECRETS).CONVERSATION_LOG, 'false')
+})

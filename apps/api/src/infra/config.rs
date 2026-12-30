@@ -46,6 +46,9 @@ pub struct Config {
     /// Marca como lidas as mensagens recebidas de uma conversa quando o bot responde nela
     /// (`MARK_READ_ON_REPLY`, ligado por padrão; `0` ou `false` desliga).
     pub mark_read_on_reply: bool,
+    /// Registro do atendimento para o painel (`CONVERSATION_LOG`, ligado por padrão; `0` ou
+    /// `false` desliga): o texto das conversas com os bots, por 30 dias.
+    pub conversation_log: bool,
     /// Rotas de webhook (`WEBHOOK_ROUTES`): cada bot com os seus números.
     pub webhook_routes: Vec<RouteConfig>,
     /// Arquivo com o token do Instagram (`INSTAGRAM_TOKEN_FILE`). Presente: o canal do Instagram
@@ -106,6 +109,8 @@ impl Config {
         config.knowledge_dir = non_empty_var("KNOWLEDGE_DIR").map(PathBuf::from);
         config.mark_read_on_reply =
             non_empty_var("MARK_READ_ON_REPLY").is_none_or(|value| !is_off(&value));
+        config.conversation_log =
+            non_empty_var("CONVERSATION_LOG").is_none_or(|value| !is_off(&value));
         config.instagram_token_file = non_empty_var("INSTAGRAM_TOKEN_FILE").map(PathBuf::from);
         if let Ok(list) = std::env::var("INSTAGRAM_MEDIA_TUNNELS") {
             config.instagram_media_tunnels = Tunnel::parse_list(&list)
@@ -140,6 +145,7 @@ impl Config {
             webhook_routes: Vec::new(),
             knowledge_dir: None,
             mark_read_on_reply: true,
+            conversation_log: true,
             instagram_token_file: None,
             instagram_media_tunnels: vec![Tunnel::Cloudflared, Tunnel::Pinggy],
         })

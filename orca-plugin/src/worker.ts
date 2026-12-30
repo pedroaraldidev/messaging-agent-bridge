@@ -25,6 +25,7 @@ import {
   postId,
   tokenFileContent,
 } from './instagram.ts'
+import { chatOf, messagesRoute, redeliverOf, replyOf } from './attendance.ts'
 import { statusLook } from './status.ts'
 import { Supervisor, type Child } from './supervisor.ts'
 
@@ -97,6 +98,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     bridgeRequest('DELETE', `/instagram/posts/${postId(input)}`)) as never)
   orca.panels.handle('instagram.publishNow', (async (input: unknown) =>
     bridgeRequest('POST', `/instagram/posts/${postId(input)}/publish`)) as never)
+  // Atendimentos: conversas com os bots, a conversa inteira e as ações do painel.
+  orca.panels.handle('chat.list', (async () => bridgeRequest('GET', '/conversations')) as never)
+  orca.panels.handle('chat.messages', (async (input: unknown) => bridgeRequest('GET', messagesRoute(input))) as never)
+  orca.panels.handle('chat.pause', (async (input: unknown) =>
+    bridgeRequest('POST', '/conversations/pause', { chat: chatOf(input) })) as never)
+  orca.panels.handle('chat.resume', (async (input: unknown) =>
+    bridgeRequest('POST', '/conversations/resume', { chat: chatOf(input) })) as never)
+  orca.panels.handle('chat.redeliver', (async (input: unknown) =>
+    bridgeRequest('POST', '/conversations/redeliver', redeliverOf(input))) as never)
+  orca.panels.handle('chat.send', (async (input: unknown) => bridgeRequest('POST', '/messages', replyOf(input))) as never)
+  orca.panels.handle('chat.read', (async (input: unknown) =>
+    bridgeRequest('POST', '/messages/read', { chat: chatOf(input) })) as never)
   orca.panels.handle('bridge.stop', (async () => {
     current().supervisor.stop()
     return statusView()
@@ -184,6 +197,7 @@ async function saveSettings(input: unknown): Promise<unknown> {
     sendJitterSecs: seconds(body.sendJitterSecs, 'sendJitterSecs', existing.sendJitterSecs),
     knowledgeBase: typeof body.knowledgeBase === 'boolean' ? body.knowledgeBase : existing.knowledgeBase,
     markReadOnReply: typeof body.markReadOnReply === 'boolean' ? body.markReadOnReply : existing.markReadOnReply,
+    conversationLog: typeof body.conversationLog === 'boolean' ? body.conversationLog : existing.conversationLog,
     channels:
       typeof body.instagram === 'boolean'
         ? { ...existing.channels, instagram: { enabled: body.instagram } }
@@ -234,6 +248,7 @@ async function statusView(): Promise<unknown> {
       sendJitterSecs: settings.sendJitterSecs,
       knowledgeBase: settings.knowledgeBase,
       markReadOnReply: settings.markReadOnReply,
+      conversationLog: settings.conversationLog,
       instagram: settings.channels.instagram.enabled,
     },
     hasInstagramToken: await exists(instagramTokenFileFor(current().dataDir)),
@@ -277,16 +292,19 @@ async function saveInstagramToken(input: unknown): Promise<unknown> {
 }
 
 /** Chama a API local do bridge pelo painel. Erro da API vira um `Error` com a mensagem dela. */
-async function bridgeRequest(method: string, route: string): Promise<unknown> {
+async function bridgeRequest(method: string, route: string, body?: unknown): Promise<unknown> {
   const { orca } = current()
   const settings = normalizeSettings(await readSettings(settingsFile()))
   const apiToken = await orca.secrets.get(API_TOKEN_KEY)
   if (apiToken === null) throw new Error('o bridge ainda não iniciou')
+  const headers: Record<string, string> = { Authorization: `Bearer ${apiToken}` }
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
   let response: Response
   try {
     response = await deps.fetch(`http://${settings.bind}${route}`, {
       method,
-      headers: { Authorization: `Bearer ${apiToken}` },
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(API_TIMEOUT_MS),
     })
   } catch {

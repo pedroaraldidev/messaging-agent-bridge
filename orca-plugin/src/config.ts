@@ -35,6 +35,11 @@ export type Settings = {
   knowledgeBase: boolean
   /** Quando o bot responde numa conversa, marcar como lidas (tiques azuis) as mensagens dela. */
   markReadOnReply: boolean
+  /**
+   * Registro de atendimentos para o painel: o texto das conversas com os bots, por 30 dias, só
+   * nesta máquina (`conversations.jsonl` ao lado da sessão).
+   */
+  conversationLog: boolean
   channels: Channels
 }
 
@@ -46,6 +51,7 @@ export const DEFAULT_SETTINGS: Settings = {
   sendJitterSecs: 20,
   knowledgeBase: false,
   markReadOnReply: true,
+  conversationLog: true,
   channels: { instagram: { enabled: false } },
 }
 
@@ -67,6 +73,7 @@ export function normalizeSettings(input: unknown): Settings {
     sendJitterSecs: seconds(raw.sendJitterSecs, 'sendJitterSecs', DEFAULT_SETTINGS.sendJitterSecs),
     knowledgeBase: raw.knowledgeBase === true,
     markReadOnReply: raw.markReadOnReply !== false,
+    conversationLog: raw.conversationLog !== false,
     channels: { instagram: { enabled: channelEnabled(raw.channels, 'instagram') } },
   }
 }
@@ -182,6 +189,7 @@ export function bridgeEnv(
     SEND_INTERVAL_SECS: String(settings.sendIntervalSecs),
     SEND_JITTER_SECS: String(settings.sendJitterSecs),
     MARK_READ_ON_REPLY: settings.markReadOnReply ? 'true' : 'false',
+    CONVERSATION_LOG: settings.conversationLog ? 'true' : 'false',
   }
   if (settings.routes.length > 0) {
     env.WEBHOOK_ROUTES = JSON.stringify(

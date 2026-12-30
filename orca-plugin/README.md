@@ -12,14 +12,17 @@ Liga canais a bots do Orca, sem o Messenger Relay. Enquanto o Orca estiver abert
 
 O painel abre em **Conexões**, com um card por canal (estado, conta e detalhes) e o estado do bridge no topo (Pausar/Iniciar). Cada card abre o dashboard do canal:
 
-- **WhatsApp:** recebidas, enviadas, lidas, cliques em botões, editadas/apagadas e conversas no período (7 ou 30 dias), gráfico por dia e últimas ações. Os números vêm de `activity.jsonl` no bridge, que guarda só o tipo, a hora e a conversa de cada evento, nunca o conteúdo. Em Configurações: bots e números, QR de pareamento, base de conhecimento, pausa entre envios, confirmação de leitura e token do webhook.
+- **WhatsApp:** recebidas, enviadas, lidas, cliques em botões, editadas/apagadas e conversas no período (7 ou 30 dias), gráfico por dia e últimas ações. Os números vêm de `activity.jsonl` no bridge, que guarda só o tipo, a hora e a conversa de cada evento, nunca o conteúdo.
+  - **Atendimentos:** a lista das conversas com os bots (filtros: aguardando bot, falhas, pausadas) e a conversa inteira em balões: cliente, bot, você pelo celular e você pelo painel. Cada mensagem do cliente mostra se chegou ao bot. Botões: **Pausar bot e assumir** / **Devolver ao bot**, **Marcar como lida**, **Reenviar ao bot** (também em cada mensagem que falhou ou ficou segurada) e uma caixa para responder. Atualiza a cada 3 s. O texto vem de `conversations.jsonl` no bridge (30 dias, só nesta máquina); dá para desligar em Configurações › Atendimentos (`conversationLog` no `settings.json`).
+  - Em Configurações: bots e números, QR de pareamento, base de conhecimento, pausa entre envios, confirmação de leitura e token do webhook.
 - **Instagram:** publicados, agendados, aguardando aprovação e falhas; próximos posts com o estado da aprovação (publicar já, cancelar); publicados com o link; conta, seguidores e cota de publicação. Em Configurações: ligar o canal, token e ID da conta. Quem cria os posts é a IA, pela API local; o painel não tem formulário de post.
 
 ## Estado atual
 
 - `orca-plugin.json`: manifesto (`trusted-worker`, `pluginApi` 1, `main` em `orca-plugin/src/worker.ts`, painel em `orca-plugin/panel/index.html`).
-- `src/worker.ts`: `activate` roda o bridge e registra os handlers do painel (`bridge.status`, `bridge.saveSettings`, `bridge.saveWebhookToken`, `bridge.start`, `bridge.stop`, `bridge.deleteKnowledge` e, do Instagram, `instagram.saveToken`, `instagram.posts`, `instagram.cancel`, `instagram.publishNow`). `deactivate` para o processo.
+- `src/worker.ts`: `activate` roda o bridge e registra os handlers do painel (`bridge.status`, `bridge.saveSettings`, `bridge.saveWebhookToken`, `bridge.start`, `bridge.stop`, `bridge.deleteKnowledge` e, do Instagram, `instagram.saveToken`, `instagram.posts`, `instagram.cancel`, `instagram.publishNow`), e dos atendimentos (`chat.list`, `chat.messages`, `chat.pause`, `chat.resume`, `chat.redeliver`, `chat.send`, `chat.read`). `deactivate` para o processo.
 - `src/config.ts`: valida `settings.json` (inclusive os canais), lê e grava as rotas do painel, e monta o ambiente do bridge. Sem I/O.
+- `src/attendance.ts`: valida o que o painel manda nos atendimentos (conversa, resposta, reenvio). Sem I/O.
 - `src/instagram.ts`: arquivo do token do Instagram (token e ID da conta) e ids de post vindos do painel. Sem I/O.
 - `src/supervisor.ts`: reinicia o processo com espera crescente (1 s a 60 s) e zera a espera depois de 5 min rodando.
 - `panel/index.html`: painel em HTML e JavaScript puro, sem etapa de build. Atualiza o status a cada 2 s.
@@ -58,6 +61,7 @@ O painel grava `settings.json` na pasta de dados do plugin:
 - `bind` (opcional): só `127.0.0.1:porta`.
 - `sendIntervalSecs` (padrão `20`) e `sendJitterSecs` (padrão `20`): pausa entre envios pela API a números diferentes, mais uma variação aleatória de até `sendJitterSecs`. Respostas a quem já escreveu para o bot saem na hora. `0` nos dois desliga. Também dá para mudar no painel, em "Pausa entre envios pela API".
 - `knowledgeBase` (padrão `false`): usa as mensagens do WhatsApp como base de conhecimento local, gravada em `knowledge\` na mesma pasta (`%LOCALAPPDATA%\messaging-agent-bridge\knowledge\` no Windows), um JSONL por conversa. No painel, fica na seção "3. Conectar telefone". O histórico antigo só vem numa pareação nova, e o painel avisa antes de salvar. O bridge nunca desconecta a sessão sozinho. Com a opção desligada, o painel oferece apagar a base. Nada da base vai aos bots.
+- `conversationLog` (padrão `true`): registro de atendimentos (aba Atendimentos). Guarda o texto das conversas com os bots por 30 dias em `conversations.jsonl`, na mesma pasta. `false` desliga.
 - `markReadOnReply` (padrão `true`): quando o bot envia uma mensagem ou imagem para uma conversa, marca como lidas (tiques azuis) as mensagens recebidas dela. No painel, fica em "Confirmação de leitura". Para marcar sem responder, use `POST /messages/read` (ver o README do repositório).
 
 - `channels.instagram.enabled` (padrão `false`): liga o canal Instagram. Com token do Facebook (`EAA…`) sem Página ligada à conta, informe também o ID da conta do Instagram no painel; ele vai no mesmo arquivo do token (`userId`). No painel, é a caixa "Ligar o canal Instagram"; mudar reinicia o bridge, sem perder a sessão do WhatsApp.

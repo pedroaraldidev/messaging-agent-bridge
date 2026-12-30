@@ -7,7 +7,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use crate::application::ports::WebhookPort;
+use crate::application::ports::{AttendancePort, WebhookPort};
+use crate::domain::attendance::Delivery;
 use crate::domain::chat::is_private_chat;
 use crate::domain::message::{Content, IncomingMessage, Media, MediaKind};
 
@@ -39,19 +40,33 @@ pub struct Route<W: WebhookPort> {
 
 pub struct ForwardToWebhookUseCase<W: WebhookPort> {
     routes: Vec<Route<W>>,
+    /// Registro do atendimento (painel); `None` quando desligado.
+    attendance: Option<Arc<dyn AttendancePort>>,
 }
 
 impl<W: WebhookPort> ForwardToWebhookUseCase<W> {
     /// As rotas são testadas na ordem; a primeira que admite o remetente recebe a mensagem.
     pub fn new(routes: Vec<Route<W>>) -> Self {
-        Self { routes }
+        Self {
+            routes,
+            attendance: None,
+        }
+    }
+
+    /// Anota cada mensagem que vai a um bot e o resultado da entrega, e segura as conversas
+    /// pausadas no painel.
+    pub fn with_attendance(mut self, attendance: Arc<dyn AttendancePort>) -> Self {
+        self.attendance = Some(attendance);
+        self
     }
 
     /// Lê as mensagens até o canal fechar. Cada uma sai sozinha, sem agrupar.
-    pub async fn run(self, mut incoming: broadcast::Receiver<IncomingMessage>) {
+    pub async fn run(self: Arc<Self>, mut incoming: broadcast::Receiver<IncomingMessage>) {
         loop {
             match incoming.recv().await {
-                Ok(message) => self.deliver(&message).await,
+                Ok(message) => {
+                    self.deliver(&message).await;
+                }
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
                     tracing::warn!("{missed} mensagens não foram entregues ao webhook a tempo");
                 }
@@ -60,12 +75,35 @@ impl<W: WebhookPort> ForwardToWebhookUseCase<W> {
         }
     }
 
-    async fn deliver(&self, message: &IncomingMessage) {
+    /// Entrega uma mensagem nova à primeira rota que a admite, anotando-a no atendimento. Numa
+    /// conversa pausada, só anota. Devolve `false` se nenhuma rota a admitiu.
+    pub async fn deliver(&self, message: &IncomingMessage) -> bool {
+        self.deliver_inner(message, true).await
+    }
+
+    /// Manda de novo ao bot uma mensagem já anotada (o painel pede depois de uma falha), mesmo
+    /// com a conversa pausada. Só o resultado é anotado.
+    pub async fn redeliver(&self, message: &IncomingMessage) -> bool {
+        self.deliver_inner(message, false).await
+    }
+
+    async fn deliver_inner(&self, message: &IncomingMessage, fresh: bool) -> bool {
         for (index, route) in self.routes.iter().enumerate() {
             if let Some(payload) = payload(message, &route.audience) {
+                if let (Some(attendance), true) = (&self.attendance, fresh) {
+                    attendance.incoming(message);
+                    if attendance.is_paused(&message.chat) {
+                        tracing::info!(id = %message.id, "conversa pausada no painel: não vai ao bot");
+                        attendance.delivery(message, Delivery::Paused);
+                        return true;
+                    }
+                }
                 tracing::info!(id = %message.id, route = index + 1, "casou com a rota; enviando ao webhook");
-                send(route.webhook.as_ref(), message, &payload.to_string()).await;
-                return;
+                let outcome = send(route.webhook.as_ref(), message, &payload.to_string()).await;
+                if let Some(attendance) = &self.attendance {
+                    attendance.delivery(message, outcome);
+                }
+                return true;
             }
         }
         // O motivo, para quem configura as rotas. Nunca a URL do webhook.
@@ -79,27 +117,33 @@ impl<W: WebhookPort> ForwardToWebhookUseCase<W> {
             format!("conversa {} não é privada", message.chat)
         };
         tracing::info!(id = %message.id, "nenhuma rota: {reason}");
+        false
     }
 }
 
-/// Entrega o corpo ao webhook, com novas tentativas.
-async fn send<W: WebhookPort>(webhook: &W, message: &IncomingMessage, body: &str) {
+/// Entrega o corpo ao webhook, com novas tentativas. Devolve como terminou.
+async fn send<W: WebhookPort>(webhook: &W, message: &IncomingMessage, body: &str) -> Delivery {
     let mut delay = Duration::from_secs(1);
-    for attempt in 1..=MAX_ATTEMPTS {
+    let mut attempt = 1;
+    loop {
         match webhook.post(body).await {
             Ok(()) => {
                 tracing::info!(id = %message.id, attempt, "webhook aceitou a mensagem");
-                return;
+                return Delivery::Delivered { attempts: attempt };
             }
-            Err(e) if attempt == MAX_ATTEMPTS => {
+            Err(e) if attempt >= MAX_ATTEMPTS => {
                 // Sem conteúdo da mensagem no log: só o id e o motivo.
                 tracing::warn!("webhook recusou a mensagem {}: {e}", message.id);
-                return;
+                return Delivery::Failed {
+                    attempts: attempt,
+                    error: e.to_string(),
+                };
             }
             Err(e) => {
                 tracing::info!("tentativa {attempt} do webhook falhou: {e}");
                 tokio::time::sleep(delay).await;
                 delay *= 2;
+                attempt += 1;
             }
         }
     }
@@ -344,7 +388,7 @@ mod tests {
             webhook: Arc::clone(&webhook),
             audience: allowed(),
         }]);
-        let task = tokio::spawn(use_case.run(rx));
+        let task = tokio::spawn(Arc::new(use_case).run(rx));
 
         tx.send(text(&chat, &chat, "oi")).unwrap();
         drop(tx);
@@ -374,7 +418,7 @@ mod tests {
                 audience: Audience::Anyone,
             },
         ]);
-        let task = tokio::spawn(use_case.run(rx));
+        let task = tokio::spawn(Arc::new(use_case).run(rx));
 
         let owner = format!("{OWNER}@s.whatsapp.net");
         let stranger = "5511888000001@s.whatsapp.net";
@@ -389,5 +433,91 @@ mod tests {
         assert_eq!(b.len(), 1);
         assert!(a[0].contains(r#""text":"oi""#));
         assert!(b[0].contains(r#""text":"olá""#));
+    }
+
+    /// Registro de atendimento em memória, com a conversa pausada ou não.
+    struct FakeAttendance {
+        paused: bool,
+        events: Mutex<Vec<String>>,
+    }
+
+    impl AttendancePort for FakeAttendance {
+        fn is_paused(&self, _chat: &str) -> bool {
+            self.paused
+        }
+        fn incoming(&self, message: &IncomingMessage) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("in {}", message.id));
+        }
+        fn delivery(&self, message: &IncomingMessage, outcome: Delivery) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("{} {outcome:?}", message.id));
+        }
+    }
+
+    fn webhook(failures: u32) -> Arc<FlakyWebhook> {
+        Arc::new(FlakyWebhook {
+            failures_left: Mutex::new(failures),
+            bodies: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[tokio::test]
+    async fn notes_the_delivery_and_holds_paused_conversations() {
+        let chat = format!("{OWNER}@s.whatsapp.net");
+        for paused in [false, true] {
+            let bot = webhook(1);
+            let attendance = Arc::new(FakeAttendance {
+                paused,
+                events: Mutex::new(Vec::new()),
+            });
+            let use_case = ForwardToWebhookUseCase::new(vec![Route {
+                webhook: Arc::clone(&bot),
+                audience: allowed(),
+            }])
+            .with_attendance(Arc::clone(&attendance) as Arc<dyn AttendancePort>);
+
+            assert!(use_case.deliver(&text(&chat, &chat, "oi")).await);
+            let events = attendance.events.lock().unwrap().clone();
+            if paused {
+                assert!(bot.bodies.lock().unwrap().is_empty());
+                assert_eq!(events, vec!["in 3EB0A1", "3EB0A1 Paused"]);
+            } else {
+                assert_eq!(bot.bodies.lock().unwrap().len(), 2);
+                assert_eq!(
+                    events,
+                    vec!["in 3EB0A1", "3EB0A1 Delivered { attempts: 2 }"]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn redelivery_goes_to_the_bot_even_when_paused_and_is_not_noted_again() {
+        let chat = format!("{OWNER}@s.whatsapp.net");
+        let bot = webhook(0);
+        let attendance = Arc::new(FakeAttendance {
+            paused: true,
+            events: Mutex::new(Vec::new()),
+        });
+        let use_case = ForwardToWebhookUseCase::new(vec![Route {
+            webhook: Arc::clone(&bot),
+            audience: allowed(),
+        }])
+        .with_attendance(Arc::clone(&attendance) as Arc<dyn AttendancePort>);
+
+        assert!(use_case.redeliver(&text(&chat, &chat, "oi")).await);
+        assert_eq!(bot.bodies.lock().unwrap().len(), 1);
+        assert_eq!(
+            *attendance.events.lock().unwrap(),
+            vec!["3EB0A1 Delivered { attempts: 1 }"]
+        );
+
+        let stranger = "5511888000001@s.whatsapp.net";
+        assert!(!use_case.redeliver(&text(stranger, stranger, "oi")).await);
     }
 }
