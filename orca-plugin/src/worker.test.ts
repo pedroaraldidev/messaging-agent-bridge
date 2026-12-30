@@ -690,3 +690,28 @@ test('instagram: contas com grupos, bot e token próprio; a principal não sai',
   assert.equal(after.accounts.length, 1)
   await assert.rejects(stat(token))
 })
+
+test('instagram: cada conta fala com as rotas dela; a principal, com as de sempre', async () => {
+  useDeps(deps())
+  const { orca, handlers } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  const calls: string[] = []
+  fetchImpl = async (url, init) => {
+    calls.push(`${init?.method ?? 'GET'} ${url}`)
+    return Response.json([])
+  }
+  await handlers.get('instagram.posts')!({ account: 'loja' })
+  await handlers.get('instagram.account')!({ account: 'loja' })
+  await handlers.get('instagram.cancel')!({ account: 'loja', id: 'ig1' })
+  await handlers.get('instagram.publishNow')!({ account: 'loja', id: 'ig2' })
+  await handlers.get('instagram.posts')!({ account: 'principal' })
+  assert.deepEqual(calls, [
+    'GET http://127.0.0.1:8080/instagram/loja/posts',
+    'GET http://127.0.0.1:8080/instagram/loja/account',
+    'DELETE http://127.0.0.1:8080/instagram/loja/posts/ig1',
+    'POST http://127.0.0.1:8080/instagram/loja/posts/ig2/publish',
+    'GET http://127.0.0.1:8080/instagram/posts',
+  ])
+  await assert.rejects(handlers.get('instagram.posts')!({ account: '../x' }), /conta inválida/)
+})

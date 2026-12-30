@@ -3,6 +3,7 @@ import path from 'node:path'
 import { test } from 'node:test'
 import {
   accountFromPanel,
+  accountRoute,
   accountTokenFileFor,
   accountsFileContent,
   cleanHashtags,
@@ -103,4 +104,13 @@ test('contas: troca pelo id, acrescenta nova e não remove a principal', () => {
   assert.equal(upsertAccount(two, { ...loja, name: 'Outra' })[1].name, 'Outra')
   assert.deepEqual(removeAccount(two, 'loja').map((a) => a.id), ['principal'])
   assert.throws(() => removeAccount(two, 'principal'), /principal/)
+})
+
+test('rota da conta: a principal (ou nenhuma) usa /instagram; as outras, /instagram/<id>', () => {
+  assert.equal(accountRoute({}), '/instagram')
+  assert.equal(accountRoute(null), '/instagram')
+  assert.equal(accountRoute({ account: '' }), '/instagram')
+  assert.equal(accountRoute({ account: 'principal' }), '/instagram')
+  assert.equal(accountRoute({ account: ' Loja ' }), '/instagram/loja')
+  for (const account of ['posts', '../x', 'a b', 5]) assert.throws(() => accountRoute({ account }), /conta inválida/)
 })

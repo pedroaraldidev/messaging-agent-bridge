@@ -204,3 +204,15 @@ export function slug(name: string): string {
 function emptyAccount(id: string): IgAccount {
   return { id, name: '', niche: '', hashtags: [], groups: [], botUrl: null }
 }
+
+/**
+ * Prefixo das rotas do bridge para a conta pedida pelo painel (`account`): a principal (ou nenhuma)
+ * usa `/instagram`, como sempre; as outras, `/instagram/<id>`.
+ */
+export function accountRoute(input: unknown): string {
+  const raw = objectOf(input).account
+  if (raw === undefined || raw === null || raw === '' || raw === MAIN_ACCOUNT) return '/instagram'
+  const id = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (!validId(id)) throw new Error('conta inválida')
+  return `/instagram/${id}`
+}

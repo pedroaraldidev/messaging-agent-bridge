@@ -293,8 +293,8 @@
     <!-- Instagram -->
     <section id="page-instagram" hidden>
       <button class="back" type="button" data-go="">← Conexões</button>
-      <div class="head"><div><h1>Instagram</h1><p id="ig-sub" class="sub"></p></div></div>
-      <div class="tabs"><button class="tab on" data-tab="ig-overview" type="button">Visão geral</button><button class="tab" data-tab="ig-settings" type="button">Configurações</button></div>
+      <div class="head"><div><h1 id="ig-title">Instagram</h1><p id="ig-sub" class="sub"></p></div></div>
+      <div class="tabs" id="ig-tabs"><button class="tab on" data-tab="ig-overview" type="button">Visão geral</button><button class="tab" data-tab="ig-settings" type="button">Configurações</button></div>
 
       <div id="ig-overview">
         <div id="ig-kpis" class="kpis"></div>
@@ -308,12 +308,12 @@
       </div>
 
       <div id="ig-settings" hidden>
-        <div class="panel">
+        <div class="panel ig-main-only">
           <h2>Canal</h2>
           <label class="check"><input id="ig-enabled" type="checkbox" /> Ligar o Instagram (publicar e agendar posts)</label>
           <p class="hint">API oficial da Meta, conta profissional. Ligar ou desligar reinicia o bridge; a sessão do WhatsApp continua.</p>
         </div>
-        <div class="panel">
+        <div class="panel ig-main-only">
           <h2>Token da conta principal</h2>
           <div class="field"><span>Token (IGAA… ou EAA…)</span><input id="ig-token" type="password" autocomplete="off" /></div>
           <div class="field"><span>ID da conta do Instagram (para token EAA…)</span><input id="ig-user" inputmode="numeric" autocomplete="off" /></div>
@@ -322,11 +322,10 @@
           <button id="clear-ig-token" class="btn" type="button">Remover token</button>
         </div>
         <div class="panel">
-          <h2>Contas, grupos e bot</h2>
-          <p class="muted">Cada conta do Instagram pode ter grupos do WhatsApp do projeto. No grupo, a equipe pede posts (foto com <b>story</b> na legenda, ou em texto para o bot), e a prévia volta lá com Aprovar, Ajustar e Recusar. Sem aprovação, não publica. O nicho e as hashtags orientam o bot a sugerir temas do que está bombando.</p>
+          <h2 id="ig-conn-title">Grupos, bot e nicho desta conta</h2>
+          <p class="muted">No grupo do WhatsApp do projeto, a equipe pede posts (foto com <b>story</b> na legenda, ou em texto para o bot), e a prévia volta lá com Aprovar, Ajustar e Recusar. Sem aprovação, não publica. O nicho e as hashtags orientam o bot a sugerir temas do que está bombando.</p>
           <div id="ig-accounts" class="list"></div>
           <div id="ig-account-form" hidden></div>
-          <button id="ig-add-account" class="btn" type="button">➕ Adicionar conta</button>
         </div>
       </div>
     </section>
@@ -402,12 +401,16 @@ function wave(colors) {
 /* ---------- navegação ---------- */
 function route() { return (location.hash || '').replace('#', ''); }
 function go(page) { location.hash = page ? '#' + page : ''; }
+/** Instagram: `#instagram` é a conta principal; `#instagram/<id>`, as outras; `#instagram/nova`, o cadastro. */
+function igPage() { const r = route(); return r === 'instagram' || r.startsWith('instagram/'); }
+function igId() { const r = route(); return r.startsWith('instagram/') ? r.slice('instagram/'.length) : 'principal'; }
+function igLink(id) { return id === 'principal' ? 'instagram' : 'instagram/' + id; }
 window.addEventListener('hashchange', () => { showPage(); refreshPage(); });
 function showPage() {
   const page = route();
   $('page-home').hidden = page !== '';
   $('page-whatsapp').hidden = page !== 'whatsapp';
-  $('page-instagram').hidden = page !== 'instagram';
+  $('page-instagram').hidden = !igPage();
 }
 document.addEventListener('click', (e) => {
   const back = e.target.closest('[data-go]');
@@ -439,20 +442,39 @@ function renderHome(v) {
       h('button', { class: 'btn', type: 'button', onclick: () => go('whatsapp') }, '⚙️ Abrir'),
       h('button', { class: 'btn', type: 'button', onclick: () => showError('Para desconectar o WhatsApp, remova este aparelho no celular: Aparelhos conectados. O bridge não desconecta a sessão sozinho.') }, '⛓️ Desconectar')));
 
-  const ig = h('div', { class: 'card', html: wave(['#fd5949', '#d6249f', '#8a3ab9']) },
+  const igCard = (title, pill, accountLine, rows, actions) => h('div', { class: 'card', html: wave(['#fd5949', '#d6249f', '#8a3ab9']) },
     h('div', { class: 'logo ig', html: ICONS.ig }),
-    h('div', { class: 'card-title' }, h('b', {}, 'Instagram'), h('span', { class: 'pill ' + igState[0] }, h('span', { class: 'dot ' + igState[0] }), igState[1])),
-    h('div', { class: 'account' }, (igChannel && igChannel.account) || (s.instagram ? 'Conta não conectada' : 'Canal desligado')),
-    h('div', { class: 'rows' },
-      h('div', { class: 'row' }, h('span', {}, '👤 Tipo de conta'), h('b', {}, (state.account && state.account.accountType) ? state.account.accountType.toLowerCase().replace(/^./, (c) => c.toUpperCase()) : 'Profissional')),
-      h('div', { class: 'row' }, h('span', {}, '🗓️ Publicações'), h('b', {}, s.instagram ? `${scheduled} agendada(s) · com aprovação` : '—'))),
-    h('div', { class: 'actions' },
-      h('button', { class: 'btn', type: 'button', onclick: () => go('instagram') }, '⚙️ Abrir'),
-      s.instagram && igState[0] === 'ok'
-        ? h('button', { class: 'btn', type: 'button', onclick: () => act(() => call('bridge.saveSettings', { routes: s.routes, instagram: false })) }, '⛓️ Desligar')
-        : h('button', { class: 'btn primary', type: 'button', onclick: () => { go('instagram'); setTimeout(() => document.querySelector('[data-tab="ig-settings"]').click(), 50); } }, '🔗 Conectar')));
+    h('div', { class: 'card-title' }, h('b', {}, title), h('span', { class: 'pill ' + pill[0] }, h('span', { class: 'dot ' + pill[0] }), pill[1])),
+    h('div', { class: 'account' }, accountLine),
+    h('div', { class: 'rows' }, ...rows.map(([k, val]) => h('div', { class: 'row' }, h('span', {}, k), h('b', {}, val)))),
+    h('div', { class: 'actions' }, ...actions));
 
-  $('cards').replaceChildren(wa, ig);
+  // Instagram desligado: um card só, para ligar o canal.
+  if (!s.instagram) {
+    $('cards').replaceChildren(wa, igCard('Instagram', igState, 'Canal desligado', [['🗓️ Publicações', '—']], [
+      h('button', { class: 'btn', type: 'button', onclick: () => go('instagram') }, '⚙️ Abrir'),
+      h('button', { class: 'btn primary', type: 'button', onclick: () => act(() => call('bridge.saveSettings', { routes: s.routes, instagram: true })) }, '🔗 Ligar'),
+    ]));
+    return;
+  }
+  // Uma conexão por conta do Instagram; a principal sempre existe.
+  const accounts = (ig.data && ig.data.accounts && ig.data.accounts.length)
+    ? ig.data.accounts
+    : [{ id: 'principal', main: true, name: '', groups: [], bot: null, hasToken: !!v.hasInstagramToken }];
+  const cards = accounts.map((a) => {
+    const main = a.main || a.id === 'principal';
+    const username = a.username || (main && igChannel && igChannel.account ? igChannel.account.replace(/^@/, '') : null);
+    const pill = main ? igState : username ? ['ok', 'Conectado'] : a.hasToken ? ['wait', 'Verificando…'] : ['wait', 'Falta o token'];
+    return igCard(a.name || (main ? 'Instagram' : a.id), pill, username ? '@' + username : (a.hasToken ? 'Conta ainda não confirmada' : 'Salve o token da conta'), [
+      ['👥 Grupos do projeto', a.groups && a.groups.length ? a.groups.map((g) => g.name || 'grupo').join(', ') : 'Nenhum'],
+      ['🤖 Bot', a.bot === null || a.bot === undefined ? 'Nenhum' : 'Bot ' + (a.bot + 1)],
+      ['🗓️ Publicações', main ? scheduled + ' agendada(s) · com aprovação' : 'com aprovação'],
+    ], [
+      h('button', { class: 'btn', type: 'button', onclick: () => go(igLink(a.id)) }, '⚙️ Abrir'),
+      h('button', { class: 'btn', type: 'button', onclick: () => openIgSettings(a.id) }, '🛠️ Configurar'),
+    ]);
+  });
+  $('cards').replaceChildren(wa, ...cards);
 }
 
 /* ---------- WhatsApp ---------- */
@@ -548,12 +570,25 @@ function postRow(p, withActions) {
       withActions && (p.status === 'scheduled' || p.status === 'failed') ? h('button', { class: 'btn small', type: 'button', onclick: () => postAction('instagram.publishNow', p.id) }, p.status === 'failed' ? 'Tentar de novo' : 'Publicar já') : null,
       withActions && p.status === 'scheduled' ? h('button', { class: 'btn small', type: 'button', onclick: () => postAction('instagram.cancel', p.id) }, 'Cancelar') : null));
 }
-async function postAction(name, id) { try { await call(name, { id }); await loadInstagram(); renderInstagram(state.lastView); } catch (err) { showError(err); } }
+async function postAction(name, id) { try { await call(name, { id, account: igId() }); await loadInstagram(); renderInstagram(state.lastView); } catch (err) { showError(err); } }
 function renderInstagram(v) {
   if (!v) return;
   const s = v.settings || {};
   const ch = (v.channels || []).find((c) => c.id === 'instagram');
-  $('ig-sub').textContent = !s.instagram ? 'Canal desligado' : ch && ch.state === 'connected' ? `${ch.account} · conectado` : (ch && ch.detail) || 'Sem conexão com a conta';
+  const here = currentAccount();
+  const isMain = igId() === 'principal';
+  $('ig-title').textContent = igId() === 'nova' ? 'Nova conexão do Instagram' : (here && here.name) || (isMain ? 'Instagram' : igId());
+  for (const el of document.querySelectorAll('.ig-main-only')) el.hidden = !isMain;
+  $('ig-tabs').hidden = igId() === 'nova';
+  if (igId() === 'nova') {
+    $('ig-overview').hidden = true; $('ig-settings').hidden = false;
+    $('ig-sub').textContent = 'Conta profissional, com token da Meta. Ela vira uma conexão própria, com grupos, bot e posts separados.';
+    if (!ig.editing) editAccount(null);
+    return;
+  }
+  $('ig-sub').textContent = !s.instagram ? 'Canal desligado'
+    : isMain ? (ch && ch.state === 'connected' ? `${ch.account} · conectado` : (ch && ch.detail) || 'Sem conexão com a conta')
+    : here && here.username ? `@${here.username} · conectado` : here && here.hasToken ? 'Token salvo, conta ainda não confirmada' : 'Falta salvar o token da conta';
   const posts = state.posts;
   const monthAgo = Date.now() / 1000 - 30 * 86400;
   const published = posts.filter((p) => p.status === 'published');
@@ -726,8 +761,14 @@ async function sendReply() {
 /* ---------- dados ---------- */
 async function loadActivity() { try { state.activity = await orca.plugin.request('bridge.activity', { days: state.days }) || []; } catch { state.activity = []; } }
 async function loadInstagram() {
-  try { state.posts = await orca.plugin.request('instagram.posts', {}) || []; } catch { state.posts = []; }
-  try { state.account = await orca.plugin.request('instagram.account', {}); state.accountError = null; } catch (err) { state.account = null; state.accountError = err && err.message; }
+  const account = igPage() ? igId() : 'principal';
+  if (account === 'nova') { state.posts = []; state.account = null; return; }
+  try { state.posts = await orca.plugin.request('instagram.posts', { account }) || []; } catch { state.posts = []; }
+  try { state.account = await orca.plugin.request('instagram.account', { account }); state.accountError = null; } catch (err) { state.account = null; state.accountError = err && err.message; }
+}
+/** Contas do Instagram para os cards e as páginas, sem mostrar erro na tela a cada volta. */
+async function loadAccountsQuiet() {
+  try { ig.data = await orca.plugin.request('instagram.accounts', {}); } catch (err) { if (!ig.data) ig.data = { accounts: [], bots: [], error: err && err.message }; }
 }
 function render(v) {
   state.lastView = v;
@@ -737,7 +778,7 @@ function render(v) {
   if (v.error) showError(v.error);
   renderHome(v);
   if (route() === 'whatsapp') renderWhatsApp(v);
-  if (route() === 'instagram') renderInstagram(v);
+  if (igPage()) renderInstagram(v);
 }
 let tick = 0;
 async function refresh() {
@@ -745,7 +786,7 @@ async function refresh() {
   try {
     const v = await orca.plugin.request('bridge.status', {});
     if (chatsVisible()) await loadChats();
-    if (tick % 10 === 0) { if (route() === 'whatsapp') await loadActivity(); if ((v.settings || {}).instagram) await loadInstagram(); }
+    if (tick % 10 === 0) { if (route() === 'whatsapp') await loadActivity(); if ((v.settings || {}).instagram) { await loadInstagram(); await loadAccountsQuiet(); } }
     tick++;
     render(v);
   } catch (err) { showError(err); }
@@ -758,9 +799,18 @@ $('help').addEventListener('click', () => { $('helpbox').hidden = false; });
 $('help-close').addEventListener('click', () => { $('helpbox').hidden = true; });
 $('new-conn').addEventListener('click', () => {
   const s = (state.lastView && state.lastView.settings) || {};
-  const options = [];
-  if (!s.instagram) options.push(h('button', { class: 'btn', style: 'width:100%;justify-content:flex-start;margin:6px 0', type: 'button', onclick: () => { $('picker').hidden = true; act(() => call('bridge.saveSettings', { routes: s.routes, instagram: true })).then(() => go('instagram')); } }, '📸 Instagram: publicar e agendar posts'));
-  $('picker-list').replaceChildren(...(options.length ? options : [h('p', { class: 'muted' }, 'Todos os canais disponíveis já estão conectados. Novos canais (como DMs do Instagram) aparecem aqui quando estiverem prontos.')]));
+  const option = (icon, title, text, onclick, disabled) => h('button', { class: 'btn', style: 'width:100%;justify-content:flex-start;text-align:left;margin:6px 0;padding:12px 14px', type: 'button', disabled: !!disabled, onclick },
+    h('span', { style: 'font-size:22px' }, icon), h('span', {}, h('b', {}, title), h('div', { class: 'muted', style: 'font-weight:400;font-size:12px' }, text)));
+  $('picker-list').replaceChildren(
+    option('📸', 'Instagram', 'Outra conta profissional, com seus próprios grupos, bot e posts.', async () => {
+      $('picker').hidden = true;
+      ig.editing = null;
+      if (!s.instagram) await act(() => call('bridge.saveSettings', { routes: s.routes, instagram: true }));
+      await loadAccountsQuiet();
+      go('instagram/nova');
+    }),
+    option('💬', 'WhatsApp', 'Outro número: ainda não. O bridge segura uma sessão do WhatsApp por vez; a atual continua como está.', null, true),
+  );
   $('picker').hidden = false;
 });
 $('picker-close').addEventListener('click', () => { $('picker').hidden = true; });
@@ -806,7 +856,7 @@ function renderAccounts() {
   const box = $('ig-accounts');
   if (!ig.data) { box.replaceChildren(h('div', { class: 'empty' }, 'Carregando…')); return; }
   if (ig.data.error) { box.replaceChildren(h('div', { class: 'empty' }, ig.data.error)); return; }
-  box.replaceChildren(...ig.data.accounts.map((a) => h('div', { class: 'panel', style: 'margin:8px 0' },
+  box.replaceChildren(...ig.data.accounts.filter((a) => a.id === igId()).map((a) => h('div', { class: 'panel', style: 'margin:8px 0' },
     h('div', { class: 'row' },
       h('span', {}, h('b', {}, a.name || (a.main ? 'Conta principal' : a.id)), a.username ? ` @${a.username}` : ''),
       h('span', { class: 'pill ' + (a.hasToken ? 'ok' : 'wait') }, a.hasToken ? 'Token salvo' : 'Falta o token')),
@@ -815,7 +865,7 @@ function renderAccounts() {
     a.niche || a.hashtags.length ? h('div', { class: 'muted' }, `🎯 ${a.niche || '—'}${a.hashtags.length ? ' · ' + a.hashtags.map((t) => '#' + t).join(' ') : ''}`) : null,
     h('div', { style: 'margin-top:8px;display:flex;gap:8px' },
       h('button', { class: 'btn small', type: 'button', onclick: () => editAccount(a) }, '✏️ Editar'),
-      a.main ? null : h('button', { class: 'btn small danger', type: 'button', onclick: () => removeAccount(a) }, 'Remover')))));
+      a.main ? null : h('button', { class: 'btn small danger', type: 'button', onclick: () => removeAccount(a) }, 'Remover esta conexão')))));
 }
 async function editAccount(account) {
   ig.editing = account || { id: '', name: '', niche: '', hashtags: [], groups: [], bot: null, main: false };
@@ -849,14 +899,19 @@ async function editAccount(account) {
   save.addEventListener('click', async () => {
     save.disabled = true;
     try {
+      const before = new Set(((ig.data && ig.data.accounts) || []).map((x) => x.id));
       ig.data = await call('instagram.saveAccount', {
         id: a.id, name: name.value, niche: niche.value, hashtags: tags.value, groups: [...chosen],
         bot: bot.value === '' ? null : Number(bot.value), token: token.value, userId: user.value,
       });
-      ig.editing = null; $('ig-account-form').hidden = true; renderAccounts();
+      ig.editing = null; $('ig-account-form').hidden = true;
+      // Conta nova: vira uma conexão própria e abre o dashboard dela.
+      const created = !a.id && ig.data.accounts.find((x) => !before.has(x.id));
+      if (created) { go(igLink(created.id)); return; }
+      renderAccounts();
     } catch (err) { showError(err); } finally { save.disabled = false; }
   });
-  const cancel = h('button', { class: 'btn', type: 'button', onclick: () => { ig.editing = null; $('ig-account-form').hidden = true; } }, 'Cancelar');
+  const cancel = h('button', { class: 'btn', type: 'button', onclick: () => { ig.editing = null; $('ig-account-form').hidden = true; if (igId() === 'nova') go(''); } }, 'Cancelar');
   $('ig-account-form').replaceChildren(h('div', { class: 'panel', style: 'margin:8px 0' },
     h('h2', {}, a.id ? `Editar ${a.name || (a.main ? 'conta principal' : a.id)}` : 'Nova conta'),
     field('Nome', name, a.main ? 'A conta principal usa o token salvo acima.' : null),
@@ -871,9 +926,12 @@ async function editAccount(account) {
   name.focus();
 }
 async function removeAccount(account) {
-  try { ig.data = await call('instagram.deleteAccount', { id: account.id }); renderAccounts(); } catch (err) { showError(err); }
+  try { ig.data = await call('instagram.deleteAccount', { id: account.id }); go(''); } catch (err) { showError(err); }
 }
-$('ig-add-account').addEventListener('click', () => editAccount(null));
+/** A conta da página aberta, se já carregada. */
+function currentAccount() { return ((ig.data && ig.data.accounts) || []).find((a) => a.id === igId()) || null; }
+/** Abre as configurações de uma conta. */
+function openIgSettings(id) { go(igLink(id)); setTimeout(() => { document.querySelector('[data-tab="ig-settings"]').click(); }, 60); }
 document.querySelector('[data-tab="ig-settings"]').addEventListener('click', () => loadAccounts());
 
 $('convlog').addEventListener('change', () => act(() => call('bridge.saveSettings', { routes: state.lastView.settings.routes, conversationLog: $('convlog').checked })));

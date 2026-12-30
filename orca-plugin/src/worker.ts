@@ -22,6 +22,7 @@ import {
   accountFromPanel,
   accountId,
   accountsFileContent,
+  accountRoute,
   accountsFileFor,
   accountTokenFileFor,
   instagramTokenFileFor,
@@ -103,14 +104,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('instagram.saveAccount', (async (input: unknown) => saveAccount(input)) as never)
   orca.panels.handle('instagram.deleteAccount', (async (input: unknown) => deleteAccount(input)) as never)
   orca.panels.handle('whatsapp.groups', (async () => bridgeRequest('GET', '/groups')) as never)
-  orca.panels.handle('instagram.posts', (async () => bridgeRequest('GET', '/instagram/posts')) as never)
-  orca.panels.handle('instagram.account', (async () => bridgeRequest('GET', '/instagram/account')) as never)
+  orca.panels.handle('instagram.posts', (async (input: unknown) => bridgeRequest('GET', `${accountRoute(input)}/posts`)) as never)
+  orca.panels.handle('instagram.account', (async (input: unknown) => bridgeRequest('GET', `${accountRoute(input)}/account`)) as never)
   orca.panels.handle('bridge.activity', (async (input: unknown) =>
     bridgeRequest('GET', `/activity?since=${Math.floor(deps.now() / 1000) - activityDays(input) * 86_400}`)) as never)
   orca.panels.handle('instagram.cancel', (async (input: unknown) =>
-    bridgeRequest('DELETE', `/instagram/posts/${postId(input)}`)) as never)
+    bridgeRequest('DELETE', `${accountRoute(input)}/posts/${postId(input)}`)) as never)
   orca.panels.handle('instagram.publishNow', (async (input: unknown) =>
-    bridgeRequest('POST', `/instagram/posts/${postId(input)}/publish`)) as never)
+    bridgeRequest('POST', `${accountRoute(input)}/posts/${postId(input)}/publish`)) as never)
   // Atendimentos: conversas com os bots, a conversa inteira e as ações do painel.
   orca.panels.handle('chat.list', (async () => bridgeRequest('GET', '/conversations')) as never)
   orca.panels.handle('chat.messages', (async (input: unknown) => bridgeRequest('GET', messagesRoute(input))) as never)
