@@ -1,8 +1,10 @@
 //! Aprovação de posts do Instagram pelo WhatsApp.
 //!
 //! Configuração em `instagram-approval.json`, ao lado do arquivo do token:
-//! `{"approvers": ["5554...", "5554..."], "leadMinutes": 5}`. Sem o arquivo (ou sem aprovadores),
-//! a aprovação fica desligada e os posts saem no horário, como antes.
+//! `{"approvers": ["5554...", "5554..."], "leadMinutes": 5}` (no privado de cada aprovador) ou
+//! `{"chat": "<id>@g.us", "leadMinutes": 5}` (num grupo: lá, qualquer participante aprova). Sem o
+//! arquivo (ou sem aprovadores nem grupo), a aprovação fica desligada e os posts saem no horário,
+//! como antes.
 //!
 //! `leadMinutes` antes do horário, cada aprovador recebe a prévia (foto, carrossel ou vídeo) e os
 //! botões Aprovar e Recusar. O primeiro clique decide. Recusa cancela o post e pede o motivo, que
@@ -33,8 +35,10 @@ const LOCAL_OFFSET_SECS: i64 = -3 * 3600;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalConfig {
-    /// Telefones (só dígitos) de quem pode aprovar.
+    /// Telefones (só dígitos) de quem pode aprovar no privado.
     pub approvers: Vec<String>,
+    /// Grupo de aprovação: os pedidos vão para lá, e qualquer participante decide.
+    pub chat: Option<String>,
     pub lead_secs: i64,
 }
 
@@ -43,6 +47,7 @@ pub struct ApprovalConfig {
 struct ConfigFile {
     #[serde(default)]
     approvers: Vec<String>,
+    chat: Option<String>,
     lead_minutes: Option<i64>,
 }
 
@@ -63,10 +68,27 @@ impl ApprovalConfig {
             .map(|n| phone_digits(n))
             .filter(|n| !n.is_empty())
             .collect();
-        (!approvers.is_empty()).then(|| Self {
+        let chat = file
+            .chat
+            .map(|c| c.trim().to_string())
+            .filter(|c| c.ends_with("@g.us"));
+        (!approvers.is_empty() || chat.is_some()).then(|| Self {
             approvers,
+            chat,
             lead_secs: file.lead_minutes.unwrap_or(5).clamp(1, 24 * 60) * 60,
         })
+    }
+
+    /// Para onde vão os pedidos e os avisos: o grupo, ou o privado de cada aprovador.
+    fn targets(&self) -> Vec<String> {
+        match &self.chat {
+            Some(chat) => vec![chat.clone()],
+            None => self
+                .approvers
+                .iter()
+                .map(|a| format!("{a}@s.whatsapp.net"))
+                .collect(),
+        }
     }
 
     fn allows(&self, phone: &str) -> bool {
@@ -174,8 +196,7 @@ impl ApprovalPort for WhatsAppApproval {
     async fn request(&self, post: &Post) -> Result<(), AppError> {
         let mut sent = 0;
         let mut last_error = None;
-        for approver in &self.config.approvers {
-            let chat = format!("{approver}@s.whatsapp.net");
+        for chat in self.config.targets() {
             let result = async {
                 self.preview(&chat, post).await?;
                 self.session.send_buttons(&chat, Self::question(post)).await
@@ -184,7 +205,7 @@ impl ApprovalPort for WhatsAppApproval {
             match result {
                 Ok(_) => sent += 1,
                 Err(e) => {
-                    tracing::warn!(approver = %canonical(approver), "pedido de aprovação não foi: {e}");
+                    tracing::warn!("pedido de aprovação não foi para uma conversa: {e}");
                     last_error = Some(e);
                 }
             }
@@ -278,6 +299,23 @@ pub async fn listen(
 
 /// Chave e nome de quem respondeu, se puder aprovar.
 fn approver(config: &ApprovalConfig, event: &ReplyEvent) -> Option<(String, String)> {
+    // No grupo de aprovação, qualquer participante decide; fora dele, ninguém.
+    if let Some(group) = &config.chat {
+        if event.chat != *group {
+            return None;
+        }
+        if event.from_me {
+            return Some(("eu".into(), "você".into()));
+        }
+        let phone = event.sender_phone.clone().unwrap_or_default();
+        let name = event.sender_name.clone().unwrap_or_else(|| phone.clone());
+        let key = if phone.is_empty() {
+            name.clone()
+        } else {
+            canonical(&phone)
+        };
+        return Some((key, name));
+    }
     if event.from_me {
         return Some(("eu".into(), "você".into()));
     }
@@ -314,8 +352,8 @@ async fn broadcast(
     config: &ApprovalConfig,
     text: &str,
 ) {
-    for approver in &config.approvers {
-        reply(session, recent, &format!("{approver}@s.whatsapp.net"), text).await;
+    for chat in config.targets() {
+        reply(session, recent, &chat, text).await;
     }
 }
 
@@ -353,6 +391,7 @@ mod tests {
     fn approvers_are_the_owner_or_listed_numbers() {
         let config = ApprovalConfig {
             approvers: vec!["555491600185".into()],
+            chat: None,
             lead_secs: 300,
         };
         let event = |from_me, phone: Option<&str>| ReplyEvent {
@@ -376,6 +415,65 @@ mod tests {
             None
         );
         assert_eq!(approver(&config, &event(false, None)), None);
+    }
+
+    #[test]
+    fn in_a_group_anyone_there_decides_and_nobody_outside() {
+        let dir = std::env::temp_dir().join(format!("approval-group-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("instagram-approval.json");
+        std::fs::write(&file, r#"{"chat":" 120363000@g.us ","leadMinutes":5}"#).unwrap();
+        let config = ApprovalConfig::load(&file).unwrap();
+        assert_eq!(config.chat.as_deref(), Some("120363000@g.us"));
+        assert_eq!(config.targets(), vec!["120363000@g.us".to_string()]);
+        std::fs::write(&file, r#"{"chat":"5511999@s.whatsapp.net"}"#).unwrap();
+        assert!(
+            ApprovalConfig::load(&file).is_none(),
+            "só grupo vale como chat"
+        );
+
+        let event = |chat: &str, from_me, phone: Option<&str>, name: Option<&str>| ReplyEvent {
+            chat: chat.into(),
+            from_me,
+            sender_phone: phone.map(str::to_string),
+            sender_name: name.map(str::to_string),
+            button_id: None,
+            text: None,
+        };
+        let g = "120363000@g.us";
+        assert_eq!(
+            approver(
+                &config,
+                &event(g, false, Some("5511988887777"), Some("Ana"))
+            ),
+            Some(("551188887777".into(), "Ana".into()))
+        );
+        assert_eq!(
+            approver(&config, &event(g, true, None, None)),
+            Some(("eu".into(), "você".into()))
+        );
+        assert_eq!(
+            approver(&config, &event(g, false, None, Some("Bia"))),
+            Some(("Bia".into(), "Bia".into()))
+        );
+        assert_eq!(
+            approver(
+                &config,
+                &event("outro@g.us", false, Some("5511988887777"), None)
+            ),
+            None
+        );
+        assert_eq!(
+            approver(&config, &event("5511.whatsapp.net", true, None, None)),
+            None
+        );
+
+        let private = ApprovalConfig {
+            approvers: vec!["5511".into()],
+            chat: None,
+            lead_secs: 300,
+        };
+        assert_eq!(private.targets(), vec!["5511@s.whatsapp.net".to_string()]);
     }
 
     #[test]
