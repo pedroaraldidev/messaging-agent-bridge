@@ -150,11 +150,25 @@
     .msgs { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 4px; display: flex; flex-direction: column; gap: 8px; }
     .bubble { max-width: 78%; padding: 8px 12px; border-radius: 14px; white-space: pre-wrap; word-wrap: break-word; }
     .bubble .by { font-size: 11px; font-weight: 700; margin-bottom: 2px; opacity: 0.8; }
+    .bubble .who-in-group { font-size: 12px; font-weight: 700; margin-bottom: 2px; }
+    .bubble .who-in-group span { font-weight: 400; color: #9a9aa6; margin-left: 6px; }
     .bubble .meta { font-size: 11px; color: #9a9aa6; margin-top: 4px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .bubble.customer { align-self: flex-start; background: #202027; border-bottom-left-radius: 4px; }
     .bubble.bot { align-self: flex-end; background: #2e2546; border-bottom-right-radius: 4px; }
     .bubble.owner, .bubble.operator { align-self: flex-end; background: #173326; border-bottom-right-radius: 4px; }
     .bubble .media { color: #b7b7c0; font-style: italic; }
+    .bubble .thumb { display: block; max-width: min(280px, 100%); max-height: 320px; border-radius: 10px; margin: 2px 0 4px; cursor: zoom-in; background: #2a2a31; }
+    .bubble video.thumb { cursor: auto; }
+    .bubble .thumb.loading { width: 200px; height: 140px; }
+    .bubble .thumb.sticker { max-width: 140px; max-height: 140px; background: none; }
+    .bubble .player { display: block; width: min(300px, 100%); margin: 2px 0 4px; }
+    .bubble .doc { display: flex; align-items: center; gap: 10px; background: #2a2a31; border-radius: 10px; padding: 8px 10px; margin: 2px 0 4px; }
+    .bubble .doc-ic { font-size: 24px; }
+    .bubble .doc-txt { min-width: 0; flex: 1; white-space: normal; }
+    .bubble .doc-txt b { display: block; overflow: hidden; text-overflow: ellipsis; }
+    #viewer { position: fixed; inset: 0; background: rgba(0,0,0,.85); display: flex; align-items: center; justify-content: center; z-index: 50; cursor: zoom-out; }
+    #viewer[hidden] { display: none; }
+    #viewer img { max-width: 94vw; max-height: 94vh; border-radius: 8px; }
     .bubble .fail { color: #ff9b9b; }
     .bubble .link { background: none; border: 0; color: #b69cff; padding: 0; font-size: 11px; font-weight: 700; }
     .day { align-self: center; color: #85858f; font-size: 11px; padding: 2px 10px; border: 1px solid #26262d; border-radius: 999px; margin: 6px 0; }
@@ -343,6 +357,8 @@
       <div style="margin-top:14px"><button id="picker-close" class="btn" type="button">Fechar</button></div>
     </div>
   </div>
+
+  <div id="viewer" hidden title="Fechar"><img id="viewer-img" alt="Imagem" /></div>
 
   <div id="helpbox" class="modal" hidden>
     <div class="card">
@@ -652,7 +668,13 @@ const CHAT_STATUS = {
 const AUTHOR = { customer: 'Cliente', bot: '🤖 Bot', owner: '📱 Você (celular)', operator: '🧑 Você (painel)' };
 const MEDIA = { image: '📷 imagem', video: '🎬 vídeo', audio: '🎵 áudio', voice: '🎤 áudio de voz', document: '📄 documento', sticker: '🟡 figurinha' };
 function chatsVisible() { return waPage() && !$('wa-chats').hidden; }
-function chatTitle(c) { return (c && c.name) || (c && c.phone ? maskPhone(c.phone) : maskChat(c && c.chat)); }
+function chatTitle(c) {
+  if (c && (c.group || /@g\.us$/.test(c.chat || ''))) return c.name || 'Grupo do WhatsApp';
+  return (c && c.name) || (c && c.phone ? maskPhone(c.phone) : maskChat(c && c.chat));
+}
+/** Cor fixa por pessoa, para separar quem escreve no grupo (como no WhatsApp). */
+const SENDER_COLORS = ['#53bdeb', '#f5a3c7', '#ffd279', '#7ae3c3', '#c4a3ff', '#ff9e7a', '#a5d86f'];
+function senderColor(key) { let n = 0; for (const ch of key || '') n = (n * 31 + ch.charCodeAt(0)) >>> 0; return SENDER_COLORS[n % SENDER_COLORS.length]; }
 function shortWhen(secs) {
   const d = new Date(secs * 1000), now = new Date();
   return d.toDateString() === now.toDateString() ? d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
@@ -677,9 +699,10 @@ function renderChats() {
   const list = state.chats.filter((c) => state.chatFilter === 'all' || c.status === state.chatFilter);
   $('chat-list').replaceChildren(...(list.length ? list.map((c) => {
     const [tone, label] = CHAT_STATUS[c.status] || ['off', c.status];
-    const who = c.lastAuthor === 'customer' ? '' : `${(AUTHOR[c.lastAuthor] || '').replace(/^\S+ /, '')}: `;
+    const sender = c.lastSender ? (/^\d+$/.test(c.lastSender) ? maskPhone(c.lastSender) : c.lastSender.split(' ')[0]) : '';
+    const who = c.lastAuthor === 'customer' ? (c.group && sender ? `${sender}: ` : '') : `${(AUTHOR[c.lastAuthor] || '').replace(/^\S+ /, '')}: `;
     return h('button', { class: 'chat-row' + (c.chat === state.chatSel ? ' sel' : ''), type: 'button', onclick: () => openChat(c.chat) },
-      h('div', { class: 'top1' }, h('b', {}, chatTitle(c)), h('span', {}, shortWhen(c.lastTs))),
+      h('div', { class: 'top1' }, h('b', {}, c.group ? '👥 ' + chatTitle(c) : chatTitle(c)), h('span', {}, shortWhen(c.lastTs))),
       h('div', { class: 'prev' }, who + (c.preview || '')),
       h('span', { class: 'pill ' + tone }, label));
   }) : [h('div', { class: 'empty' }, state.chatsError || (state.chats.length ? 'Nada neste filtro.' : 'Nenhuma conversa com os bots nos últimos 30 dias.'))]));
@@ -690,16 +713,20 @@ function renderChats() {
   $('conv').hidden = !conv;
   if (!conv) return;
   const [tone, label] = CHAT_STATUS[summary ? summary.status : conv.paused ? 'paused' : 'answered'] || ['off', ''];
-  $('conv-name').textContent = chatTitle(summary || { chat: conv.chat });
+  const group = !!conv.group;
+  $('conv-name').textContent = (group ? '👥 ' : '') + chatTitle(summary || conv);
   $('conv-state').replaceChildren(h('span', { class: 'pill ' + tone }, label));
-  $('conv-sub').textContent = `${summary && summary.phone ? maskPhone(summary.phone) : maskChat(conv.chat)} · ${conv.messages.length} mensagem(ns)`;
+  const people = new Set(conv.messages.filter((m) => m.author === 'customer').map((m) => m.phone || m.sender)).size;
+  $('conv-sub').textContent = group
+    ? `Grupo do WhatsApp · ${people} pessoa(s) escreveram · ${conv.messages.length} mensagem(ns)`
+    : `${summary && summary.phone ? maskPhone(summary.phone) : maskChat(conv.chat)} · ${conv.messages.length} mensagem(ns)`;
   $('conv-pause').textContent = conv.paused ? '▶ Devolver ao bot' : '⏸ Pausar bot e assumir';
   $('conv-pause').className = 'btn small' + (conv.paused ? ' primary' : '');
   const lastCustomer = conv.messages.slice().reverse().find((m) => m.author === 'customer');
   $('conv-redeliver').hidden = !lastCustomer || lastCustomer.delivery === 'pending';
   $('reply-hint').textContent = conv.paused
-    ? 'Conversa pausada: o bot não recebe as mensagens do cliente nem consegue enviar aqui. Só você responde.'
-    : 'O bot continua atendendo. Para responder sozinho, pause o bot antes.';
+    ? `Conversa pausada: o bot não recebe as mensagens ${group ? 'do grupo' : 'do cliente'} nem consegue enviar aqui. Só você responde.`
+    : `O bot continua atendendo. Para responder sozinho, pause o bot antes.${group ? ' A resposta vai para o grupo.' : ''}`;
 
   fitInbox();
   const box = $('msgs');
@@ -712,7 +739,7 @@ function renderChats() {
   for (const m of conv.messages) {
     const day = new Date(m.ts * 1000).toLocaleDateString('pt-BR', { weekday: 'short', day: '2-digit', month: '2-digit' });
     if (day !== lastDay) { kids.push(h('div', { class: 'day' }, day)); lastDay = day; }
-    const media = m.media ? h('div', { class: 'media' }, (MEDIA[m.media.kind] || m.media.kind) + (m.media.fileName ? ` · ${m.media.fileName}` : '')) : null;
+    const media = mediaView(m.media);
     const meta = [h('span', {}, new Date(m.ts * 1000).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }))];
     if (m.author === 'customer') {
       if (m.delivery === 'delivered') meta.push(h('span', {}, `✓ entregue ao bot${m.attempts > 1 ? ` (tentativa ${m.attempts})` : ''}`));
@@ -722,7 +749,9 @@ function renderChats() {
       if (m.id && (m.delivery === 'failed' || m.delivery === 'paused')) meta.push(h('button', { class: 'link', type: 'button', onclick: () => chatAction('chat.redeliver', { id: m.id }) }, 'Reenviar ao bot'));
     }
     kids.push(h('div', { class: 'bubble ' + m.author },
-      m.author === 'customer' ? null : h('div', { class: 'by' }, AUTHOR[m.author] || m.author),
+      m.author !== 'customer' ? h('div', { class: 'by' }, AUTHOR[m.author] || m.author)
+        : group ? h('div', { class: 'who-in-group', style: `color:${senderColor(m.phone || m.sender)}` }, m.name || 'Sem nome', m.phone ? h('span', {}, maskPhone(m.phone)) : null)
+        : null,
       media, m.text ? h('div', {}, m.text) : null,
       h('div', { class: 'meta' }, ...meta)));
   }
@@ -731,6 +760,66 @@ function renderChats() {
   // Conversa nova abre no fim; na mesma conversa, só acompanha se a pessoa já estava no fim.
   if (!sameChat || state.stick) scrollToEnd();
 }
+
+/* ---------- mídia nos atendimentos ---------- */
+/** Arquivos já pedidos ao bridge (caminho → Promise do data URL), por número. */
+const mediaCache = new Map();
+function loadMedia(path) {
+  const key = waId() + '|' + path;
+  if (!mediaCache.has(key)) {
+    const p = orca.plugin.request('chat.media', waReq({ path })).then((r) => r.dataUrl);
+    p.catch(() => mediaCache.delete(key));
+    mediaCache.set(key, p);
+  }
+  return mediaCache.get(key);
+}
+/** Só carrega quando o elemento aparece na tela (a conversa não pesa com muitas mídias). */
+const mediaObserver = new IntersectionObserver((seen) => {
+  for (const e of seen) {
+    if (!e.isIntersecting) continue;
+    mediaObserver.unobserve(e.target);
+    const el = e.target;
+    loadMedia(el.dataset.path)
+      .then((url) => { el.src = url; el.classList.remove('loading'); })
+      .catch((err) => { el.replaceWith(h('div', { class: 'media' }, `não foi possível abrir: ${err && err.message ? err.message : err}`)); });
+  }
+}, { rootMargin: '200px' });
+function lazy(el, path) { el.dataset.path = path; el.classList.add('loading'); mediaObserver.observe(el); return el; }
+function fmtSize(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1).replace('.', ',')} MB`;
+}
+function mediaView(md) {
+  if (!md) return null;
+  const label = MEDIA[md.kind] || md.kind;
+  // Sem arquivo: o bridge não baixou (vídeo recebido, falha no download) ou o arquivo saiu.
+  if (!md.path || md.size === undefined || md.size === null) {
+    return h('div', { class: 'media' }, md.kind === 'video' ? '🎬 vídeo não disponível' : `${label} não disponível${md.fileName ? ` · ${md.fileName}` : ''}`);
+  }
+  if (md.kind === 'image' || md.kind === 'sticker') {
+    const img = lazy(h('img', { class: md.kind === 'sticker' ? 'thumb sticker' : 'thumb', alt: label, title: 'Abrir a imagem' }), md.path);
+    img.addEventListener('click', () => { if (img.src) openViewer(img.src); });
+    return img;
+  }
+  if (md.kind === 'audio' || md.kind === 'voice') return lazy(h('audio', { class: 'player', controls: true, preload: 'none' }), md.path);
+  if (md.kind === 'video') return lazy(h('video', { class: 'thumb', controls: true, preload: 'metadata' }), md.path);
+  const open = h('button', { class: 'btn small', type: 'button' }, 'Abrir / baixar');
+  open.addEventListener('click', async () => {
+    open.disabled = true;
+    try {
+      const url = await loadMedia(md.path);
+      const blob = await (await fetch(url)).blob();
+      const a = h('a', { href: URL.createObjectURL(blob), download: md.fileName || 'arquivo', target: '_blank', rel: 'noopener' });
+      document.body.append(a); a.click(); a.remove();
+    } catch (err) { showError(err); } finally { open.disabled = false; }
+  });
+  return h('div', { class: 'doc' }, h('span', { class: 'doc-ic' }, '📄'),
+    h('div', { class: 'doc-txt' }, h('b', {}, md.fileName || label), h('div', { class: 'muted' }, fmtSize(md.size))), open);
+}
+function openViewer(src) { $('viewer-img').src = src; $('viewer').hidden = false; }
+$('viewer').addEventListener('click', () => { $('viewer').hidden = true; $('viewer-img').removeAttribute('src'); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('viewer').hidden) $('viewer').click(); });
 
 /** Desce a lista de mensagens até a última, depois de o navegador montar a tela. */
 function scrollToEnd() {

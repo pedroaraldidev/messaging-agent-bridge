@@ -135,7 +135,7 @@ test('ativa: cria o token, grava o arquivo restrito, sobe o bridge e liga a barr
   // A primeira atualização roda antes de o bridge subir.
   assert.equal((hostCalls[0] as { params: { text: string } }).params.text, 'WhatsApp: parado')
 
-  assert.equal(handlers.size, 26)
+  assert.equal(handlers.size, 27)
 
   // O timer da barra de status chama a atualização de novo; desativar para tudo.
   intervals[0].fn()
@@ -819,4 +819,34 @@ test('números de WhatsApp: adicionar, configurar, conversar, apagar base e remo
   assert.ok((await stat(path.join(lojaDir, 'whatsapp-session.db')).catch(() => null)) === null)
   assert.ok((await stat(lojaDir)).isDirectory())
   assert.ok(spawned.filter((c) => c.env.CONNECTION_ID === 'loja' && c !== exited).every((c) => c.killed))
+})
+
+test('mídia dos atendimentos: vem do número pedido, como data URL', async () => {
+  useDeps(deps())
+  const { orca, handlers } = fakeOrca()
+  await mkdir(dataDir(), { recursive: true })
+  await writeFile(settingsPath(), JSON.stringify({ whatsappConnections: [{ id: 'loja', port: 8081 }] }))
+  activate(orca)
+  await flush(logsOf(orca))
+  const urls: string[] = []
+  fetchImpl = async (url) => {
+    urls.push(url)
+    if (url.includes('grande')) return new Response(new Uint8Array(25 * 1024 * 1024 + 1), { headers: { 'content-type': 'image/png' } })
+    if (url.includes('fora')) return Response.json({ error: 'arquivo não encontrado na pasta de mídia' }, { status: 404 })
+    if (url.includes('quebrado')) return new Response('x', { status: 500 })
+    return new Response(new Uint8Array([1, 2, 3]), { headers: { 'content-type': 'image/jpeg; x=1' } })
+  }
+  const got = (await handlers.get('chat.media')!({ connection: 'loja', path: 'C:\\m\\a b.jpg' })) as Record<string, unknown>
+  assert.deepEqual(got, { mime: 'image/jpeg', size: 3, dataUrl: 'data:image/jpeg;base64,AQID' })
+  assert.equal(urls[0], 'http://127.0.0.1:8081/conversations/media?path=C%3A%5Cm%5Ca%20b.jpg')
+  await handlers.get('chat.media')!({ path: 'x.jpg' })
+  assert.ok(urls[1].startsWith('http://127.0.0.1:8080/'))
+  await assert.rejects(handlers.get('chat.media')!({}), /informe o arquivo/)
+  await assert.rejects(handlers.get('chat.media')!({ path: '../fora' }), /pasta de mídia/)
+  await assert.rejects(handlers.get('chat.media')!({ path: 'quebrado' }), /HTTP 500/)
+  await assert.rejects(handlers.get('chat.media')!({ path: 'grande' }), /grande demais/)
+  fetchImpl = async () => { throw new Error('sem rede') }
+  await assert.rejects(handlers.get('chat.media')!({ path: 'x' }), /não respondeu/)
+  fetchImpl = async () => new Response(new Uint8Array([0]))
+  assert.equal(((await handlers.get('chat.media')!({ path: 'x' })) as { mime: string }).mime, 'application/octet-stream')
 })

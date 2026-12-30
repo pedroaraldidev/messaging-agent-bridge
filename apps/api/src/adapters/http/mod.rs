@@ -83,6 +83,8 @@ struct AppState {
     forward: Option<Arc<ForwardToWebhookUseCase<HttpWebhook>>>,
     /// Esta conexão de WhatsApp e as outras (cada número roda num processo).
     connection: Arc<connections::ConnectionInfo>,
+    /// Nomes dos grupos do WhatsApp para os atendimentos, guardados por alguns minutos.
+    group_names: Arc<conversations::GroupNames>,
     token: Arc<str>,
 }
 
@@ -293,12 +295,15 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
                         "aprovação de posts ligada: sem permissão, não publica"
                     );
                     posts = posts.with_approval(
-                        Arc::new(approval::WhatsAppApproval::new(
-                            Arc::clone(&session),
-                            &account,
-                            !single,
-                            targets,
-                        )),
+                        Arc::new(
+                            approval::WhatsAppApproval::new(
+                                Arc::clone(&session),
+                                &account,
+                                !single,
+                                targets,
+                            )
+                            .with_log(conversations.clone()),
+                        ),
                         lead,
                     );
                 }
@@ -357,6 +362,7 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
             config.connection_name.clone(),
             config.peers.clone(),
         )),
+        group_names: Arc::default(),
         token: Arc::from(token),
     };
     let listener = tokio::net::TcpListener::bind(config.http_bind)

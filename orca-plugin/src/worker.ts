@@ -145,6 +145,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     bridgeRequest('POST', '/conversations/redeliver', redeliverOf(input), input)) as never)
   orca.panels.handle('chat.send', (async (input: unknown) =>
     bridgeRequest('POST', '/messages', replyOf(input), input)) as never)
+  orca.panels.handle('chat.media', (async (input: unknown) => mediaFile(input)) as never)
   orca.panels.handle('chat.read', (async (input: unknown) =>
     bridgeRequest('POST', '/messages/read', { chat: chatOf(input) }, input)) as never)
   orca.panels.handle('bridge.stop', (async (input: unknown) => {
@@ -562,6 +563,39 @@ async function bridgeRequest(method: string, route: string, body?: unknown, inpu
     throw new Error(typeof data?.error === 'string' ? data.error : `o bridge respondeu HTTP ${response.status}`)
   }
   return data
+}
+
+/** Maior arquivo de mídia que o painel abre (vai inteiro como data URL). */
+const MAX_MEDIA_BYTES = 25 * 1024 * 1024
+
+/**
+ * Um arquivo da pasta de mídia do número, para o painel mostrar: `{ mime, size, dataUrl }`. O
+ * bridge só entrega arquivos de dentro da pasta de mídia daquela conexão.
+ */
+async function mediaFile(input: unknown): Promise<unknown> {
+  const { orca } = current()
+  const file = stringOf(objectOf(input).path)
+  if (file === null) throw new Error('informe o arquivo')
+  const settings = targetOf(normalizeSettings(await readSettings(settingsFile())), input).settings
+  const apiToken = await orca.secrets.get(API_TOKEN_KEY)
+  if (apiToken === null) throw new Error('o bridge ainda não iniciou')
+  let response: Response
+  try {
+    response = await deps.fetch(`http://${settings.bind}/conversations/media?path=${encodeURIComponent(file)}`, {
+      headers: { Authorization: `Bearer ${apiToken}` },
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
+    })
+  } catch {
+    throw new Error('a API do bridge não respondeu: confira se ele está rodando')
+  }
+  if (!response.ok) {
+    const data = (await response.json().catch(() => null)) as { error?: unknown } | null
+    throw new Error(typeof data?.error === 'string' ? data.error : `o bridge respondeu HTTP ${response.status}`)
+  }
+  const bytes = Buffer.from(await response.arrayBuffer())
+  if (bytes.length > MAX_MEDIA_BYTES) throw new Error('arquivo grande demais para abrir no painel')
+  const mime = (response.headers.get('content-type') ?? 'application/octet-stream').split(';')[0].trim()
+  return { mime, size: bytes.length, dataUrl: `data:${mime};base64,${bytes.toString('base64')}` }
 }
 
 /** Canais ligados no bridge e o estado de cada um, ou `null` se a API não responde. */

@@ -36,6 +36,7 @@ use crate::domain::instagram::{Approval, MediaItem, Post, PostKind, PostStatus, 
 use crate::domain::message::{
     Content, IncomingMessage, Media, MediaKind, OutgoingButtons, ReplyEvent,
 };
+use crate::infra::conversations::{Author, ConversationLog, sent_media};
 use crate::infra::instagram::accounts::AccountConfig;
 use crate::infra::whatsapp::{WhatsAppRustSession, unix_now};
 
@@ -162,6 +163,8 @@ fn split_target(rest: &str) -> (Option<&str>, &str) {
 /// Manda a prévia e os botões pelo WhatsApp, para os grupos (ou aprovadores) de uma conta.
 pub struct WhatsAppApproval {
     session: Arc<WhatsAppRustSession>,
+    /// Registro do atendimento: as prévias e a pergunta aparecem na conversa (grupo) no painel.
+    log: Option<Arc<ConversationLog>>,
     account: String,
     /// Nome da conta nas mensagens; `None` quando só há uma.
     label: Option<String>,
@@ -177,9 +180,23 @@ impl WhatsAppApproval {
     ) -> Self {
         Self {
             session,
+            log: None,
             account: account.id.clone(),
             label: show_label.then(|| account.label().to_string()),
             targets,
+        }
+    }
+
+    /// Anota no atendimento o que a aprovação mandou.
+    pub fn with_log(mut self, log: Option<Arc<ConversationLog>>) -> Self {
+        self.log = log;
+        self
+    }
+
+    fn note(&self, chat: &str, id: &str, text: Option<&str>, media: Option<(&str, &Path)>) {
+        if let Some(log) = &self.log {
+            let media = media.map(|(kind, path)| sent_media(kind, Some(path)));
+            log.outgoing(chat, Some(id), Author::Bot, text, media);
         }
     }
 
@@ -189,16 +206,18 @@ impl WhatsAppApproval {
             let caption = (i == 0 && total > 1).then(|| format!("{} imagens", total));
             match item.local_path() {
                 Some(path) if item.video => {
-                    let video = load_video(path, caption)
+                    let video = load_video(path, caption.clone())
                         .await
                         .map_err(|e| AppError::Whatsapp(e.to_string()))?;
-                    self.session.send_video(chat, video).await?;
+                    let id = self.session.send_video(chat, video).await?;
+                    self.note(chat, &id, caption.as_deref(), Some(("video", path)));
                 }
                 Some(path) => {
-                    let image = load_image(path, caption)
+                    let image = load_image(path, caption.clone())
                         .await
                         .map_err(|e| AppError::Whatsapp(e.to_string()))?;
-                    self.session.send_image(chat, image).await?;
+                    let id = self.session.send_image(chat, image).await?;
+                    self.note(chat, &id, caption.as_deref(), Some(("image", path)));
                 }
                 None => {
                     self.session
@@ -258,7 +277,9 @@ impl ApprovalPort for WhatsAppApproval {
         for chat in &self.targets {
             let result = async {
                 self.preview(chat, post).await?;
-                self.session.send_buttons(chat, question.clone()).await
+                let id = self.session.send_buttons(chat, question.clone()).await?;
+                self.note(chat, &id, Some(&question.text), None);
+                Ok::<_, AppError>(id)
             }
             .await;
             match result {
