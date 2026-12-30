@@ -12,10 +12,12 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 
-use crate::application::ports::{InstagramPort, MediaShare, PostRepository, PublicMediaPort};
+use crate::application::ports::{
+    ApprovalPort, InstagramPort, MediaShare, PostRepository, PublicMediaPort,
+};
 use crate::domain::instagram::{
-    ContainerRequest, ContainerState, InstagramAccount, MediaItem, Post, PostKind, PostStatus,
-    Source, validate,
+    Approval, ContainerRequest, ContainerState, InstagramAccount, MediaItem, Post, PostKind,
+    PostStatus, Source, validate,
 };
 
 /// De quanto em quanto tempo o agendador olha a fila, se nada o acordar antes.
@@ -89,6 +91,9 @@ pub struct InstagramPostsUseCase<P: InstagramPort, R: PostRepository> {
     seq: AtomicU64,
     /// Entrega fotos locais numa URL pública na hora de publicar. Sem ele, foto local falha.
     media_host: Option<Arc<dyn PublicMediaPort>>,
+    /// Pedido de permissão antes de publicar e com quanta antecedência (segundos). Ligado, só
+    /// sai post aprovado.
+    approval: Option<(Arc<dyn ApprovalPort>, i64)>,
 }
 
 impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
@@ -117,7 +122,18 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
             running: tokio::sync::Mutex::new(()),
             seq: AtomicU64::new(0),
             media_host: None,
+            approval: None,
         }
+    }
+
+    /// Liga a aprovação: `lead_secs` antes do horário, pede permissão; sem ela, não publica.
+    pub fn with_approval(mut self, port: Arc<dyn ApprovalPort>, lead_secs: i64) -> Self {
+        self.approval = Some((port, lead_secs));
+        self
+    }
+
+    pub fn requires_approval(&self) -> bool {
+        self.approval.is_some()
     }
 
     /// Liga a entrega de fotos locais (arquivo desta máquina) por URL pública temporária.
@@ -172,6 +188,8 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
             scheduled_at,
             created_at: now,
             status: PostStatus::Scheduled,
+            approval: Approval::default(),
+            approval_requested_at: None,
         };
         let mut posts = self.lock();
         posts.push(post.clone());
@@ -212,6 +230,9 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
         post.caption = caption;
         post.media = media;
         post.scheduled_at = scheduled_at;
+        // Mudou depois de aprovado: precisa de nova permissão.
+        post.approval = Approval::Pending;
+        post.approval_requested_at = None;
         let updated = post.clone();
         self.persist(&mut posts)?;
         drop(posts);
@@ -241,12 +262,126 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
         let mut posts = self.lock();
         if let Some(p) = posts.iter_mut().find(|p| p.id == id) {
             p.scheduled_at = p.scheduled_at.min(now);
+            // Clicar em "publicar já" no painel é a permissão.
+            if !matches!(p.approval, Approval::Approved { .. }) {
+                p.approval = Approval::Approved {
+                    by: "painel".into(),
+                    at: now,
+                };
+            }
         }
         self.persist(&mut posts)?;
         let updated = posts.iter().find(|p| p.id == id).cloned().unwrap_or(post);
         drop(posts);
         self.wake.notify_one();
         Ok(updated)
+    }
+
+    /// Dá permissão para publicar. Se o horário já passou, sai em seguida.
+    pub fn approve(&self, id: &str, by: &str, now: i64) -> Result<Post, PostError> {
+        let mut posts = self.lock();
+        let post = posts
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or(PostError::NotFound)?;
+        if post.status != PostStatus::Scheduled {
+            return Err(PostError::Conflict(
+                "esse post não está mais esperando aprovação".into(),
+            ));
+        }
+        if let Approval::Approved { .. } = post.approval {
+            return Ok(post.clone());
+        }
+        post.approval = Approval::Approved {
+            by: by.to_string(),
+            at: now,
+        };
+        let updated = post.clone();
+        self.persist(&mut posts)?;
+        drop(posts);
+        tracing::info!(id, by, "post do Instagram aprovado");
+        self.wake.notify_one();
+        Ok(updated)
+    }
+
+    /// Recusa a publicação: o post é cancelado. O motivo pode vir depois, com `reject_reason`.
+    pub fn reject(&self, id: &str, by: &str, now: i64) -> Result<Post, PostError> {
+        let mut posts = self.lock();
+        let post = posts
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or(PostError::NotFound)?;
+        if post.status != PostStatus::Scheduled {
+            return Err(PostError::Conflict(
+                "esse post não está mais esperando aprovação".into(),
+            ));
+        }
+        post.status = PostStatus::Cancelled;
+        post.approval = Approval::Rejected {
+            by: by.to_string(),
+            at: now,
+            reason: None,
+        };
+        let updated = post.clone();
+        self.persist(&mut posts)?;
+        tracing::info!(id, by, "post do Instagram recusado");
+        Ok(updated)
+    }
+
+    /// Anota o motivo de uma recusa.
+    pub fn reject_reason(&self, id: &str, text: &str) -> Result<Post, PostError> {
+        let mut posts = self.lock();
+        let post = posts
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or(PostError::NotFound)?;
+        let Approval::Rejected { reason, .. } = &mut post.approval else {
+            return Err(PostError::Conflict("esse post não foi recusado".into()));
+        };
+        *reason = Some(text.trim().to_string());
+        let updated = post.clone();
+        self.persist(&mut posts)?;
+        Ok(updated)
+    }
+
+    /// Manda o pedido de aprovação dos posts que vão sair em breve (uma vez por post). Uma falha
+    /// no envio tenta de novo na próxima volta do agendador.
+    pub async fn request_approvals(&self, now: i64) {
+        let Some((port, lead)) = &self.approval else {
+            return;
+        };
+        let due: Vec<Post> = {
+            let mut posts = self.lock();
+            let mut due = Vec::new();
+            for post in posts.iter_mut() {
+                if post.status == PostStatus::Scheduled
+                    && post.approval == Approval::Pending
+                    && post.approval_requested_at.is_none()
+                    && post.scheduled_at - lead <= now
+                {
+                    post.approval_requested_at = Some(now);
+                    due.push(post.clone());
+                }
+            }
+            if !due.is_empty()
+                && let Err(e) = self.persist(&mut posts)
+            {
+                tracing::warn!("{e}");
+            }
+            due
+        };
+        for post in due {
+            match port.request(&post).await {
+                Ok(()) => tracing::info!(id = %post.id, "pedido de aprovação enviado"),
+                Err(e) => {
+                    tracing::warn!(id = %post.id, "pedido de aprovação falhou: {e}");
+                    let mut posts = self.lock();
+                    if let Some(p) = posts.iter_mut().find(|p| p.id == post.id) {
+                        p.approval_requested_at = None;
+                    }
+                }
+            }
+        }
     }
 
     /// Publica os posts cuja hora chegou, em ordem. Devolve quantos foram tentados.
@@ -259,6 +394,7 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
             .lock()
             .iter()
             .filter(|p| p.status == PostStatus::Scheduled && p.scheduled_at <= now)
+            .filter(|p| self.approval.is_none() || matches!(p.approval, Approval::Approved { .. }))
             .cloned()
             .collect();
         due.sort_by_key(|p| p.scheduled_at);
@@ -293,6 +429,7 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
             {
                 tracing::warn!("não foi possível renovar o token do Instagram: {e}");
             }
+            self.request_approvals(now).await;
             self.run_due(now).await;
             tokio::select! {
                 () = tokio::time::sleep(TICK) => {}
@@ -885,6 +1022,8 @@ mod tests {
             scheduled_at: 1,
             created_at: 1,
             status: PostStatus::Publishing,
+            approval: Approval::default(),
+            approval_requested_at: None,
         };
         repo.saved.lock().unwrap().push(stuck);
         let posts = InstagramPostsUseCase::new(
@@ -924,6 +1063,8 @@ mod tests {
             scheduled_at: 1,
             created_at: 1,
             status: PostStatus::Publishing,
+            approval: Approval::default(),
+            approval_requested_at: None,
         });
         let posts = InstagramPostsUseCase::new(api, Arc::clone(&repo), Duration::ZERO);
         let error = posts.create(new_post(None), 1).unwrap_err();
@@ -1079,6 +1220,152 @@ mod tests {
         ));
         let share = MediaShare::new(Vec::new(), Box::new(()));
         assert!(photo_url(&local("x.jpg", false), Some(&share)).is_err());
+    }
+
+    #[derive(Default)]
+    struct FakeApproval {
+        asked: Mutex<Vec<String>>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl ApprovalPort for FakeApproval {
+        async fn request(&self, post: &Post) -> Result<(), AppError> {
+            if self.fail.swap(false, Ordering::SeqCst) {
+                return Err(AppError::Whatsapp("sem conexão".into()));
+            }
+            self.asked.lock().unwrap().push(post.id.clone());
+            Ok(())
+        }
+    }
+
+    fn with_approval() -> (
+        Arc<FakeApi>,
+        Arc<FakeApproval>,
+        InstagramPostsUseCase<FakeApi, Arc<MemoryRepo>>,
+    ) {
+        let api = Arc::new(FakeApi::default());
+        let gate = Arc::new(FakeApproval::default());
+        let posts = InstagramPostsUseCase::new(
+            Arc::clone(&api),
+            Arc::new(MemoryRepo::default()),
+            Duration::ZERO,
+        )
+        .with_approval(Arc::clone(&gate) as Arc<dyn ApprovalPort>, 300);
+        (api, gate, posts)
+    }
+
+    #[tokio::test]
+    async fn asks_once_before_the_time_and_only_publishes_when_approved() {
+        let (api, gate, posts) = with_approval();
+        assert!(posts.requires_approval());
+        let post = posts.create(new_post(Some(1000)), 100).unwrap();
+
+        posts.request_approvals(699).await; // ainda longe
+        assert!(gate.asked.lock().unwrap().is_empty());
+        posts.request_approvals(700).await; // 5 min antes
+        posts.request_approvals(800).await; // não repete
+        assert_eq!(*gate.asked.lock().unwrap(), vec![post.id.clone()]);
+
+        // Sem aprovação, a hora passa e nada sai.
+        assert_eq!(posts.run_due(1000).await, 0);
+        assert!(api.calls.lock().unwrap().is_empty());
+
+        // Aprovado depois do horário: sai na hora.
+        let approved = posts.approve(&post.id, "Nicole", 1200).unwrap();
+        assert_eq!(
+            approved.approval,
+            Approval::Approved {
+                by: "Nicole".into(),
+                at: 1200
+            }
+        );
+        assert!(posts.approve(&post.id, "você", 1201).is_ok()); // repetir não muda nada
+        assert_eq!(posts.run_due(1200).await, 1);
+        assert!(matches!(
+            posts.get(&post.id).unwrap().status,
+            PostStatus::Published { .. }
+        ));
+        assert!(matches!(
+            posts.approve(&post.id, "x", 1300),
+            Err(PostError::Conflict(_))
+        ));
+        assert_eq!(posts.approve("nada", "x", 1), Err(PostError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn changes_reset_approval_and_rejection_keeps_the_reason() {
+        let (_api, gate, posts) = with_approval();
+        let post = posts.create(new_post(Some(1000)), 100).unwrap();
+        posts.approve(&post.id, "você", 200).unwrap();
+        let changed = posts
+            .update(
+                &post.id,
+                PostChanges {
+                    caption: Some("nova".into()),
+                    ..PostChanges::default()
+                },
+                300,
+            )
+            .unwrap();
+        assert_eq!(changed.approval, Approval::Pending);
+        posts.request_approvals(800).await;
+        assert_eq!(gate.asked.lock().unwrap().len(), 1);
+
+        assert!(matches!(
+            posts.reject_reason(&post.id, "x"),
+            Err(PostError::Conflict(_))
+        ));
+        let rejected = posts.reject(&post.id, "Nicole", 900).unwrap();
+        assert_eq!(rejected.status, PostStatus::Cancelled);
+        let with_reason = posts.reject_reason(&post.id, "  troca o gancho  ").unwrap();
+        assert_eq!(
+            with_reason.approval,
+            Approval::Rejected {
+                by: "Nicole".into(),
+                at: 900,
+                reason: Some("troca o gancho".into())
+            }
+        );
+        assert!(matches!(
+            posts.reject(&post.id, "x", 1),
+            Err(PostError::Conflict(_))
+        ));
+        assert_eq!(posts.reject("nada", "x", 1), Err(PostError::NotFound));
+        assert_eq!(posts.reject_reason("nada", "x"), Err(PostError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn panel_publish_counts_as_permission_and_failed_requests_retry() {
+        let (_api, gate, posts) = with_approval();
+        let post = posts.create(new_post(Some(5000)), 100).unwrap();
+        let now = posts.publish_now(&post.id, 200).unwrap();
+        assert_eq!(
+            now.approval,
+            Approval::Approved {
+                by: "painel".into(),
+                at: 200
+            }
+        );
+        assert_eq!(posts.run_due(200).await, 1);
+
+        let other = posts.create(new_post(Some(1000)), 100).unwrap();
+        gate.fail.store(true, Ordering::SeqCst);
+        posts.request_approvals(700).await; // falhou: tenta de novo
+        assert!(
+            posts
+                .get(&other.id)
+                .unwrap()
+                .approval_requested_at
+                .is_none()
+        );
+        posts.request_approvals(710).await;
+        assert_eq!(*gate.asked.lock().unwrap(), vec![other.id.clone()]);
+
+        // Sem aprovação ligada, pedir aprovação não faz nada.
+        let (_a, _r, plain) = setup(FakeApi::default());
+        plain.request_approvals(0).await;
+        assert!(!plain.requires_approval());
     }
 
     #[tokio::test]

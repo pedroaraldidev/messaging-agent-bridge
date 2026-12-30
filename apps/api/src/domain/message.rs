@@ -29,6 +29,20 @@ impl IncomingMessage {
     }
 }
 
+/// Resposta numa conversa para a aprovação de posts: clique num botão (com o id dele) ou texto.
+/// Inclui as mensagens do próprio número (`from_me`), que não vão ao webhook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyEvent {
+    pub chat: String,
+    pub from_me: bool,
+    /// Telefone de quem respondeu (só dígitos); `None` para o próprio número.
+    pub sender_phone: Option<String>,
+    /// Nome que a pessoa mostra no WhatsApp.
+    pub sender_name: Option<String>,
+    pub button_id: Option<String>,
+    pub text: Option<String>,
+}
+
 /// Mensagem com botões de resposta rápida (experimental: o WhatsApp pode não mostrar os botões
 /// em todos os aparelhos quando a mensagem sai de um cliente não oficial).
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -55,7 +55,7 @@ impl PostRepository for JsonPostStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::instagram::{MediaItem, PostKind, PostStatus};
+    use crate::domain::instagram::{Approval, MediaItem, PostKind, PostStatus};
 
     fn path(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("ig-store-{name}-{}", std::process::id()));
@@ -79,6 +79,8 @@ mod tests {
             scheduled_at: 9,
             created_at: 1,
             status: PostStatus::Failed { error: "x".into() },
+            approval: Approval::default(),
+            approval_requested_at: None,
         };
         store.save(std::slice::from_ref(&post)).unwrap();
         assert_eq!(JsonPostStore::new(file).load(), vec![post]);

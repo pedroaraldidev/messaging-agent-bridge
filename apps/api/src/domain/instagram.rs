@@ -82,6 +82,34 @@ pub struct Post {
     pub created_at: i64,
     #[serde(flatten)]
     pub status: PostStatus,
+    /// Permissão para publicar. Com a aprovação ligada, só sai post aprovado.
+    #[serde(default)]
+    pub approval: Approval,
+    /// Quando o pedido de aprovação foi enviado (segundos Unix).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_requested_at: Option<i64>,
+}
+
+/// Decisão sobre publicar um post.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(
+    tag = "state",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Approval {
+    #[default]
+    Pending,
+    Approved {
+        by: String,
+        at: i64,
+    },
+    Rejected {
+        by: String,
+        at: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 /// Conta profissional ligada ao token.
@@ -464,6 +492,8 @@ mod tests {
                 permalink: None,
                 published_at: 11,
             },
+            approval: Approval::default(),
+            approval_requested_at: None,
         };
         let json = serde_json::to_value(&post).unwrap();
         assert_eq!(json["status"], "published");

@@ -25,7 +25,8 @@ use crate::domain::channel::{ChannelKind, ChannelState, ChannelStatus, Feature};
 use crate::domain::chat::phone_digits;
 use crate::domain::contact::Contact;
 use crate::domain::message::{
-    Content, IncomingMessage, OutgoingButtons, OutgoingImage, OutgoingVideo, SentKind, SentMessage,
+    Content, IncomingMessage, OutgoingButtons, OutgoingImage, OutgoingVideo, ReplyEvent, SentKind,
+    SentMessage,
 };
 use crate::domain::session::{SessionSnapshot, SessionState};
 use crate::infra::contacts::ContactBook;
@@ -47,6 +48,8 @@ pub struct WhatsAppRustSession {
     /// Cliente do whatsapp-rust, preenchido quando conecta. Usado para enviar.
     client: Arc<Mutex<Option<Arc<Client>>>>,
     incoming: broadcast::Sender<IncomingMessage>,
+    /// Cliques e textos para a aprovação de posts (inclusive do próprio número).
+    replies: broadcast::Sender<ReplyEvent>,
     /// Base de conhecimento local, quando o dono liga a opção. `None`: nada é gravado.
     knowledge: Option<Arc<KnowledgeStore>>,
     /// Nomes para a busca de contatos, em `contacts.json` ao lado da sessão.
@@ -62,6 +65,7 @@ const FULL_SYNC_DAYS: u32 = 3650;
 impl WhatsAppRustSession {
     pub fn new(db_path: PathBuf) -> Self {
         let (incoming, _) = broadcast::channel(INCOMING_CAPACITY);
+        let (replies, _) = broadcast::channel(INCOMING_CAPACITY);
         let contacts = Arc::new(ContactBook::open(db_path.with_file_name("contacts.json")));
         let sent = Arc::new(SentLog::open(db_path.with_file_name("sent-messages.json")));
         Self {
@@ -71,6 +75,7 @@ impl WhatsAppRustSession {
             handle: Mutex::new(None),
             client: Arc::new(Mutex::new(None)),
             incoming,
+            replies,
             knowledge: None,
             contacts,
             sent,
@@ -100,6 +105,32 @@ fn text_of(message: &wa::Message) -> Option<String> {
         .clone()
         .or_else(|| message.extended_text_message.text.clone())
         .or_else(|| button_reply(message))
+}
+
+/// Id do botão ou da linha de lista clicada, se a mensagem for um clique.
+fn button_reply_id(message: &wa::Message) -> Option<String> {
+    use wa::message::interactive_response_message::InteractiveResponseMessage as Flow;
+    let message = base_message(message);
+    if let Some(reply) = message.interactive_response_message.as_option() {
+        return match &reply.interactive_response_message {
+            Some(Flow::NativeFlowResponseMessage(flow)) => flow
+                .params_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+                .and_then(|params| params["id"].as_str().map(str::to_string)),
+            _ => None,
+        };
+    }
+    if let Some(reply) = message.template_button_reply_message.as_option() {
+        return reply.selected_id.clone();
+    }
+    if let Some(reply) = message.buttons_response_message.as_option() {
+        return reply.selected_button_id.clone();
+    }
+    message
+        .list_response_message
+        .as_option()
+        .and_then(|reply| reply.single_select_reply.selected_row_id.clone())
 }
 
 /// Clique num botão ou numa lista: vira o texto do botão (o que a pessoa "respondeu"), ou o id
@@ -262,6 +293,7 @@ const STATUS_BROADCAST: &str = "status@broadcast";
 /// Repassa só mensagens de conversas, recebidas de outras pessoas, com texto ou mídia.
 async fn forward(
     tx: &broadcast::Sender<IncomingMessage>,
+    replies: &broadcast::Sender<ReplyEvent>,
     ctx: &MessageContext,
     media_dir: &Path,
     knowledge: Option<&Arc<KnowledgeStore>>,
@@ -294,6 +326,27 @@ async fn forward(
         && chat != STATUS_BROADCAST
     {
         remember_live(store, ctx).await;
+    }
+    // Cliques e textos vão para a aprovação de posts, inclusive os do próprio número (é assim
+    // que o dono responde na conversa consigo mesmo). Nada disso vai ao webhook por aqui.
+    if chat != STATUS_BROADCAST {
+        let button_id = button_reply_id(&ctx.message);
+        let text = text_of(&ctx.message);
+        if button_id.is_some() || text.is_some() {
+            let phone = if source.is_from_me {
+                None
+            } else {
+                sender_phone(ctx).await
+            };
+            let _ = replies.send(ReplyEvent {
+                chat: chat.clone(),
+                from_me: source.is_from_me,
+                sender_phone: phone,
+                sender_name: Some(ctx.info.push_name.to_string()).filter(|n| !n.is_empty()),
+                button_id,
+                text,
+            });
+        }
     }
     if source.is_from_me {
         tracing::info!(id = %ctx.info.id, "ignorada: enviada por este próprio número");
@@ -571,6 +624,7 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         let on_logged_out = Arc::clone(&self.state);
         let client_slot = Arc::clone(&self.client);
         let incoming = self.incoming.clone();
+        let replies = self.replies.clone();
         let media_dir = self.media_dir.clone();
         let knowledge = self.knowledge.clone();
         let history_store = self.knowledge.clone();
@@ -668,11 +722,20 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
             })
             .on_message(move |ctx| {
                 let tx = incoming.clone();
+                let replies = replies.clone();
                 let media_dir = media_dir.clone();
                 let knowledge = knowledge.clone();
                 let contacts = Arc::clone(&contacts_live);
                 async move {
-                    forward(&tx, &ctx, &media_dir, knowledge.as_ref(), &contacts).await;
+                    forward(
+                        &tx,
+                        &replies,
+                        &ctx,
+                        &media_dir,
+                        knowledge.as_ref(),
+                        &contacts,
+                    )
+                    .await;
                 }
             })
             // Histórico: só para a base de conhecimento. Não passa por `forward`, então nunca
@@ -732,6 +795,10 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
 
     fn incoming(&self) -> broadcast::Receiver<IncomingMessage> {
         self.incoming.subscribe()
+    }
+
+    fn replies(&self) -> broadcast::Receiver<ReplyEvent> {
+        self.replies.subscribe()
     }
 
     async fn send_image(&self, chat: &str, image: OutgoingImage) -> Result<String, AppError> {

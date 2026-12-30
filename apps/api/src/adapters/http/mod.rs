@@ -42,6 +42,7 @@ use crate::infra::instagram::store::JsonPostStore;
 use crate::infra::webhook::HttpWebhook;
 use crate::infra::whatsapp::{WhatsAppRustSession, unix_now};
 
+mod approval;
 mod instagram;
 mod qr;
 
@@ -182,7 +183,33 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
                 tracing::info!(tunnels = %names.join(","), "fotos locais entregues por link público temporário");
                 posts = posts.with_media_host(host);
             }
+            let approval_file = token_file.with_file_name("instagram-approval.json");
+            let approval = approval::ApprovalConfig::load(&approval_file);
+            match &approval {
+                Some(config) => {
+                    tracing::info!(
+                        approvers = config.approvers.len(),
+                        lead_minutes = config.lead_secs / 60,
+                        "aprovação de posts ligada: sem permissão, não publica"
+                    );
+                    posts = posts.with_approval(
+                        Arc::new(approval::WhatsAppApproval::new(
+                            Arc::clone(&session),
+                            config.clone(),
+                        )),
+                        config.lead_secs,
+                    );
+                }
+                None => tracing::info!("aprovação de posts desligada"),
+            }
             let posts = Arc::new(posts);
+            if let Some(config) = approval {
+                tokio::spawn(approval::listen(
+                    Arc::clone(&session),
+                    Arc::clone(&posts),
+                    config,
+                ));
+            }
             tracing::info!(
                 token = posts.configured(),
                 "canal Instagram ligado (publicar e agendar)"

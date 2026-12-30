@@ -8,7 +8,7 @@ use crate::domain::channel::ChannelStatus;
 use crate::domain::contact::Contact;
 use crate::domain::instagram::{ContainerRequest, ContainerState, InstagramAccount, Post};
 use crate::domain::message::{
-    IncomingMessage, OutgoingButtons, OutgoingImage, OutgoingVideo, SentMessage,
+    IncomingMessage, OutgoingButtons, OutgoingImage, OutgoingVideo, ReplyEvent, SentMessage,
 };
 use crate::domain::session::SessionSnapshot;
 
@@ -36,6 +36,11 @@ pub trait WhatsAppSessionPort: Send + Sync {
     /// Envia um vídeo MP4 com legenda opcional. Devolve o id da mensagem enviada.
     async fn send_video(&self, _chat: &str, _video: OutgoingVideo) -> Result<String, AppError> {
         Err(AppError::Whatsapp("envio de vídeo não suportado".into()))
+    }
+
+    /// Cliques em botões e textos (inclusive do próprio número), para a aprovação de posts.
+    fn replies(&self) -> broadcast::Receiver<ReplyEvent> {
+        broadcast::channel(1).1
     }
 
     /// Envia uma mensagem com botões de resposta rápida (experimental). Devolve o id da mensagem.
@@ -112,6 +117,12 @@ pub trait InstagramPort: Send + Sync {
     async fn refresh_token(&self, _now: i64) -> Result<(), AppError> {
         Ok(())
     }
+}
+
+/// Pede permissão para publicar: manda a prévia do post e os botões a quem pode aprovar.
+#[async_trait]
+pub trait ApprovalPort: Send + Sync {
+    async fn request(&self, post: &Post) -> Result<(), AppError>;
 }
 
 /// Arquivos locais entregues numa URL pública temporária, enquanto o `MediaShare` existir. É assim
