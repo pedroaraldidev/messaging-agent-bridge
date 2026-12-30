@@ -45,6 +45,9 @@ pub struct ForwardToWebhookUseCase<W: WebhookPort> {
     routes: Vec<Route<W>>,
     /// Registro do atendimento (painel); `None` quando desligado.
     attendance: Option<Arc<dyn AttendancePort>>,
+    /// Conexão de WhatsApp de onde as mensagens vêm (`id`, nome), para o bot saber por qual
+    /// número responder.
+    origin: Option<(String, String)>,
 }
 
 impl<W: WebhookPort> ForwardToWebhookUseCase<W> {
@@ -53,7 +56,14 @@ impl<W: WebhookPort> ForwardToWebhookUseCase<W> {
         Self {
             routes,
             attendance: None,
+            origin: None,
         }
+    }
+
+    /// Marca cada entrega com a conexão de origem: `connection` e `connectionName`.
+    pub fn with_origin(mut self, id: &str, name: &str) -> Self {
+        self.origin = Some((id.to_string(), name.to_string()));
+        self
     }
 
     /// Anota cada mensagem que vai a um bot e o resultado da entrega, e segura as conversas
@@ -94,7 +104,10 @@ impl<W: WebhookPort> ForwardToWebhookUseCase<W> {
         for (index, route) in self.routes.iter().enumerate() {
             let payload =
                 payload(message, &route.audience).or_else(|| group_payload(message, &route.groups));
-            if let Some(payload) = payload {
+            if let Some(mut payload) = payload {
+                if let Some((id, name)) = &self.origin {
+                    with_origin(&mut payload, id, name);
+                }
                 if let (Some(attendance), true) = (&self.attendance, fresh) {
                     attendance.incoming(message);
                     if attendance.is_paused(&message.chat) {
@@ -156,6 +169,18 @@ async fn send<W: WebhookPort>(webhook: &W, message: &IncomingMessage, body: &str
 
 /// Monta o corpo do webhook para uma mensagem. `None` quando ela não deve sair daqui:
 /// fora de conversa privada ou de um remetente que não é admitido.
+/// Põe a conexão no corpo e na mensagem dentro de `messages`.
+pub fn with_origin(payload: &mut Value, id: &str, name: &str) {
+    payload["connection"] = Value::from(id);
+    payload["connectionName"] = Value::from(name);
+    if let Some(entries) = payload["messages"].as_array_mut() {
+        for entry in entries {
+            entry["connection"] = Value::from(id);
+            entry["connectionName"] = Value::from(name);
+        }
+    }
+}
+
 pub fn payload(message: &IncomingMessage, audience: &Audience) -> Option<Value> {
     if !is_private_chat(&message.chat) {
         return None;
@@ -552,5 +577,15 @@ mod tests {
 
         let stranger = "5511888000001@s.whatsapp.net";
         assert!(!use_case.redeliver(&text(stranger, stranger, "oi")).await);
+    }
+
+    #[test]
+    fn webhook_says_which_connection_received_the_message() {
+        let mut body =
+            serde_json::json!({ "chat": "1", "messages": [{ "text": "a" }, { "text": "b" }] });
+        with_origin(&mut body, "loja", "Loja");
+        assert_eq!(body["connection"], "loja");
+        assert_eq!(body["connectionName"], "Loja");
+        assert_eq!(body["messages"][1]["connection"], "loja");
     }
 }

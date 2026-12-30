@@ -46,6 +46,7 @@ use crate::infra::webhook::HttpWebhook;
 use crate::infra::whatsapp::{WhatsAppRustSession, unix_now};
 
 mod approval;
+mod connections;
 mod conversations;
 mod instagram;
 mod qr;
@@ -80,6 +81,8 @@ struct AppState {
     conversations: Option<Arc<ConversationLog>>,
     /// Repasse ao webhook, para o painel reenviar uma mensagem; `None` sem rotas.
     forward: Option<Arc<ForwardToWebhookUseCase<HttpWebhook>>>,
+    /// Esta conexão de WhatsApp e as outras (cada número roda num processo).
+    connection: Arc<connections::ConnectionInfo>,
     token: Arc<str>,
 }
 
@@ -232,7 +235,8 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         None
     } else {
         tracing::info!("{} rota(s) de webhook ativa(s)", routes.len());
-        let mut forward = ForwardToWebhookUseCase::new(routes);
+        let mut forward = ForwardToWebhookUseCase::new(routes)
+            .with_origin(&config.connection_id, &config.connection_name);
         if let Some(log) = &conversations {
             forward = forward.with_attendance(Arc::clone(log) as Arc<dyn AttendancePort>);
         }
@@ -344,6 +348,11 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         instagram,
         conversations,
         forward,
+        connection: Arc::new(connections::ConnectionInfo::new(
+            config.connection_id.clone(),
+            config.connection_name.clone(),
+            config.peers.clone(),
+        )),
         token: Arc::from(token),
     };
     let listener = tokio::net::TcpListener::bind(config.http_bind)
@@ -354,7 +363,12 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
                 config.http_bind
             ))
         })?;
-    tracing::info!(bind = %config.http_bind, "API local pronta");
+    tracing::info!(
+        bind = %config.http_bind,
+        connection = %config.connection_id,
+        others = config.peers.len(),
+        "API local pronta"
+    );
 
     axum::serve(listener, router(state))
         .with_graceful_shutdown(async {
@@ -407,6 +421,12 @@ fn router(state: AppState) -> Router {
         .route("/channels", get(channels))
         .merge(conversations::routes())
         .merge(instagram::routes())
+        .route("/connections", get(connections::list))
+        // Primeiro o token (camada de fora), depois o repasse para a conexão pedida.
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            connections::route_to_connection,
+        ))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
 
     Router::new()
@@ -432,6 +452,10 @@ async fn require_token(State(state): State<AppState>, request: Request, next: Ne
 #[derive(Serialize)]
 struct SessionBody {
     state: &'static str,
+    /// Id da conexão de WhatsApp (`principal` para a de sempre).
+    connection: String,
+    #[serde(rename = "connectionName", skip_serializing_if = "String::is_empty")]
+    connection_name: String,
     /// Número conectado (só dígitos), quando a sessão já sabe.
     #[serde(skip_serializing_if = "Option::is_none")]
     phone: Option<String>,
@@ -467,6 +491,8 @@ async fn session(State(state): State<AppState>) -> Result<Json<SessionBody>, Api
     };
     Ok(Json(SessionBody {
         state: label,
+        connection: state.connection.id.clone(),
+        connection_name: state.connection.name.clone(),
         phone: state.session.own_phone(),
     }))
 }
@@ -666,6 +692,8 @@ async fn send_video_message(
 
 #[derive(Serialize)]
 struct MessageBody {
+    /// Conexão (número) que recebeu a mensagem.
+    connection: String,
     chat: String,
     sender: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -684,13 +712,14 @@ struct MediaBody {
     path: Option<String>,
 }
 
-impl From<&IncomingMessage> for MessageBody {
-    fn from(message: &IncomingMessage) -> Self {
+impl MessageBody {
+    fn new(connection: &str, message: &IncomingMessage) -> Self {
         let (text, media) = match &message.content {
             Content::Text(text) => (Some(text.clone()), None),
             Content::Media(media) => (None, Some(MediaBody::from(media))),
         };
         Self {
+            connection: connection.to_string(),
             chat: message.chat.clone(),
             sender: message.sender.clone(),
             text,
@@ -739,7 +768,11 @@ async fn messages(
         .lock()
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "caixa indisponível"))?;
     let skip = queue.len().saturating_sub(limit);
-    let body = queue.iter().skip(skip).map(MessageBody::from).collect();
+    let body = queue
+        .iter()
+        .skip(skip)
+        .map(|m| MessageBody::new(&state.connection.id, m))
+        .collect();
     Ok(Json(body))
 }
 
