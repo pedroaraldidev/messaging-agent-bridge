@@ -17,7 +17,8 @@ use whatsapp_rust::wacore::types::events::{Event, EventKind};
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
 use whatsapp_rust::{
-    AppStateResyncMode, EditOptions, Jid, RevokeType, SendRequest, UploadOptions, WAPatchName,
+    AppStateResyncMode, EditOptions, Jid, MessageId, MessageRef, MessageRefError, RevokeType,
+    SendRequest, UploadOptions, WAPatchName,
 };
 
 use crate::application::error::AppError;
@@ -1129,6 +1130,48 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         self.activity
             .record(ActivityKind::Edited, Some(&to.to_string()), unix_now());
         Ok(result.message_id.to_string())
+    }
+
+    async fn react(
+        &self,
+        chat: &str,
+        id: &str,
+        sender: Option<&str>,
+        emoji: &str,
+    ) -> Result<(), AppError> {
+        let client = self.connected_client()?;
+        let chat_jid = recipient(chat)?.to_non_ad();
+        let sender_jid = sender.map(recipient).transpose()?.map(|j| j.to_non_ad());
+        // A mensagem é deste número (enviada pelo bridge ou pelo dono no celular)? Muda a chave.
+        let own = |jid: &Jid| {
+            client.pn().is_some_and(|me| me.user == jid.user)
+                || client.lid().is_some_and(|me| me.user == jid.user)
+        };
+        let from_me = match &sender_jid {
+            Some(jid) => own(jid),
+            None => self
+                .find_sent(chat, id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|sent| sent.from_me),
+        };
+        let message_id =
+            MessageId::new(id).map_err(|e| AppError::Whatsapp(format!("reagir: {e}")))?;
+        let target =
+            MessageRef::new(&chat_jid, message_id, sender_jid.as_ref(), from_me).map_err(|e| {
+                match e {
+                    MessageRefError::MissingSender => AppError::Whatsapp(
+                        "reagir: em grupo, informe sender (quem mandou a mensagem)".into(),
+                    ),
+                    other => AppError::Whatsapp(format!("reagir: {other}")),
+                }
+            })?;
+        client
+            .send_reaction(&target, emoji)
+            .await
+            .map_err(|e| AppError::Whatsapp(format!("reagir: {e}")))?;
+        Ok(())
     }
 
     async fn revoke(&self, chat: &str, id: &str) -> Result<String, AppError> {

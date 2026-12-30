@@ -82,6 +82,19 @@ pub trait WhatsAppSessionPort: Send + Sync {
         ))
     }
 
+    /// Reage com `emoji` à mensagem `id` da conversa `chat` (vazio tira a reação). Em grupo,
+    /// `sender` é quem mandou a mensagem. Cada número tem uma reação por mensagem: a nova troca a
+    /// anterior.
+    async fn react(
+        &self,
+        _chat: &str,
+        _id: &str,
+        _sender: Option<&str>,
+        _emoji: &str,
+    ) -> Result<(), AppError> {
+        Err(AppError::Whatsapp("reações não suportadas".into()))
+    }
+
     /// Contatos cujo nome casa com `query` (agenda do celular e push names).
     async fn search_contacts(&self, _query: &str, _limit: usize) -> Result<Vec<Contact>, AppError> {
         Ok(Vec::new())

@@ -92,6 +92,9 @@ pub struct ConversationEntry {
     pub attempts: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Reação deste número à mensagem (👀, ⏳, ✅...). Só a última vale, como no WhatsApp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaction: Option<String>,
 }
 
 /// Uma linha do arquivo: uma mensagem nova ou o resultado da entrega de uma já anotada.
@@ -109,13 +112,20 @@ enum Line {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Este número reagiu à mensagem `id` (emoji vazio: tirou a reação).
+    Reaction {
+        ts: i64,
+        chat: String,
+        id: String,
+        emoji: String,
+    },
 }
 
 impl Line {
     fn ts(&self) -> i64 {
         match self {
             Self::Message(entry) => entry.ts,
-            Self::Delivery { ts, .. } => *ts,
+            Self::Delivery { ts, .. } | Self::Reaction { ts, .. } => *ts,
         }
     }
 }
@@ -205,6 +215,18 @@ impl Inner {
                     entry.delivery = Some(state);
                     entry.attempts = attempts;
                     entry.error = error;
+                }
+            }
+            Line::Reaction {
+                chat, id, emoji, ..
+            } => {
+                if let Some(entry) = self
+                    .entries
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.chat == chat && e.id.as_deref() == Some(&id))
+                {
+                    entry.reaction = Some(emoji).filter(|e| !e.is_empty());
                 }
             }
         }
@@ -313,6 +335,7 @@ impl ConversationLog {
             delivery: None,
             attempts: None,
             error: None,
+            reaction: None,
         };
         let line = Line::Message(Box::new(entry.clone()));
         inner.add(entry);
@@ -410,6 +433,43 @@ impl ConversationLog {
         list
     }
 
+    /// Anota a reação deste número a uma mensagem do atendimento (vazio tira). Mensagem que não
+    /// está no registro: nada a anotar.
+    pub fn reaction(&self, chat: &str, id: &str, emoji: &str) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        let chat = inner.canonical(chat);
+        if !inner
+            .entries
+            .iter()
+            .any(|e| e.chat == chat && e.id.as_deref() == Some(id))
+        {
+            return;
+        }
+        let line = Line::Reaction {
+            ts: (self.now)(),
+            chat,
+            id: id.to_string(),
+            emoji: emoji.to_string(),
+        };
+        inner.apply(line.clone());
+        drop(inner);
+        self.append(&line);
+    }
+
+    /// Quem mandou a mensagem `id` (JID), se ela é de um cliente no registro.
+    pub fn sender_of(&self, chat: &str, id: &str) -> Option<String> {
+        let inner = self.inner.lock().ok()?;
+        let chat = inner.canonical(chat);
+        inner
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.chat == chat && e.id.as_deref() == Some(id))
+            .and_then(|e| e.sender.clone())
+    }
+
     /// Caminho de um arquivo de mídia pedido pelo painel, só se ele estiver dentro da pasta de
     /// mídia desta conexão (nada de `..` nem de outros caminhos).
     pub fn media_file(&self, requested: &str) -> Option<PathBuf> {
@@ -489,6 +549,7 @@ impl AttendancePort for ConversationLog {
             delivery: Some(DeliveryState::Pending),
             attempts: None,
             error: None,
+            reaction: None,
         };
         let line = Line::Message(Box::new(entry.clone()));
         inner.add(entry);
@@ -815,6 +876,7 @@ mod tests {
             delivery: None,
             attempts: None,
             error: None,
+            reaction: None,
         };
         let text = preview(&entry);
         assert!(text.starts_with("linha a"));
@@ -1002,5 +1064,49 @@ mod tests {
         );
         // O tamanho não vai para o arquivo do registro.
         assert!(!fs::read_to_string(&file).unwrap().contains("\"size\""));
+    }
+
+    #[test]
+    fn the_numbers_reaction_shows_on_the_message_and_survives_a_restart() {
+        let file = temp_file("reaction");
+        let log = ConversationLog::open(file.clone(), now);
+        let t = now();
+        log.incoming(&in_group(
+            "g1",
+            "1@g.us",
+            "111@lid",
+            "5554999990001",
+            "Nicole",
+            t - 10,
+        ));
+        log.incoming(&customer("p1", "222@lid", "oi", t - 5));
+        assert_eq!(log.sender_of("1@g.us", "g1").as_deref(), Some("111@lid"));
+        assert_eq!(log.sender_of("1@g.us", "nada"), None);
+        log.reaction("1@g.us", "g1", "👀");
+        log.reaction("1@g.us", "g1", "✅");
+        log.reaction("222@lid", "p1", "⏳");
+        log.reaction("222@lid", "p1", "");
+        log.reaction("1@g.us", "desconhecida", "👀");
+        let reopened = ConversationLog::open(file.clone(), now);
+        for log in [&log, &reopened] {
+            assert_eq!(log.messages("1@g.us", 5)[0].reaction.as_deref(), Some("✅"));
+            assert_eq!(log.messages("222@lid", 5)[0].reaction, None);
+            // Reação não é mensagem: a conversa não muda de estado nem de contagem.
+            assert_eq!(
+                log.summaries()
+                    .iter()
+                    .find(|s| s.chat == "1@g.us")
+                    .unwrap()
+                    .messages,
+                1
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(&file)
+                .unwrap()
+                .matches("\"reaction\"")
+                .count(),
+            4
+        );
     }
 }
