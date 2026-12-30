@@ -23,7 +23,7 @@ use crate::application::error::AppError;
 use crate::application::ports::{ChannelPort, WhatsAppSessionPort};
 use crate::domain::channel::{ChannelKind, ChannelState, ChannelStatus, Feature};
 use crate::domain::chat::phone_digits;
-use crate::domain::contact::Contact;
+use crate::domain::contact::{Contact, Group};
 use crate::domain::message::{
     Content, IncomingMessage, OutgoingButtons, OutgoingImage, OutgoingVideo, ReplyEvent, SentKind,
     SentMessage,
@@ -920,6 +920,29 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
             .mark_as_read(&chat, sender.as_ref(), &ids)
             .await
             .map_err(|e| AppError::Whatsapp(format!("confirmar leitura: {e}")))
+    }
+
+    async fn search_groups(&self, query: &str) -> Result<Vec<Group>, AppError> {
+        let client = self.connected_client()?;
+        let groups = client
+            .groups()
+            .list_participating()
+            .await
+            .map_err(|e| AppError::Whatsapp(format!("listar grupos: {e}")))?;
+        let wanted = query.trim().to_lowercase();
+        let mut found: Vec<Group> = groups
+            .into_iter()
+            .filter_map(|g| {
+                let name = g.subject.unwrap_or_default();
+                (wanted.is_empty() || name.to_lowercase().contains(&wanted)).then(|| Group {
+                    name,
+                    jid: g.id.to_string(),
+                    members: g.participant_count,
+                })
+            })
+            .collect();
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(found)
     }
 
     async fn search_contacts(&self, query: &str, limit: usize) -> Result<Vec<Contact>, AppError> {

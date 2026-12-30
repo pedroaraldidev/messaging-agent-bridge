@@ -5,7 +5,7 @@ use tokio::sync::broadcast;
 
 use crate::application::error::AppError;
 use crate::domain::channel::ChannelStatus;
-use crate::domain::contact::Contact;
+use crate::domain::contact::{Contact, Group};
 use crate::domain::instagram::{ContainerRequest, ContainerState, InstagramAccount, Post};
 use crate::domain::message::{
     IncomingMessage, OutgoingButtons, OutgoingImage, OutgoingVideo, ReplyEvent, SentMessage,
@@ -83,6 +83,11 @@ pub trait WhatsAppSessionPort: Send + Sync {
 
     /// Contatos cujo nome casa com `query` (agenda do celular e push names).
     async fn search_contacts(&self, _query: &str, _limit: usize) -> Result<Vec<Contact>, AppError> {
+        Ok(Vec::new())
+    }
+
+    /// Grupos de que este número participa, cujo nome contém `query` (vazio: todos).
+    async fn search_groups(&self, _query: &str) -> Result<Vec<Group>, AppError> {
         Ok(Vec::new())
     }
 }

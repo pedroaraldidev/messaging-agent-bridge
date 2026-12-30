@@ -127,3 +127,13 @@ mod tests {
         assert_eq!(image_mime(b"%PDF-1.7"), None);
     }
 }
+
+/// Um grupo de que este número participa.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Group {
+    pub name: String,
+    /// JID do grupo (`...@g.us`), para usar em `chat` ao enviar.
+    pub jid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub members: Option<u32>,
+}

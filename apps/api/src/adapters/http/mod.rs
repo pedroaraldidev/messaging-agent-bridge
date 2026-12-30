@@ -32,7 +32,7 @@ use crate::application::use_cases::send_pacer::SendPacer;
 use crate::application::use_cases::send_text::SendTextUseCase;
 use crate::application::use_cases::send_video::{SendVideoUseCase, load_video};
 use crate::domain::channel::ChannelStatus;
-use crate::domain::contact::Contact;
+use crate::domain::contact::{Contact, Group};
 use crate::domain::message::{Content, IncomingMessage, Media, MediaKind, OutgoingButtons};
 use crate::domain::session::SessionState;
 use crate::infra::config::Config;
@@ -294,6 +294,7 @@ fn router(state: AppState) -> Router {
         .route("/messages/edit", post(edit_message))
         .route("/messages/delete", post(delete_message))
         .route("/contacts", get(contacts))
+        .route("/groups", get(groups))
         .route("/pairing", get(pairing))
         .route("/channels", get(channels))
         .merge(instagram::routes())
@@ -364,6 +365,27 @@ struct MessagesQuery {
 struct ContactsQuery {
     q: Option<String>,
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct GroupsQuery {
+    q: Option<String>,
+}
+
+/// `GET /groups?q=nome`: grupos de que este número participa, cujo nome contém `q` (sem `q`: todos).
+async fn groups(
+    State(state): State<AppState>,
+    Query(query): Query<GroupsQuery>,
+) -> Result<Json<Vec<Group>>, ApiError> {
+    if !state.status.execute().await?.state.can_send() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "sessão não conectada"));
+    }
+    let found = state
+        .session
+        .search_groups(query.q.as_deref().unwrap_or_default())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(found))
 }
 
 /// Maior número de contatos numa resposta.
