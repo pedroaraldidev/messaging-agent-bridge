@@ -116,9 +116,18 @@
     #qr svg { width: 100%; height: 100%; display: block; }
     .modal { position: fixed; inset: 0; background: rgba(0,0,0,0.6); display: flex; align-items: center; justify-content: center; }
     .modal .card { width: min(460px, 92vw); }
-    .inbox { display: grid; grid-template-columns: 320px 1fr; gap: 16px; height: calc(100vh - 290px); min-height: 460px; }
-    @media (max-width: 860px) { .inbox { grid-template-columns: 1fr; height: auto; } }
-    .inbox .panel { margin: 0; display: flex; flex-direction: column; min-height: 0; padding: 14px; }
+    /* A altura da caixa é calculada em JS (fitInbox) para caber na tela: só a lista de mensagens
+       rola; cabeçalho da conversa e campo de resposta ficam sempre visíveis. */
+    .inbox { display: grid; grid-template-columns: 320px 1fr; gap: 16px; height: 560px; }
+    .inbox .panel { margin: 0; display: flex; flex-direction: column; min-height: 0; height: 100%; overflow: hidden; padding: 14px; }
+    .conv-back { display: none; }
+    /* Janela estreita: uma coisa de cada vez, a lista ou a conversa aberta. */
+    @media (max-width: 860px) {
+      .inbox { grid-template-columns: 1fr; }
+      .inbox.open .chats-panel { display: none; }
+      .inbox:not(.open) .conv-panel { display: none; }
+      .conv-back { display: inline-flex; }
+    }
     .chat-filter { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
     .chat-filter button { background: #1c1c22; border: 1px solid #2c2c33; border-radius: 999px; padding: 4px 10px; font-size: 12px; color: #9a9aa6; font-weight: 600; }
     .chat-filter button.on { color: #ececf1; border-color: #b69cff; }
@@ -136,7 +145,9 @@
     .conv-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid #26262d; flex-wrap: wrap; }
     .conv-head .who b { font-size: 16px; }
     .conv-head .btns { display: flex; gap: 8px; flex-wrap: wrap; }
-    .msgs { flex: 1; overflow-y: auto; padding: 14px 4px; display: flex; flex-direction: column; gap: 8px; }
+    #conv { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+    .conv-head, .composer { flex: none; }
+    .msgs { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 4px; display: flex; flex-direction: column; gap: 8px; }
     .bubble { max-width: 78%; padding: 8px 12px; border-radius: 14px; white-space: pre-wrap; word-wrap: break-word; }
     .bubble .by { font-size: 11px; font-weight: 700; margin-bottom: 2px; opacity: 0.8; }
     .bubble .meta { font-size: 11px; color: #9a9aa6; margin-top: 4px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
@@ -195,7 +206,7 @@
           <p class="muted">Ligue em Configurações › Atendimentos para acompanhar aqui as conversas com os bots.</p>
         </div>
         <div id="chats-on" class="inbox">
-          <div class="panel">
+          <div class="panel chats-panel">
             <div class="chat-filter" id="chat-filter">
               <button data-f="all" class="on" type="button">Todas</button>
               <button data-f="waiting" type="button">Aguardando bot</button>
@@ -204,10 +215,11 @@
             </div>
             <div id="chat-list" class="chat-list"></div>
           </div>
-          <div class="panel">
+          <div class="panel conv-panel">
             <div id="conv-empty" class="empty">Escolha uma conversa à esquerda.</div>
-            <div id="conv" hidden style="display:flex;flex-direction:column;flex:1;min-height:0">
+            <div id="conv" hidden>
               <div class="conv-head">
+                <button id="conv-back" class="btn small conv-back" type="button">← Conversas</button>
                 <div class="who"><b id="conv-name"></b> <span id="conv-state"></span><div id="conv-sub" class="muted" style="font-size:12px"></div></div>
                 <div class="btns">
                   <button id="conv-read" class="btn small" type="button" title="Tiques azuis nas mensagens do cliente">✓✓ Marcar como lida</button>
@@ -596,6 +608,7 @@ function renderChats() {
   $('chats-badge').textContent = waiting ? `(${waiting})` : '';
   $('chats-off').hidden = !state.chatsOff;
   $('chats-on').hidden = state.chatsOff;
+  fitInbox();
   if (state.chatsOff) return;
 
   for (const b of $('chat-filter').querySelectorAll('button')) b.classList.toggle('on', b.dataset.f === state.chatFilter);
@@ -626,8 +639,8 @@ function renderChats() {
     ? 'Conversa pausada: o bot não recebe as mensagens do cliente nem consegue enviar aqui. Só você responde.'
     : 'O bot continua atendendo. Para responder sozinho, pause o bot antes.';
 
+  fitInbox();
   const box = $('msgs');
-  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
   const key = conv.chat + ':' + conv.messages.length + ':' + conv.messages.map((m) => m.delivery || '').join('');
   if (box.dataset.key === key) return;
   const sameChat = box.dataset.chat === conv.chat;
@@ -653,12 +666,46 @@ function renderChats() {
   }
   if (!kids.length) kids.push(h('div', { class: 'empty' }, 'Sem mensagens.'));
   box.replaceChildren(...kids);
-  if (!sameChat || atBottom) box.scrollTop = box.scrollHeight;
+  // Conversa nova abre no fim; na mesma conversa, só acompanha se a pessoa já estava no fim.
+  if (!sameChat || state.stick) scrollToEnd();
 }
+
+/** Desce a lista de mensagens até a última, depois de o navegador montar a tela. */
+function scrollToEnd() {
+  state.stick = true;
+  const box = $('msgs');
+  box.scrollTop = box.scrollHeight;
+  requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; });
+}
+
+/**
+ * Faz a caixa de atendimentos caber na janela: o que sobra abaixo do cabeçalho do painel, ou a
+ * janela inteira quando sobra pouco (janela baixa). Assim cabeçalho da conversa, mensagens e
+ * campo de resposta aparecem juntos, e só as mensagens rolam.
+ */
+function fitInbox() {
+  const inbox = $('chats-on');
+  inbox.classList.toggle('open', !!state.chatSel);
+  if (!chatsVisible() || inbox.hidden) return;
+  const pageTop = inbox.getBoundingClientRect().top + window.scrollY;
+  const below = window.innerHeight - pageTop - 16;
+  const height = below >= 420 ? below : window.innerHeight - 16;
+  inbox.style.height = `${Math.max(300, Math.floor(height))}px`;
+  // Sem espaço abaixo do cabeçalho, a conversa ocupa a janela toda: traz a caixa para o topo.
+  if (below < 420 && state.chatSel && Math.abs(inbox.getBoundingClientRect().top - 8) > 2) {
+    window.scrollTo({ top: pageTop - 8 });
+  }
+}
+
 async function openChat(chat) {
-  state.chatSel = chat; state.conv = null; $('msgs').dataset.key = '';
+  state.chatSel = chat; state.conv = null; state.stick = true; $('msgs').dataset.key = '';
   renderChats();
   await loadChats(); renderChats();
+  $('reply').focus({ preventScroll: true });
+}
+function closeChat() {
+  state.chatSel = null; state.conv = null; $('msgs').dataset.key = '';
+  renderChats();
 }
 async function chatAction(name, extra) {
   if (!state.chatSel) return;
@@ -670,7 +717,7 @@ async function sendReply() {
   const text = $('reply').value;
   if (!text.trim() || !state.chatSel) return;
   $('reply-send').disabled = true;
-  try { await call('chat.send', { chat: state.chatSel, text }); $('reply').value = ''; }
+  try { await call('chat.send', { chat: state.chatSel, text }); $('reply').value = ''; state.stick = true; }
   catch (err) { showError(err); }
   finally { $('reply-send').disabled = false; }
   await loadChats(); renderChats();
@@ -836,7 +883,11 @@ $('conv-read').addEventListener('click', () => chatAction('chat.read'));
 $('conv-redeliver').addEventListener('click', () => chatAction('chat.redeliver'));
 $('reply-send').addEventListener('click', sendReply);
 $('reply').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendReply(); } });
-document.querySelector('[data-tab="wa-chats"]').addEventListener('click', async () => { await loadChats(); renderChats(); });
+document.querySelector('[data-tab="wa-chats"]').addEventListener('click', async () => { fitInbox(); await loadChats(); renderChats(); if (state.chatSel) scrollToEnd(); });
+$('conv-back').addEventListener('click', closeChat);
+// Está no fim? Então mensagens novas rolam junto; se a pessoa subiu para ler, a lista fica parada.
+$('msgs').addEventListener('scroll', () => { const b = $('msgs'); state.stick = b.scrollHeight - b.scrollTop - b.clientHeight < 40; });
+window.addEventListener('resize', () => { fitInbox(); if (state.stick && state.chatSel) scrollToEnd(); });
 
 showPage();
 refresh();
