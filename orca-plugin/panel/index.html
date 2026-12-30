@@ -150,6 +150,15 @@
     .msgs { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 4px; display: flex; flex-direction: column; gap: 8px; }
     .bubble { max-width: 78%; padding: 8px 12px; border-radius: 14px; white-space: pre-wrap; word-wrap: break-word; }
     .bubble .by { font-size: 11px; font-weight: 700; margin-bottom: 2px; opacity: 0.8; }
+    .gp-groups, .gp-projects { max-height: 220px; overflow: auto; }
+    .gp-groups button { display: block; width: 100%; text-align: left; background: none; border: 0; border-radius: 8px; padding: 6px 8px; color: inherit; }
+    .gp-groups button:hover, .gp-groups button.on { background: #24242b; }
+    .gp-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid #23232a; }
+    .gp-row .muted { font-size: 12px; }
+    .gp-projects label { display: grid; grid-template-columns: auto auto minmax(0, 1fr); justify-content: start; gap: 10px; align-items: center; padding: 5px 0; cursor: pointer; }
+    .gp-projects input { width: auto; margin: 0; }
+    .gp-projects b { white-space: nowrap; }
+    .gp-projects small { color: #85858f; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .bubble .who-in-group { font-size: 12px; font-weight: 700; margin-bottom: 2px; }
     .bubble .who-in-group span { font-weight: 400; color: #9a9aa6; margin-left: 6px; }
     .bubble .meta { font-size: 11px; color: #9a9aa6; margin-top: 4px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
@@ -287,6 +296,22 @@
           <h2>Atendimentos</h2>
           <label class="check"><input id="convlog" type="checkbox" /> Registrar as conversas com os bots para acompanhar no painel</label>
           <p class="hint">Guarda o texto das mensagens que vão aos bots e das respostas por 30 dias, só neste computador (<code>conversations.jsonl</code>). Mudar reinicia o bridge; a sessão do WhatsApp continua.</p>
+        </div>
+        <div class="panel" id="gp-panel">
+          <h2>Projetos liberados por grupo</h2>
+          <p class="muted">Para cada grupo do WhatsApp deste número, marque os projetos do Orca que a equipe pode pedir para o bot mexer (corrigir bug etc.). Sem nada marcado, o grupo não pode pedir nenhum projeto. O bot confere em <code>GET /groups/permissions</code>.</p>
+          <div id="gp-list" class="list"></div>
+          <div class="field"><span>Escolher um grupo</span><input id="gp-filter" placeholder="Buscar grupo pelo nome" autocomplete="off" /></div>
+          <div id="gp-groups" class="list gp-groups"></div>
+          <div id="gp-editor" hidden>
+            <h3 id="gp-title" style="margin:12px 0 6px"></h3>
+            <div id="gp-projects" class="list gp-projects"></div>
+            <div style="display:flex;gap:8px;margin-top:8px">
+              <button id="gp-save" class="btn primary" type="button">Salvar projetos do grupo</button>
+              <button id="gp-cancel" class="btn" type="button">Cancelar</button>
+            </div>
+            <p class="hint">Salvar reinicia o bridge para valer; a sessão do WhatsApp continua.</p>
+          </div>
         </div>
         <div class="panel">
           <h2>Envios</h2>
@@ -587,7 +612,61 @@ function renderWaSettings(v) {
   if (document.activeElement !== $('markread')) $('markread').checked = s.markReadOnReply !== false;
   if (document.activeElement !== $('convlog')) $('convlog').checked = s.conversationLog !== false;
   $('clear-webhook-token').disabled = !v.hasWebhookToken;
+  if (gp.conn === waId()) renderGroupProjects(v);
+  else if (!$('wa-settings').hidden) loadGroupProjects(false);
 }
+/* ---------- projetos liberados por grupo ---------- */
+/** Grupos do número aberto, projetos do Orca e o grupo em edição. */
+const gp = { conn: null, groups: null, projects: null, sel: null };
+async function loadGroupProjects(force) {
+  if (gp.conn !== waId()) { gp.conn = waId(); gp.groups = null; gp.sel = null; $('gp-editor').hidden = true; }
+  if (force || !gp.groups) { try { gp.groups = await orca.plugin.request('whatsapp.groups', waReq()) || []; } catch { gp.groups = []; } }
+  if (force || !gp.projects) { try { gp.projects = await orca.plugin.request('orca.projects', {}) || []; gp.projectsError = null; } catch (err) { gp.projects = []; gp.projectsError = err && err.message; } }
+  renderGroupList();
+  renderGroupProjects(state.waView || state.lastView);
+}
+function groupName(chat) { const g = (gp.groups || []).find((x) => x.jid === chat); return (g && g.name) || 'Grupo ' + maskChat(chat); }
+/** Grupos já com projetos liberados, com o que cada um pode pedir. */
+function renderGroupProjects(v) {
+  const map = ((v || {}).settings || {}).groupProjects || {};
+  const rows = Object.entries(map).filter(([, list]) => list.length);
+  $('gp-list').replaceChildren(...(rows.length ? rows.map(([chat, list]) => h('div', { class: 'gp-row' },
+    h('div', {}, h('b', {}, '👥 ' + groupName(chat)), h('div', { class: 'muted' }, list.map((p) => p.name).join(', '))),
+    h('button', { class: 'btn small', type: 'button', onclick: () => selectGroup(chat) }, 'Editar')))
+    : [h('p', { class: 'muted' }, 'Nenhum grupo tem projetos liberados.')]));
+}
+function renderGroupList() {
+  const q = $('gp-filter').value.trim().toLowerCase();
+  const list = (gp.groups || []).filter((g) => !q || (g.name || '').toLowerCase().includes(q)).slice(0, 40);
+  $('gp-groups').replaceChildren(...(list.length ? list.map((g) => h('button', { type: 'button', class: g.jid === gp.sel ? 'on' : '', onclick: () => selectGroup(g.jid) },
+    '👥 ' + (g.name || g.jid), g.members ? h('span', { class: 'muted' }, ` · ${g.members} pessoas`) : null))
+    : [h('p', { class: 'muted' }, gp.groups === null ? 'Carregando…' : gp.groups.length ? 'Nenhum grupo com esse nome.' : 'Conecte este número do WhatsApp para listar os grupos.')]));
+}
+function selectGroup(chat) {
+  gp.sel = chat;
+  const saved = (((state.waView || state.lastView || {}).settings || {}).groupProjects || {})[chat] || [];
+  const ids = new Set(saved.map((p) => p.id));
+  $('gp-title').textContent = '👥 ' + groupName(chat);
+  const known = gp.projects || [];
+  // Projeto salvo que saiu do Orca: aparece desmarcado, para sair ao salvar.
+  const gone = saved.filter((p) => !known.some((k) => k.id === p.id));
+  $('gp-projects').replaceChildren(
+    ...(known.length ? known.map((p) => h('label', {}, h('input', { type: 'checkbox', value: p.id, checked: ids.has(p.id) }), h('b', {}, p.name), h('small', {}, p.path)))
+      : [h('p', { class: 'muted' }, gp.projectsError || 'Nenhum projeto registrado no Orca.')]),
+    ...gone.map((p) => h('p', { class: 'muted' }, `${p.name}: não está mais no Orca e sai ao salvar.`)));
+  $('gp-editor').hidden = false;
+  renderGroupList();
+}
+$('gp-filter').addEventListener('input', renderGroupList);
+$('gp-cancel').addEventListener('click', () => { gp.sel = null; $('gp-editor').hidden = true; renderGroupList(); });
+$('gp-save').addEventListener('click', () => {
+  if (!gp.sel) return;
+  const projectIds = [...$('gp-projects').querySelectorAll('input:checked')].map((i) => i.value);
+  const chat = gp.sel;
+  act(async () => { await call('whatsapp.saveGroupProjects', waReq({ chat, projectIds })); gp.sel = null; $('gp-editor').hidden = true; });
+});
+document.querySelector('[data-tab="wa-settings"]').addEventListener('click', () => loadGroupProjects(false));
+
 function routesText() { return state.routesDraft.filter((r) => r.url.trim()).map((r) => `${r.url.trim()} | ${r.numbers.trim()}`).join('\n'); }
 
 /* ---------- Instagram ---------- */

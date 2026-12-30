@@ -80,9 +80,28 @@ impl GroupNames {
         }
     }
 
-    fn name(&self, jid: &str) -> Option<String> {
+    pub(super) fn name(&self, jid: &str) -> Option<String> {
         self.inner.lock().ok()?.0.get(jid).cloned()
     }
+}
+
+/// Relê os nomes dos grupos na sessão quando algum de `wanted` falta (ou estão velhos).
+pub(super) async fn refresh_group_names(state: &AppState, wanted: &[&str]) {
+    if wanted.is_empty() || !state.group_names.stale(wanted, Instant::now()) {
+        return;
+    }
+    let found = tokio::time::timeout(GROUPS_TIMEOUT, state.session.search_groups(""))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|groups| groups.into_iter().map(|g| (g.jid, g.name)).collect());
+    state.group_names.store(found, Instant::now());
+}
+
+/// Nome do grupo no WhatsApp, lendo de novo da sessão se ainda não o conhece.
+pub(super) async fn group_name(state: &AppState, jid: &str) -> Option<String> {
+    refresh_group_names(state, &[jid]).await;
+    state.group_names.name(jid).filter(|n| !n.trim().is_empty())
 }
 
 /// `GET /conversations`: conversas com os bots, da mais recente para a mais antiga. Cada grupo é
@@ -94,14 +113,7 @@ async fn list(State(state): State<AppState>) -> Result<Json<Vec<ConversationSumm
         .filter(|s| s.group)
         .map(|s| s.chat.as_str())
         .collect();
-    if !wanted.is_empty() && state.group_names.stale(&wanted, Instant::now()) {
-        let found = tokio::time::timeout(GROUPS_TIMEOUT, state.session.search_groups(""))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .map(|groups| groups.into_iter().map(|g| (g.jid, g.name)).collect());
-        state.group_names.store(found, Instant::now());
-    }
+    refresh_group_names(&state, &wanted).await;
     for summary in list.iter_mut().filter(|s| s.group) {
         summary.name = state
             .group_names

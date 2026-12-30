@@ -55,6 +55,13 @@ Mídia recebida é salva em `data/media/`.
 
 Os nomes para a busca ficam em `contacts.json`, ao lado do banco da sessão. Eles vêm da agenda do celular (sincronização de estado do WhatsApp; se ainda não houver nenhum nome da agenda, o bridge pede essa sincronização uma vez ao conectar), dos nomes das mensagens recebidas e do histórico, e dos nomes da base de conhecimento, quando ela está ligada.
 
+### Projetos liberados por grupo
+
+O dono escolhe no painel (WhatsApp › Configurações › **Projetos liberados por grupo**) quais projetos do Orca cada grupo pode pedir para o bot mexer (corrigir bug etc.). A lista de projetos vem de `orca repo list`. Padrão: nenhum. Fica em `settings.json` (`groupProjects`, por conexão) e chega ao bridge em `GROUP_PROJECTS`.
+
+- `GET /groups/permissions?chat=<id>@g.us` (aceita `connection` como as outras rotas): `{"chat":"...@g.us","groupName":"Digital Connecting","projects":[{"id":"...","name":"...","path":"..."}]}`. Grupo sem configuração: `projects: []`. `groupName` é `null` enquanto a sessão não informar o nome. `chat` que não é grupo: 400. **É a fonte de verdade para o bot**
+- O webhook das mensagens de um grupo com projetos liberados traz `"allowedProjects": ["nome", ...]`, só como informação. Sem projetos, o corpo fica como sempre
+
 ### Atendimentos (painel)
 
 Com `CONVERSATION_LOG` ligado (padrão), o bridge anota as conversas que passam pelos bots: cada mensagem do cliente que casou com uma rota (e se o webhook a aceitou, em quantas tentativas, ou o erro), cada envio pela API (texto, imagem, vídeo, botões) e o que o dono escrever pelo celular nessas conversas. O texto fica só nesta máquina, em `conversations.jsonl` ao lado da sessão, por 30 dias.
@@ -106,6 +113,7 @@ Cada mídia pode ser:
   - **Foto** precisa de URL, então o bridge a serve num link aleatório de um servidor interno (só em `127.0.0.1`, que só responde aos arquivos daquela publicação) e abre um túnel público até ele, sem cadastro: primeiro o `cloudflared`, se estiver instalado; depois o pinggy, pelo `ssh` que já vem no sistema. Antes de mandar o link ao Instagram, o bridge confere que ele abre e entrega o arquivo inteiro; se nenhum túnel funcionar, o post vira `failed` com o motivo. O túnel fecha assim que a publicação termina. O link do pinggy gratuito leva o IP público da máquina no nome; só o Instagram o vê.
   - `CONNECTION_ID` (padrão `principal`) e `CONNECTION_NAME`: qual número este processo atende. Letras minúsculas, dígitos e `-`
 - `WHATSAPP_CONNECTIONS`: (só no principal) os outros números, para repassar os pedidos com `connection`: `[{"id":"loja","name":"Loja","bind":"127.0.0.1:8081"}]`. O plugin do Orca preenche sozinho
+- `GROUP_PROJECTS`: (opcional) projetos do Orca liberados por grupo: `{"<id>@g.us":[{"id","name","path"}]}`. O plugin do Orca preenche sozinho
 - `INSTAGRAM_MEDIA_TUNNELS` escolhe os túneis e a ordem (padrão `cloudflared,pinggy`); `off` desliga e aí só valem URLs.
 
 O agendador roda dentro do bridge (a API do Instagram não agenda sozinha): olha a fila a cada 30 s e na hora em que entra um post para agora. Para publicar, cria o contêiner da mídia (os itens do carrossel primeiro), espera o Instagram processar (vídeo pode levar minutos) e publica. Se o bridge parar no meio de uma publicação, o post vira `failed` ao voltar, para não sair duplicado: confira no Instagram antes de tentar de novo. Os posts ficam em `instagram-posts.json`, na mesma pasta do arquivo do token (os 500 terminados mais recentes).

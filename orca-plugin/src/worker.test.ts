@@ -9,6 +9,7 @@ import activate, {
   type Deps,
   realDeps,
   refreshStatusBar,
+  listOrcaRepos,
   restrictToUser,
   spawnBridge,
   useDeps,
@@ -50,6 +51,15 @@ let spawned: Spawned[]
 let restricted: string[]
 let intervals: { fn: () => void; cleared: boolean }[]
 let fetchImpl: (url: string, init?: RequestInit) => Promise<Response>
+const reposJson = JSON.stringify({
+  ok: true,
+  result: {
+    repos: [
+      { id: 'r1', path: 'C:\\code\\site', displayName: 'site', kind: 'git' },
+      { id: 'r2', path: 'C:\\code\\api', displayName: '', kind: 'git' },
+    ],
+  },
+})
 
 function deps(overrides: Partial<Deps> = {}): Deps {
   return {
@@ -80,6 +90,7 @@ function deps(overrides: Partial<Deps> = {}): Deps {
     clearInterval: (handle) => {
       ;(handle as { cleared: boolean }).cleared = true
     },
+    orcaRepos: async () => reposJson,
     ...overrides,
   }
 }
@@ -135,7 +146,7 @@ test('ativa: cria o token, grava o arquivo restrito, sobe o bridge e liga a barr
   // A primeira atualização roda antes de o bridge subir.
   assert.equal((hostCalls[0] as { params: { text: string } }).params.text, 'WhatsApp: parado')
 
-  assert.equal(handlers.size, 27)
+  assert.equal(handlers.size, 29)
 
   // O timer da barra de status chama a atualização de novo; desativar para tudo.
   intervals[0].fn()
@@ -226,6 +237,7 @@ test('status com sessão pareando mostra o QR; respostas ruins viram null', asyn
     knowledgeBase: false,
     markReadOnReply: true,
     conversationLog: true,
+    groupProjects: {},
     instagram: false,
   })
   assert.equal(view.hasInstagramToken, false)
@@ -849,4 +861,59 @@ test('mídia dos atendimentos: vem do número pedido, como data URL', async () =
   await assert.rejects(handlers.get('chat.media')!({ path: 'x' }), /não respondeu/)
   fetchImpl = async () => new Response(new Uint8Array([0]))
   assert.equal(((await handlers.get('chat.media')!({ path: 'x' })) as { mime: string }).mime, 'application/octet-stream')
+})
+
+test('projetos liberados por grupo: lista do Orca, salvar por número, backup e variável do bridge', async () => {
+  useDeps(deps())
+  const { orca, handlers } = fakeOrca()
+  await mkdir(dataDir(), { recursive: true })
+  await writeFile(settingsPath(), JSON.stringify({ routes: [{ webhookUrl: 'https://bot/a', numbers: ['*'] }], whatsappConnections: [{ id: 'loja', port: 8081 }] }))
+  activate(orca)
+  await flush(logsOf(orca))
+  assert.equal(spawned[0].env.GROUP_PROJECTS, undefined, 'sem configuração, nada muda no bridge')
+
+  assert.deepEqual(await handlers.get('orca.projects')!(), [
+    { id: 'r1', name: 'site', path: 'C:\\code\\site' },
+    { id: 'r2', name: 'api', path: 'C:\\code\\api' },
+  ])
+  await assert.rejects(handlers.get('whatsapp.saveGroupProjects')!({ chat: '5511@s.whatsapp.net', projectIds: [] }), /grupo/)
+  await assert.rejects(handlers.get('whatsapp.saveGroupProjects')!({ chat: '1@g.us', projectIds: ['x'] }), /não encontrado/)
+
+  const view = (await handlers.get('whatsapp.saveGroupProjects')!({ chat: '1@g.us', projectIds: ['r1', 'r2', 7] })) as {
+    settings: { groupProjects: Record<string, unknown[]> }
+  }
+  assert.equal(view.settings.groupProjects['1@g.us'].length, 2)
+  const saved = JSON.parse(await readFile(settingsPath(), 'utf8'))
+  assert.equal(saved.groupProjects['1@g.us'][0].path, 'C:\\code\\site')
+  assert.equal(saved.routes[0].webhookUrl, 'https://bot/a', 'as rotas ficam como estavam')
+  assert.equal(JSON.parse(await readFile(`${settingsPath()}.bak`, 'utf8')).groupProjects, undefined, 'backup antes de gravar')
+  const main = spawned.filter((c) => c.env.CONNECTION_ID === undefined).at(-1)!
+  assert.deepEqual(Object.keys(JSON.parse(main.env.GROUP_PROJECTS)), ['1@g.us'])
+
+  // Outro número tem a sua lista; o principal não muda.
+  await handlers.get('whatsapp.saveGroupProjects')!({ connection: 'loja', chat: '2@g.us', projectIds: ['r2'] })
+  const after = JSON.parse(await readFile(settingsPath(), 'utf8'))
+  assert.deepEqual(Object.keys(after.groupProjects), ['1@g.us'])
+  assert.equal(after.whatsappConnections[0].groupProjects['2@g.us'][0].name, 'api')
+  const loja = spawned.filter((c) => c.env.CONNECTION_ID === 'loja').at(-1)!
+  assert.deepEqual(Object.keys(JSON.parse(loja.env.GROUP_PROJECTS)), ['2@g.us'])
+
+  // Lista vazia tira o grupo.
+  await handlers.get('whatsapp.saveGroupProjects')!({ chat: '1@g.us', projectIds: 'nada' })
+  assert.deepEqual(JSON.parse(await readFile(settingsPath(), 'utf8')).groupProjects, {})
+  assert.equal(spawned.filter((c) => c.env.CONNECTION_ID === undefined).at(-1)!.env.GROUP_PROJECTS, undefined)
+})
+
+test('lista de projetos: falha do orca vira erro legível', async () => {
+  useDeps(deps({ orcaRepos: async () => 'nao json' }))
+  const { orca, handlers } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  await assert.rejects(handlers.get('orca.projects')!(), /lista de projetos/)
+})
+
+test("listOrcaRepos roda o orca de verdade (só leitura) ou explica a falha", async () => {
+  const out = await listOrcaRepos().then((text) => text, (err: Error) => err)
+  if (out instanceof Error) assert.match(out.message, /orca repo list/)
+  else assert.ok(out.includes("repos"))
 })

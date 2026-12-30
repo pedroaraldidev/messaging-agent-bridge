@@ -40,6 +40,11 @@ export type Settings = {
    * nesta máquina (`conversations.jsonl` ao lado da sessão).
    */
   conversationLog: boolean
+  /**
+   * Projetos do Orca que cada grupo do WhatsApp pode pedir ao bot (corrigir bug etc.), pelo chatId
+   * do grupo (`...@g.us`). Grupo fora da lista: nenhum projeto.
+   */
+  groupProjects: GroupProjects
   channels: Channels
   /**
    * Outros números de WhatsApp. Cada um é uma conexão com processo, sessão, rotas, base de
@@ -48,6 +53,12 @@ export type Settings = {
    */
   whatsappConnections: WhatsAppConnection[]
 }
+
+/** Um projeto (repo) registrado no Orca, como `orca repo list` mostra. */
+export type OrcaProject = { id: string; name: string; path: string }
+
+/** Projetos liberados por grupo (`<chatId>@g.us` → projetos). */
+export type GroupProjects = Record<string, OrcaProject[]>
 
 /** Id da conexão de WhatsApp de sempre. */
 export const MAIN_CONNECTION = 'principal'
@@ -66,12 +77,19 @@ export type WhatsAppConnection = {
   knowledgeBase: boolean
   markReadOnReply: boolean
   conversationLog: boolean
+  groupProjects: GroupProjects
 }
 
 /** Os campos de configuração que cada conexão tem para si. */
 export type ConnectionFields = Pick<
   Settings,
-  'routes' | 'sendIntervalSecs' | 'sendJitterSecs' | 'knowledgeBase' | 'markReadOnReply' | 'conversationLog'
+  | 'routes'
+  | 'sendIntervalSecs'
+  | 'sendJitterSecs'
+  | 'knowledgeBase'
+  | 'markReadOnReply'
+  | 'conversationLog'
+  | 'groupProjects'
 >
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -83,6 +101,7 @@ export const DEFAULT_SETTINGS: Settings = {
   knowledgeBase: false,
   markReadOnReply: true,
   conversationLog: true,
+  groupProjects: {},
   channels: { instagram: { enabled: false } },
   whatsappConnections: [],
 }
@@ -107,6 +126,7 @@ export function normalizeSettings(input: unknown): Settings {
     markReadOnReply: raw.markReadOnReply !== false,
     conversationLog: raw.conversationLog !== false,
     channels: { instagram: { enabled: channelEnabled(raw.channels, 'instagram') } },
+    groupProjects: groupProjectsFrom(raw.groupProjects),
     whatsappConnections: connectionsFrom(raw.whatsappConnections, bind),
   }
 }
@@ -141,8 +161,54 @@ function connectionsFrom(input: unknown, mainBind: string): WhatsAppConnection[]
       knowledgeBase: raw.knowledgeBase === true,
       markReadOnReply: raw.markReadOnReply !== false,
       conversationLog: raw.conversationLog !== false,
+      groupProjects: groupProjectsFrom(raw.groupProjects),
     }
   })
+}
+
+/** `groupProjects` de settings.json: só grupos, projetos com id, nome e caminho. */
+export function groupProjectsFrom(input: unknown): GroupProjects {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) return {}
+  const out: GroupProjects = {}
+  for (const [chat, list] of Object.entries(input as Record<string, unknown>)) {
+    if (!chat.endsWith('@g.us')) throw new Error(`groupProjects: ${chat} não é um grupo do WhatsApp`)
+    out[chat] = projectsFrom(list)
+  }
+  return out
+}
+
+/** Projetos válidos de uma lista (id e caminho obrigatórios; sem repetir id). */
+export function projectsFrom(list: unknown): OrcaProject[] {
+  if (!Array.isArray(list)) return []
+  const seen = new Set<string>()
+  const out: OrcaProject[] = []
+  for (const item of list) {
+    const raw = typeof item === 'object' && item !== null ? (item as Record<string, unknown>) : {}
+    const id = text(raw.id)
+    const projectPath = text(raw.path)
+    if (id === null || projectPath === null || seen.has(id)) continue
+    seen.add(id)
+    out.push({ id, name: text(raw.name) ?? path.basename(projectPath), path: projectPath })
+  }
+  return out
+}
+
+/** Os repos do Orca na saída de `orca repo list --json`. */
+export function parseOrcaRepos(output: string): OrcaProject[] {
+  let data: unknown
+  try {
+    data = JSON.parse(output)
+  } catch {
+    throw new Error('o Orca não devolveu a lista de projetos')
+  }
+  const repos = (data as { result?: { repos?: unknown } } | null)?.result?.repos
+  if (!Array.isArray(repos)) throw new Error('o Orca não devolveu a lista de projetos')
+  return projectsFrom(
+    repos.map((r) => {
+      const repo = typeof r === 'object' && r !== null ? (r as Record<string, unknown>) : {}
+      return { id: repo.id, name: repo.displayName, path: repo.path }
+    }),
+  )
 }
 
 /** Pasta de um número além do principal: sessão, base de conhecimento, atendimentos e mídia. */
@@ -182,6 +248,7 @@ export function newConnection(settings: Settings, name: string): WhatsAppConnect
     knowledgeBase: false,
     markReadOnReply: true,
     conversationLog: true,
+    groupProjects: {},
   }
 }
 
@@ -199,13 +266,14 @@ export function connectionSettings(settings: Settings, connection: WhatsAppConne
     knowledgeBase: connection.knowledgeBase,
     markReadOnReply: connection.markReadOnReply,
     conversationLog: connection.conversationLog,
+    groupProjects: connection.groupProjects,
     channels: { instagram: { enabled: false } },
     whatsappConnections: [],
   }
 }
 
 /** Troca os campos de uma conexão (o principal fica nos campos de cima de `Settings`). */
-export function withConnectionFields(settings: Settings, id: string, fields: ConnectionFields): Settings {
+export function withConnectionFields(settings: Settings, id: string, fields: Partial<ConnectionFields>): Settings {
   if (id === MAIN_CONNECTION) return { ...settings, ...fields }
   if (!settings.whatsappConnections.some((c) => c.id === id)) throw new Error(`conexão desconhecida: ${id}`)
   return {
@@ -342,6 +410,9 @@ export function bridgeEnv(
     if (secrets.connection.name !== '') env.CONNECTION_NAME = secrets.connection.name
   }
   if (secrets.peers && secrets.peers.length > 0) env.WHATSAPP_CONNECTIONS = JSON.stringify(secrets.peers)
+  // Só grupos com algum projeto; sem nenhum, a variável não existe.
+  const allowed = Object.entries(settings.groupProjects).filter(([, list]) => list.length > 0)
+  if (allowed.length > 0) env.GROUP_PROJECTS = JSON.stringify(Object.fromEntries(allowed))
   // Desligada, a variável não existe: o bridge não grava nada.
   if (settings.knowledgeBase && secrets.knowledgeDir) env.KNOWLEDGE_DIR = secrets.knowledgeDir
   // Canal Instagram: o bridge só o liga com a variável; o token fica no arquivo, não no ambiente.
