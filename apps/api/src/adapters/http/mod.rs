@@ -30,6 +30,7 @@ use crate::application::use_cases::receive_messages::ReceiveMessagesUseCase;
 use crate::application::use_cases::send_image::{SendImageUseCase, load_image};
 use crate::application::use_cases::send_pacer::SendPacer;
 use crate::application::use_cases::send_text::SendTextUseCase;
+use crate::application::use_cases::send_video::{SendVideoUseCase, load_video};
 use crate::domain::channel::ChannelStatus;
 use crate::domain::contact::Contact;
 use crate::domain::message::{Content, IncomingMessage, Media, MediaKind};
@@ -58,6 +59,7 @@ struct AppState {
     status: Arc<GetSessionStatusUseCase<WhatsAppRustSession>>,
     send: Arc<SendTextUseCase<WhatsAppRustSession>>,
     send_image: Arc<SendImageUseCase<WhatsAppRustSession>>,
+    send_video: Arc<SendVideoUseCase<WhatsAppRustSession>>,
     session: Arc<WhatsAppRustSession>,
     inbox: Arc<Mutex<VecDeque<IncomingMessage>>>,
     pacer: Arc<SendPacer>,
@@ -92,6 +94,7 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
     let receive = ReceiveMessagesUseCase::new(Arc::clone(&session));
     let send = SendTextUseCase::new(Arc::clone(&session));
     let send_image = SendImageUseCase::new(Arc::clone(&session));
+    let send_video = SendVideoUseCase::new(Arc::clone(&session));
     let tracker = Arc::new(ReadTracker::new());
     let mark_read = MarkReadUseCase::new(Arc::clone(&session), Arc::clone(&tracker));
 
@@ -198,6 +201,7 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         status: Arc::new(status),
         send: Arc::new(send),
         send_image: Arc::new(send_image),
+        send_video: Arc::new(send_video),
         session: Arc::clone(&session),
         inbox,
         pacer,
@@ -257,6 +261,7 @@ fn router(state: AppState) -> Router {
         .route("/session", get(session))
         .route("/messages", get(messages).post(send_message))
         .route("/messages/image", post(send_image_message))
+        .route("/messages/video", post(send_video_message))
         .route("/messages/read", post(read_messages))
         .route("/messages/edit", post(edit_message))
         .route("/messages/delete", post(delete_message))
@@ -384,6 +389,31 @@ async fn send_image_message(
     let id = state
         .send_image
         .execute(&body.chat, image)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    mark_read_after_reply(&state, &body.chat).await;
+    Ok(Json(SentBody { status: "sent", id }))
+}
+
+/// `POST /messages/video`: envia um vídeo MP4 local (até 64 MB), com a mesma pausa da imagem.
+async fn send_video_message(
+    State(state): State<AppState>,
+    Json(body): Json<SendImageBody>,
+) -> Result<Json<SentBody>, ApiError> {
+    if body.chat.trim().is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "chat vazio"));
+    }
+    // Valida antes de entrar na fila, para um erro de arquivo não custar a pausa.
+    let video = load_video(Path::new(&body.path), body.caption)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if !state.status.execute().await?.state.can_send() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "sessão não conectada"));
+    }
+    state.pacer.wait_turn(&body.chat).await;
+    let id = state
+        .send_video
+        .execute(&body.chat, video)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
     mark_read_after_reply(&state, &body.chat).await;

@@ -54,7 +54,8 @@ impl SentLog {
             id: id.to_string(),
             chat: chat.to_string(),
             ts,
-            image: kind == SentKind::Image,
+            // Foto e vídeo: não dá para editar o texto, só apagar.
+            image: matches!(kind, SentKind::Image | SentKind::Video),
         });
         if let Err(e) = self.save(&records) {
             tracing::warn!("não foi possível gravar {}: {e}", self.path.display());

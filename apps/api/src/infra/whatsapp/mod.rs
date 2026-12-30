@@ -24,7 +24,9 @@ use crate::application::ports::{ChannelPort, WhatsAppSessionPort};
 use crate::domain::channel::{ChannelKind, ChannelState, ChannelStatus, Feature};
 use crate::domain::chat::phone_digits;
 use crate::domain::contact::Contact;
-use crate::domain::message::{Content, IncomingMessage, OutgoingImage, SentKind, SentMessage};
+use crate::domain::message::{
+    Content, IncomingMessage, OutgoingImage, OutgoingVideo, SentKind, SentMessage,
+};
 use crate::domain::session::{SessionSnapshot, SessionState};
 use crate::infra::contacts::ContactBook;
 use crate::infra::knowledge::{KnowledgeEntry, KnowledgeStore, Source};
@@ -720,6 +722,31 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         let mut message = wa::Message::default();
         message.image_message = picture.into();
         self.send_and_record(&client, &to, message, SentKind::Image)
+            .await
+    }
+
+    async fn send_video(&self, chat: &str, video: OutgoingVideo) -> Result<String, AppError> {
+        let client = self.connected_client()?;
+        let to = recipient(chat)?;
+        let upload = client
+            .upload(video.bytes, MediaType::Video, UploadOptions::new())
+            .await
+            .map_err(|e| AppError::Whatsapp(format!("enviar o vídeo ao WhatsApp: {e}")))?;
+
+        let mut clip = wa::message::VideoMessage::default();
+        clip.url = Some(upload.url);
+        clip.direct_path = Some(upload.direct_path);
+        clip.media_key = Some(upload.media_key.to_vec());
+        clip.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+        clip.file_sha256 = Some(upload.file_sha256.to_vec());
+        clip.file_length = Some(upload.file_length);
+        clip.media_key_timestamp = Some(upload.media_key_timestamp);
+        clip.mimetype = Some(video.mime.to_string());
+        clip.caption = video.caption;
+        clip.seconds = video.seconds;
+        let mut message = wa::Message::default();
+        message.video_message = clip.into();
+        self.send_and_record(&client, &to, message, SentKind::Video)
             .await
     }
 

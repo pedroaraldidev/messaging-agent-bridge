@@ -8,3 +8,4 @@ pub mod receive_messages;
 pub mod send_image;
 pub mod send_pacer;
 pub mod send_text;
+pub mod send_video;

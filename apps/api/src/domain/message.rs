@@ -29,6 +29,39 @@ impl IncomingMessage {
     }
 }
 
+/// Vídeo a enviar, já lido e validado (MP4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingVideo {
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+    pub caption: Option<String>,
+    /// Duração em segundos, lida do próprio MP4 quando dá.
+    pub seconds: Option<u32>,
+}
+
+/// `video/mp4` quando os bytes são de um MP4 (caixa `ftyp` no começo).
+pub fn video_mime(bytes: &[u8]) -> Option<&'static str> {
+    (bytes.len() >= 12 && &bytes[4..8] == b"ftyp").then_some("video/mp4")
+}
+
+/// Duração de um MP4, pela caixa `mvhd` (escala de tempo e duração).
+pub fn mp4_seconds(bytes: &[u8]) -> Option<u32> {
+    let at = bytes.windows(4).position(|w| w == b"mvhd")?;
+    let body = bytes.get(at + 4..)?;
+    let be32 = |i: usize| -> Option<u64> {
+        Some(u32::from_be_bytes(body.get(i..i + 4)?.try_into().ok()?) as u64)
+    };
+    let (scale, duration) = match *body.first()? {
+        0 => (be32(12)?, be32(16)?),
+        1 => (
+            be32(20)?,
+            u64::from_be_bytes(body.get(24..32)?.try_into().ok()?),
+        ),
+        _ => return None,
+    };
+    (scale > 0).then(|| ((duration + scale / 2) / scale) as u32)
+}
+
 /// Imagem a enviar, já lida e validada.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutgoingImage {
@@ -83,6 +116,7 @@ pub struct SentMessage {
 pub enum SentKind {
     Text,
     Image,
+    Video,
     /// Vinda da base de conhecimento, que só guarda o texto ou a legenda.
     Unknown,
 }

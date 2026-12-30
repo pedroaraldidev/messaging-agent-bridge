@@ -187,7 +187,7 @@ fn check(
     if !found.from_me {
         return Err(MessageActionError::NotOwn);
     }
-    if text_only && found.kind == SentKind::Image {
+    if text_only && matches!(found.kind, SentKind::Image | SentKind::Video) {
         return Err(MessageActionError::NotText);
     }
     let age_secs = now - found.timestamp;
