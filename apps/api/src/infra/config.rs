@@ -46,6 +46,9 @@ pub struct Config {
     /// Marca como lidas as mensagens recebidas de uma conversa quando o bot responde nela
     /// (`MARK_READ_ON_REPLY`, ligado por padrão; `0` ou `false` desliga).
     pub mark_read_on_reply: bool,
+    /// Registro do atendimento para o painel (`CONVERSATION_LOG`, ligado por padrão; `0` ou
+    /// `false` desliga): o texto das conversas com os bots, por 30 dias.
+    pub conversation_log: bool,
     /// Rotas de webhook (`WEBHOOK_ROUTES`): cada bot com os seus números.
     pub webhook_routes: Vec<RouteConfig>,
     /// Arquivo com o token do Instagram (`INSTAGRAM_TOKEN_FILE`). Presente: o canal do Instagram
@@ -62,6 +65,8 @@ pub struct RouteConfig {
     pub url: String,
     pub numbers: Vec<String>,
     pub anyone: bool,
+    /// Grupos (`…@g.us`) atendidos por este bot.
+    pub groups: Vec<String>,
 }
 
 impl Config {
@@ -106,6 +111,8 @@ impl Config {
         config.knowledge_dir = non_empty_var("KNOWLEDGE_DIR").map(PathBuf::from);
         config.mark_read_on_reply =
             non_empty_var("MARK_READ_ON_REPLY").is_none_or(|value| !is_off(&value));
+        config.conversation_log =
+            non_empty_var("CONVERSATION_LOG").is_none_or(|value| !is_off(&value));
         config.instagram_token_file = non_empty_var("INSTAGRAM_TOKEN_FILE").map(PathBuf::from);
         if let Ok(list) = std::env::var("INSTAGRAM_MEDIA_TUNNELS") {
             config.instagram_media_tunnels = Tunnel::parse_list(&list)
@@ -140,6 +147,7 @@ impl Config {
             webhook_routes: Vec::new(),
             knowledge_dir: None,
             mark_read_on_reply: true,
+            conversation_log: true,
             instagram_token_file: None,
             instagram_media_tunnels: vec![Tunnel::Cloudflared, Tunnel::Pinggy],
         })
@@ -183,10 +191,16 @@ pub fn parse_routes(json: &str) -> Result<Vec<RouteConfig>, AppError> {
                 ));
             }
             let anyone = input.numbers.iter().any(|n| n.trim() == "*");
+            let groups = input
+                .numbers
+                .iter()
+                .map(|n| n.trim().to_string())
+                .filter(|n| n.ends_with("@g.us"))
+                .collect();
             let numbers = input
                 .numbers
                 .iter()
-                .filter(|n| n.trim() != "*")
+                .filter(|n| n.trim() != "*" && !n.trim().ends_with("@g.us"))
                 .map(|n| phone_digits(n))
                 .filter(|digits| !digits.is_empty())
                 .collect();
@@ -194,6 +208,7 @@ pub fn parse_routes(json: &str) -> Result<Vec<RouteConfig>, AppError> {
                 url: input.url,
                 numbers,
                 anyone,
+                groups,
             })
         })
         .collect()
@@ -296,7 +311,7 @@ mod tests {
     fn routes_map_each_bot_to_its_numbers_and_star_to_anyone() {
         let routes = parse_routes(
             r#"[
-                {"url": "https://bot-a.example/hook", "numbers": ["+55 11 99900-0002"]},
+                {"url": "https://bot-a.example/hook", "numbers": ["+55 11 99900-0002", " 120363@g.us "]},
                 {"url": "http://127.0.0.1:7780/hook", "numbers": ["*"]}
             ]"#,
         )
@@ -305,6 +320,7 @@ mod tests {
         assert_eq!(routes.len(), 2);
         assert_eq!(routes[0].numbers, vec!["5511999000002".to_string()]);
         assert!(!routes[0].anyone);
+        assert_eq!(routes[0].groups, vec!["120363@g.us".to_string()]);
         assert!(routes[1].numbers.is_empty());
         assert!(routes[1].anyone);
     }

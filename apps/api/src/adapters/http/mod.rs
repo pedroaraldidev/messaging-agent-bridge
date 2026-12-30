@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::application::error::AppError;
-use crate::application::ports::{ChannelPort, WhatsAppSessionPort};
+use crate::application::ports::{AttendancePort, ChannelPort, WhatsAppSessionPort};
 use crate::application::use_cases::connect_session::ConnectSessionUseCase;
 use crate::application::use_cases::edit_message::{
     ActionDone, MessageActionError, MessageActionsUseCase,
@@ -37,13 +37,16 @@ use crate::domain::message::{Content, IncomingMessage, Media, MediaKind, Outgoin
 use crate::domain::session::SessionState;
 use crate::infra::activity::ActivityEvent;
 use crate::infra::config::Config;
+use crate::infra::conversations::{Author, ConversationLog};
 use crate::infra::instagram::GraphInstagram;
+use crate::infra::instagram::accounts as instagram_accounts;
 use crate::infra::instagram::media_host::TunnelMediaHost;
 use crate::infra::instagram::store::JsonPostStore;
 use crate::infra::webhook::HttpWebhook;
 use crate::infra::whatsapp::{WhatsAppRustSession, unix_now};
 
 mod approval;
+mod conversations;
 mod instagram;
 mod qr;
 
@@ -72,7 +75,11 @@ struct AppState {
     /// Canais ligados, na ordem em que aparecem em `GET /channels`.
     channels: Arc<Vec<Arc<dyn ChannelPort>>>,
     /// Canal do Instagram; `None` quando desligado.
-    instagram: Option<Arc<InstagramPosts>>,
+    instagram: Option<Arc<instagram::InstagramHub>>,
+    /// Registro do atendimento (painel); `None` com `CONVERSATION_LOG` desligado.
+    conversations: Option<Arc<ConversationLog>>,
+    /// Repasse ao webhook, para o painel reenviar uma mensagem; `None` sem rotas.
+    forward: Option<Arc<ForwardToWebhookUseCase<HttpWebhook>>>,
     token: Arc<str>,
 }
 
@@ -89,6 +96,21 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
             session = session.with_knowledge(dir.clone());
         }
         None => tracing::info!("base de conhecimento desligada"),
+    }
+    let conversations = if config.conversation_log {
+        tracing::info!("registro de atendimentos ligado (30 dias, só nesta máquina)");
+        Some(Arc::new(ConversationLog::open(
+            config
+                .whatsapp_session_db
+                .with_file_name("conversations.jsonl"),
+            unix_now,
+        )))
+    } else {
+        tracing::info!("registro de atendimentos desligado");
+        None
+    };
+    if let Some(log) = &conversations {
+        session = session.with_conversations(Arc::clone(log));
     }
     let session = Arc::new(session);
     let connect = ConnectSessionUseCase::new(Arc::clone(&session));
@@ -124,9 +146,35 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         tracker,
     ));
 
+    // Contas do Instagram (e a aprovação geral) antes das rotas: os grupos de cada conta vão ao
+    // bot dela.
+    let instagram_setup = config.instagram_token_file.as_ref().map(|token_file| {
+        let global =
+            approval::ApprovalConfig::load(&token_file.with_file_name("instagram-approval.json"));
+        let mut accounts = instagram_accounts::load(token_file);
+        // Sem grupo próprio, a principal fica com o grupo geral de aprovação (como era antes).
+        if accounts[0].groups.is_empty()
+            && let Some(chat) = global.as_ref().and_then(|g| g.chat.clone())
+        {
+            accounts[0].groups.push(chat);
+        }
+        (token_file.clone(), accounts, global)
+    });
+    let bot_groups = |url: &str| -> Vec<String> {
+        instagram_setup
+            .iter()
+            .flat_map(|(_, accounts, _)| accounts.iter())
+            .filter(|a| a.bot_url.as_deref() == Some(url))
+            .flat_map(|a| a.groups.iter().cloned())
+            .collect()
+    };
+
     let mut routes = Vec::new();
+    let mut route_urls: Vec<String> = Vec::new();
     for route in &config.webhook_routes {
-        if route.numbers.is_empty() && !route.anyone {
+        let mut groups = route.groups.clone();
+        groups.extend(bot_groups(&route.url));
+        if route.numbers.is_empty() && !route.anyone && groups.is_empty() {
             tracing::warn!("uma rota de webhook não tem números: ela não recebe nenhuma mensagem");
         }
         let audience = if route.anyone {
@@ -134,12 +182,14 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         } else {
             Audience::Numbers(route.numbers.clone())
         };
+        route_urls.push(route.url.clone());
         routes.push(Route {
             webhook: Arc::new(HttpWebhook::new(
                 route.url.clone(),
                 config.webhook_token.clone(),
             )),
             audience,
+            groups,
         });
     }
     // WEBHOOK_URL é a rota única antiga: continua valendo, depois das rotas.
@@ -155,69 +205,123 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
             }
             Audience::Numbers(config.allowed_numbers.clone())
         };
+        let groups = bot_groups(&url);
+        route_urls.push(url.clone());
         routes.push(Route {
             webhook: Arc::new(HttpWebhook::new(url, config.webhook_token.clone())),
             audience,
+            groups,
         });
     }
-    if !routes.is_empty() {
-        tracing::info!("{} rota(s) de webhook ativa(s)", routes.len());
-        let forward = ForwardToWebhookUseCase::new(routes);
-        tokio::spawn(forward.run(to_webhook));
+    // Bot de conta do Instagram que não está nas rotas: ganha uma rota só para os grupos.
+    if let Some((_, accounts, _)) = &instagram_setup {
+        for account in accounts {
+            if let Some(url) = &account.bot_url
+                && !route_urls.contains(url)
+            {
+                route_urls.push(url.clone());
+                routes.push(Route {
+                    webhook: Arc::new(HttpWebhook::new(url.clone(), config.webhook_token.clone())),
+                    audience: Audience::Numbers(Vec::new()),
+                    groups: bot_groups(url),
+                });
+            }
+        }
     }
+    let forward = if routes.is_empty() {
+        None
+    } else {
+        tracing::info!("{} rota(s) de webhook ativa(s)", routes.len());
+        let mut forward = ForwardToWebhookUseCase::new(routes);
+        if let Some(log) = &conversations {
+            forward = forward.with_attendance(Arc::clone(log) as Arc<dyn AttendancePort>);
+        }
+        let forward = Arc::new(forward);
+        tokio::spawn(Arc::clone(&forward).run(to_webhook));
+        Some(forward)
+    };
 
     let mut channels: Vec<Arc<dyn ChannelPort>> =
         vec![Arc::clone(&session) as Arc<dyn ChannelPort>];
-    let instagram = match &config.instagram_token_file {
-        Some(token_file) => {
-            let graph = Arc::new(GraphInstagram::new(token_file.clone()));
-            let store = JsonPostStore::new(token_file.with_file_name("instagram-posts.json"));
-            let mut posts =
-                InstagramPostsUseCase::new(Arc::clone(&graph), store, Duration::from_secs(5));
+    let instagram = match instagram_setup {
+        Some((token_file, accounts, global)) => {
             let tunnels = &config.instagram_media_tunnels;
-            if tunnels.is_empty() {
+            let host = if tunnels.is_empty() {
                 tracing::info!("fotos locais desligadas: só URLs https:// no Instagram");
+                None
             } else {
                 let data_dir = token_file.parent().unwrap_or(Path::new("."));
                 let host = TunnelMediaHost::start(data_dir, tunnels.clone()).await?;
                 let names: Vec<&str> = tunnels.iter().map(|t| t.name()).collect();
                 tracing::info!(tunnels = %names.join(","), "fotos locais entregues por link público temporário");
-                posts = posts.with_media_host(host);
-            }
-            let approval_file = token_file.with_file_name("instagram-approval.json");
-            let approval = approval::ApprovalConfig::load(&approval_file);
-            match &approval {
-                Some(config) => {
+                Some(host)
+            };
+            let lead = global
+                .as_ref()
+                .map_or(approval::DEFAULT_LEAD_SECS, |g| g.lead_secs);
+            let single = accounts.len() == 1;
+            let mut list = Vec::new();
+            for account in accounts {
+                if let Some(dir) = account.token_file.parent()
+                    && let Err(e) = std::fs::create_dir_all(dir)
+                {
+                    tracing::warn!("pasta da conta {} do Instagram: {e}", account.id);
+                }
+                let graph = Arc::new(GraphInstagram::new(account.token_file.clone()));
+                let store = JsonPostStore::new(account.posts_file());
+                let mut posts =
+                    InstagramPostsUseCase::new(Arc::clone(&graph), store, Duration::from_secs(5));
+                if let Some(host) = &host {
+                    posts = posts.with_media_host(Arc::clone(host) as _);
+                }
+                let targets = approval::targets_for(&account, global.as_ref());
+                if targets.is_empty() {
+                    tracing::info!(account = %account.id, "aprovação de posts desligada");
+                } else {
                     tracing::info!(
-                        approvers = config.approvers.len(),
-                        lead_minutes = config.lead_secs / 60,
+                        account = %account.id,
+                        conversations = targets.len(),
+                        lead_minutes = lead / 60,
                         "aprovação de posts ligada: sem permissão, não publica"
                     );
                     posts = posts.with_approval(
                         Arc::new(approval::WhatsAppApproval::new(
                             Arc::clone(&session),
-                            config.clone(),
+                            &account,
+                            !single,
+                            targets,
                         )),
-                        config.lead_secs,
+                        lead,
                     );
                 }
-                None => tracing::info!("aprovação de posts desligada"),
+                // Grupos de projeto: fotos e vídeos com "story"/"post"/"reel" viram post, e o que
+                // o dono escreve lá vai ao bot.
+                for group in &account.groups {
+                    session.watch_media_in(group);
+                }
+                let posts = Arc::new(posts);
+                tracing::info!(
+                    account = %account.id,
+                    token = posts.configured(),
+                    "conta do Instagram ligada (publicar e agendar)"
+                );
+                tokio::spawn(Arc::clone(&posts).run(unix_now));
+                if list.is_empty() {
+                    channels.push(Arc::clone(&graph) as Arc<dyn ChannelPort>);
+                }
+                list.push(Arc::new(instagram::IgAccount {
+                    config: account,
+                    posts,
+                    graph,
+                }));
             }
-            let posts = Arc::new(posts);
-            if let Some(config) = approval {
-                tokio::spawn(approval::listen(
-                    Arc::clone(&session),
-                    Arc::clone(&posts),
-                    config,
-                ));
-            }
-            tracing::info!(
-                token = posts.configured(),
-                "canal Instagram ligado (publicar e agendar)"
-            );
-            tokio::spawn(Arc::clone(&posts).run(unix_now));
-            channels.push(graph);
-            Some(posts)
+            let hub = Arc::new(instagram::InstagramHub { accounts: list });
+            tokio::spawn(approval::listen(
+                Arc::clone(&session),
+                Arc::clone(&hub),
+                global,
+            ));
+            Some(hub)
         }
         None => {
             tracing::info!("canal Instagram desligado");
@@ -238,6 +342,8 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         mark_read_on_reply: config.mark_read_on_reply,
         channels: Arc::new(channels),
         instagram,
+        conversations,
+        forward,
         token: Arc::from(token),
     };
     let listener = tokio::net::TcpListener::bind(config.http_bind)
@@ -299,6 +405,7 @@ fn router(state: AppState) -> Router {
         .route("/activity", get(activity))
         .route("/pairing", get(pairing))
         .route("/channels", get(channels))
+        .merge(conversations::routes())
         .merge(instagram::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
 
@@ -453,8 +560,9 @@ async fn send_image_message(
     if body.chat.trim().is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "chat vazio"));
     }
+    conversations::ensure_bot_may_send(&state, &body.chat, Author::Bot)?;
     // Valida antes de entrar na fila, para um erro de arquivo não custar a pausa.
-    let image = load_image(Path::new(&body.path), body.caption)
+    let image = load_image(Path::new(&body.path), body.caption.clone())
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     if !state.status.execute().await?.state.can_send() {
@@ -466,6 +574,14 @@ async fn send_image_message(
         .execute(&body.chat, image)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    conversations::record_sent(
+        &state,
+        &body.chat,
+        &id,
+        Author::Bot,
+        body.caption.as_deref(),
+        Some(("image", Path::new(&body.path))),
+    );
     mark_read_after_reply(&state, &body.chat).await;
     Ok(Json(SentBody { status: "sent", id }))
 }
@@ -493,6 +609,7 @@ async fn send_buttons_message(
     if body.chat.trim().is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "chat vazio"));
     }
+    conversations::ensure_bot_may_send(&state, &body.chat, Author::Bot)?;
     let buttons: Vec<(Option<String>, String)> =
         body.buttons.into_iter().map(|b| (b.id, b.text)).collect();
     let message = OutgoingButtons::new(&body.text, body.footer.as_deref(), &buttons)
@@ -506,6 +623,9 @@ async fn send_buttons_message(
         .send_buttons(&body.chat, message)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let labels: Vec<&str> = buttons.iter().map(|(_, text)| text.as_str()).collect();
+    let shown = format!("{}\n[ {} ]", body.text, labels.join(" | "));
+    conversations::record_sent(&state, &body.chat, &id, Author::Bot, Some(&shown), None);
     mark_read_after_reply(&state, &body.chat).await;
     Ok(Json(SentBody { status: "sent", id }))
 }
@@ -518,8 +638,9 @@ async fn send_video_message(
     if body.chat.trim().is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "chat vazio"));
     }
+    conversations::ensure_bot_may_send(&state, &body.chat, Author::Bot)?;
     // Valida antes de entrar na fila, para um erro de arquivo não custar a pausa.
-    let video = load_video(Path::new(&body.path), body.caption)
+    let video = load_video(Path::new(&body.path), body.caption.clone())
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     if !state.status.execute().await?.state.can_send() {
@@ -531,6 +652,14 @@ async fn send_video_message(
         .execute(&body.chat, video)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    conversations::record_sent(
+        &state,
+        &body.chat,
+        &id,
+        Author::Bot,
+        body.caption.as_deref(),
+        Some(("video", Path::new(&body.path))),
+    );
     mark_read_after_reply(&state, &body.chat).await;
     Ok(Json(SentBody { status: "sent", id }))
 }
@@ -618,6 +747,9 @@ async fn messages(
 struct SendBody {
     chat: String,
     text: String,
+    /// `panel`: resposta de uma pessoa pelo painel (passa mesmo com a conversa pausada).
+    /// Ausente: o bot.
+    origin: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -634,6 +766,8 @@ async fn send_message(
     if body.text.trim().is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "mensagem vazia"));
     }
+    let author = conversations::author_of(body.origin.as_deref());
+    conversations::ensure_bot_may_send(&state, &body.chat, author)?;
     if !state.status.execute().await?.state.can_send() {
         return Err(ApiError::new(StatusCode::CONFLICT, "sessão não conectada"));
     }
@@ -644,6 +778,7 @@ async fn send_message(
         .execute(&body.chat, &body.text)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    conversations::record_sent(&state, &body.chat, &id, author, Some(&body.text), None);
     mark_read_after_reply(&state, &body.chat).await;
     Ok(Json(SentBody { status: "sent", id }))
 }

@@ -112,6 +112,30 @@ pub enum Approval {
     },
 }
 
+/// Post em alta numa hashtag (pesquisa do nicho), com o engajamento que a Meta mostra.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrendPost {
+    pub hashtag: String,
+    pub id: String,
+    pub caption: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permalink: Option<String>,
+    pub likes: u64,
+    pub comments: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+}
+
+impl TrendPost {
+    /// Engajamento para ordenar: comentário vale mais que curtida.
+    pub fn score(&self) -> u64 {
+        self.likes + 3 * self.comments
+    }
+}
+
 /// Conta profissional ligada ao token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

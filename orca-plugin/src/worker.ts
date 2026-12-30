@@ -19,12 +19,23 @@ import {
   type Settings,
 } from './config.ts'
 import {
+  accountFromPanel,
+  accountId,
+  accountsFileContent,
+  accountRoute,
+  accountsFileFor,
+  accountTokenFileFor,
   instagramTokenFileFor,
   instagramUserId,
+  MAIN_ACCOUNT,
+  parseAccounts,
   parseTokenFile,
   postId,
+  removeAccount,
   tokenFileContent,
+  upsertAccount,
 } from './instagram.ts'
+import { chatOf, messagesRoute, redeliverOf, replyOf } from './attendance.ts'
 import { statusLook } from './status.ts'
 import { Supervisor, type Child } from './supervisor.ts'
 
@@ -89,14 +100,30 @@ export default function activate(orca: OrcaWorkerApi): void {
   }) as never)
   orca.panels.handle('bridge.deleteKnowledge', (async () => deleteKnowledge()) as never)
   orca.panels.handle('instagram.saveToken', (async (input: unknown) => saveInstagramToken(input)) as never)
-  orca.panels.handle('instagram.posts', (async () => bridgeRequest('GET', '/instagram/posts')) as never)
-  orca.panels.handle('instagram.account', (async () => bridgeRequest('GET', '/instagram/account')) as never)
+  orca.panels.handle('instagram.accounts', (async () => accountsView()) as never)
+  orca.panels.handle('instagram.saveAccount', (async (input: unknown) => saveAccount(input)) as never)
+  orca.panels.handle('instagram.deleteAccount', (async (input: unknown) => deleteAccount(input)) as never)
+  orca.panels.handle('whatsapp.groups', (async () => bridgeRequest('GET', '/groups')) as never)
+  orca.panels.handle('instagram.posts', (async (input: unknown) => bridgeRequest('GET', `${accountRoute(input)}/posts`)) as never)
+  orca.panels.handle('instagram.account', (async (input: unknown) => bridgeRequest('GET', `${accountRoute(input)}/account`)) as never)
   orca.panels.handle('bridge.activity', (async (input: unknown) =>
     bridgeRequest('GET', `/activity?since=${Math.floor(deps.now() / 1000) - activityDays(input) * 86_400}`)) as never)
   orca.panels.handle('instagram.cancel', (async (input: unknown) =>
-    bridgeRequest('DELETE', `/instagram/posts/${postId(input)}`)) as never)
+    bridgeRequest('DELETE', `${accountRoute(input)}/posts/${postId(input)}`)) as never)
   orca.panels.handle('instagram.publishNow', (async (input: unknown) =>
-    bridgeRequest('POST', `/instagram/posts/${postId(input)}/publish`)) as never)
+    bridgeRequest('POST', `${accountRoute(input)}/posts/${postId(input)}/publish`)) as never)
+  // Atendimentos: conversas com os bots, a conversa inteira e as ações do painel.
+  orca.panels.handle('chat.list', (async () => bridgeRequest('GET', '/conversations')) as never)
+  orca.panels.handle('chat.messages', (async (input: unknown) => bridgeRequest('GET', messagesRoute(input))) as never)
+  orca.panels.handle('chat.pause', (async (input: unknown) =>
+    bridgeRequest('POST', '/conversations/pause', { chat: chatOf(input) })) as never)
+  orca.panels.handle('chat.resume', (async (input: unknown) =>
+    bridgeRequest('POST', '/conversations/resume', { chat: chatOf(input) })) as never)
+  orca.panels.handle('chat.redeliver', (async (input: unknown) =>
+    bridgeRequest('POST', '/conversations/redeliver', redeliverOf(input))) as never)
+  orca.panels.handle('chat.send', (async (input: unknown) => bridgeRequest('POST', '/messages', replyOf(input))) as never)
+  orca.panels.handle('chat.read', (async (input: unknown) =>
+    bridgeRequest('POST', '/messages/read', { chat: chatOf(input) })) as never)
   orca.panels.handle('bridge.stop', (async () => {
     current().supervisor.stop()
     return statusView()
@@ -184,6 +211,7 @@ async function saveSettings(input: unknown): Promise<unknown> {
     sendJitterSecs: seconds(body.sendJitterSecs, 'sendJitterSecs', existing.sendJitterSecs),
     knowledgeBase: typeof body.knowledgeBase === 'boolean' ? body.knowledgeBase : existing.knowledgeBase,
     markReadOnReply: typeof body.markReadOnReply === 'boolean' ? body.markReadOnReply : existing.markReadOnReply,
+    conversationLog: typeof body.conversationLog === 'boolean' ? body.conversationLog : existing.conversationLog,
     channels:
       typeof body.instagram === 'boolean'
         ? { ...existing.channels, instagram: { enabled: body.instagram } }
@@ -234,6 +262,7 @@ async function statusView(): Promise<unknown> {
       sendJitterSecs: settings.sendJitterSecs,
       knowledgeBase: settings.knowledgeBase,
       markReadOnReply: settings.markReadOnReply,
+      conversationLog: settings.conversationLog,
       instagram: settings.channels.instagram.enabled,
     },
     hasInstagramToken: await exists(instagramTokenFileFor(current().dataDir)),
@@ -276,17 +305,106 @@ async function saveInstagramToken(input: unknown): Promise<unknown> {
   return statusView()
 }
 
+/**
+ * Contas do Instagram para o painel: as de `instagram-accounts.json`, se cada uma tem token, o
+ * usuário (quando o bridge responde), os grupos com nome e os bots das rotas. Nunca devolve tokens
+ * nem URLs de bot.
+ */
+async function accountsView(): Promise<unknown> {
+  const { dataDir } = current()
+  const settings = normalizeSettings(await readSettings(settingsFile()))
+  const accounts = parseAccounts(await readFile(accountsFileFor(dataDir), 'utf8').catch(() => ''))
+  const remote = (await bridgeRequest('GET', '/instagram/accounts').catch(() => [])) as { id?: string; username?: string }[]
+  const groups = (await bridgeRequest('GET', '/groups').catch(() => [])) as { jid?: string; name?: string }[]
+  const groupName = (jid: string) => groups.find((g) => g.jid === jid)?.name ?? null
+  return {
+    accounts: await Promise.all(
+      accounts.map(async (account) => {
+        const token = parseTokenFile(await readFile(accountTokenFileFor(dataDir, account.id), 'utf8').catch(() => ''))
+        return {
+          id: account.id,
+          name: account.name,
+          niche: account.niche,
+          hashtags: account.hashtags,
+          groups: account.groups.map((jid) => ({ jid, name: groupName(jid) })),
+          bot: account.botUrl === null ? null : settings.routes.findIndex((r) => r.webhookUrl === account.botUrl),
+          main: account.id === MAIN_ACCOUNT,
+          hasToken: token !== null,
+          userId: token?.userId ?? null,
+          username: (Array.isArray(remote) ? remote : []).find((r) => r.id === account.id)?.username ?? null,
+        }
+      }),
+    ),
+    bots: settings.routes.map((route, index) => ({ index, numbers: route.numbers })),
+  }
+}
+
+/**
+ * Salva uma conta (nova ou existente) e, se vier, o token dela. Reinicia o bridge para valerem os
+ * grupos e o bot.
+ */
+async function saveAccount(input: unknown): Promise<unknown> {
+  const { dataDir } = current()
+  const settings = normalizeSettings(await readSettings(settingsFile()))
+  const account = accountFromPanel(input, settings.routes)
+  const file = accountsFileFor(dataDir)
+  const list = upsertAccount(parseAccounts(await readFile(file, 'utf8').catch(() => '')), account)
+  const body = objectOf(input)
+  const token = stringOf(body.token)
+  const userId = instagramUserId(input)
+  if (token !== null || userId !== null) {
+    await writeAccountToken(accountTokenFileFor(dataDir, account.id), token, userId)
+  }
+  await writePrivate(file, accountsFileContent(list))
+  current().orca.log(`conta do Instagram salva: ${account.id}`)
+  await startBridge()
+  return accountsView()
+}
+
+/** Tira uma conta (não a principal) e apaga o token dela. Os posts dela ficam no disco. */
+async function deleteAccount(input: unknown): Promise<unknown> {
+  const { dataDir } = current()
+  const id = accountId(input)
+  const file = accountsFileFor(dataDir)
+  const list = removeAccount(parseAccounts(await readFile(file, 'utf8').catch(() => '')), id)
+  await writePrivate(file, accountsFileContent(list))
+  await rm(accountTokenFileFor(dataDir, id), { force: true })
+  current().orca.log(`conta do Instagram removida: ${id}`)
+  await startBridge()
+  return accountsView()
+}
+
+/** Grava o token de uma conta. Campo vazio mantém o que já está salvo. */
+async function writeAccountToken(file: string, newToken: string | null, userId: string | null): Promise<void> {
+  const saved = parseTokenFile(await readFile(file, 'utf8').catch(() => ''))
+  const token = newToken ?? saved?.token ?? null
+  if (token === null) throw new Error('salve o token antes do ID da conta')
+  if (/\s/.test(token)) throw new Error('o token não pode ter espaços: cole só o token')
+  await writePrivate(file, tokenFileContent(token, Math.floor(deps.now() / 1000), userId ?? saved?.userId ?? null))
+}
+
+/** Arquivo que só o usuário lê (tokens e URLs de bot). */
+async function writePrivate(file: string, content: string): Promise<void> {
+  await mkdir(path.dirname(file), { recursive: true })
+  await writeFile(file, content, { mode: 0o600 })
+  await chmod(file, 0o600)
+  if (deps.platform === 'win32') await deps.restrictToUser(file)
+}
+
 /** Chama a API local do bridge pelo painel. Erro da API vira um `Error` com a mensagem dela. */
-async function bridgeRequest(method: string, route: string): Promise<unknown> {
+async function bridgeRequest(method: string, route: string, body?: unknown): Promise<unknown> {
   const { orca } = current()
   const settings = normalizeSettings(await readSettings(settingsFile()))
   const apiToken = await orca.secrets.get(API_TOKEN_KEY)
   if (apiToken === null) throw new Error('o bridge ainda não iniciou')
+  const headers: Record<string, string> = { Authorization: `Bearer ${apiToken}` }
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
   let response: Response
   try {
     response = await deps.fetch(`http://${settings.bind}${route}`, {
       method,
-      headers: { Authorization: `Bearer ${apiToken}` },
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(API_TIMEOUT_MS),
     })
   } catch {

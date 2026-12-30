@@ -12,9 +12,11 @@
 //! em 60 dias; o bridge o renova sozinho a cada 7 dias e grava o novo no mesmo arquivo. O token
 //! nunca vai para o log nem para as mensagens de erro.
 
+pub mod accounts;
 pub mod media_host;
 pub mod store;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -27,7 +29,9 @@ use serde_json::{Value, json};
 use crate::application::error::AppError;
 use crate::application::ports::{ChannelPort, InstagramPort};
 use crate::domain::channel::{ChannelKind, ChannelState, ChannelStatus, Feature};
-use crate::domain::instagram::{ContainerRequest, ContainerState, InstagramAccount, Source};
+use crate::domain::instagram::{
+    ContainerRequest, ContainerState, InstagramAccount, Source, TrendPost,
+};
 use crate::infra::whatsapp::unix_now;
 
 const GRAPH_BASE: &str = "https://graph.instagram.com";
@@ -75,6 +79,8 @@ pub struct GraphInstagram {
     user_id: Mutex<Option<(String, String)>>,
     account_cache: Mutex<Option<(i64, InstagramAccount)>>,
     last_refresh_try: Mutex<i64>,
+    /// Id de cada hashtag já pesquisada (a busca conta no limite semanal da Meta).
+    hashtag_ids: Mutex<HashMap<String, String>>,
 }
 
 impl GraphInstagram {
@@ -108,6 +114,7 @@ impl GraphInstagram {
             user_id: Mutex::new(None),
             account_cache: Mutex::new(None),
             last_refresh_try: Mutex::new(i64::MIN / 2),
+            hashtag_ids: Mutex::new(HashMap::new()),
         }
     }
 
@@ -298,6 +305,75 @@ impl GraphInstagram {
         Ok(())
     }
 
+    /// Posts em alta de uma hashtag (`top_media`), até `limit`. Só com token do Facebook
+    /// (`EAA…`), e o app precisa do recurso "Instagram Public Content Access". A Meta permite
+    /// 30 hashtags diferentes por conta a cada 7 dias; o id de cada uma fica guardado.
+    pub async fn hashtag_top(&self, tag: &str, limit: usize) -> Result<Vec<TrendPost>, AppError> {
+        if !is_facebook(&self.token()?) {
+            return Err(AppError::Instagram(
+                "pesquisa de hashtags só funciona com token do Facebook (EAA…)".into(),
+            ));
+        }
+        let user = self.user_id().await?;
+        let cached = self.lock_hashtags().get(tag).cloned();
+        let hashtag_id = match cached {
+            Some(id) => id,
+            None => {
+                let found = self
+                    .call(
+                        false,
+                        &format!("ig_hashtag_search?user_id={user}&q={}", encode(tag)),
+                        None,
+                    )
+                    .await?;
+                let id = found["data"]
+                    .as_array()
+                    .and_then(|list| list.first())
+                    .and_then(|item| text_of(&item["id"]))
+                    .ok_or_else(|| AppError::Instagram(format!("hashtag #{tag} não encontrada")))?;
+                self.lock_hashtags().insert(tag.to_string(), id.clone());
+                id
+            }
+        };
+        let fields = "id,caption,media_type,permalink,like_count,comments_count,timestamp";
+        let page = self
+            .call(
+                false,
+                &format!(
+                    "{hashtag_id}/top_media?user_id={user}&fields={fields}&limit={}",
+                    limit.clamp(1, 50)
+                ),
+                None,
+            )
+            .await?;
+        Ok(page["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                Some(TrendPost {
+                    hashtag: tag.to_string(),
+                    id: text_of(&item["id"])?,
+                    caption: item["caption"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(500)
+                        .collect(),
+                    media_type: text_of(&item["media_type"]),
+                    permalink: text_of(&item["permalink"]),
+                    likes: item["like_count"].as_u64().unwrap_or(0),
+                    comments: item["comments_count"].as_u64().unwrap_or(0),
+                    timestamp: text_of(&item["timestamp"]),
+                })
+            })
+            .collect())
+    }
+
+    fn lock_hashtags(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.hashtag_ids.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn lock_user(&self) -> std::sync::MutexGuard<'_, Option<(String, String)>> {
         self.user_id.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -377,6 +453,20 @@ fn with_caption(mut body: Value, caption: &Option<String>) -> Value {
         body["caption"] = json!(caption);
     }
     body
+}
+
+/// Codifica um valor para a query da URL (tudo que não é letra ou número ASCII vira `%XX`).
+fn encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 /// Texto de um campo que pode vir como texto ou número.
@@ -727,6 +817,26 @@ mod tests {
                 }),
             )
             .route(
+                "/v24.0/ig_hashtag_search",
+                get(|State(seen): State<Seen>, Query(q): Query<HashMap<String, String>>| async move {
+                    seen.lock().unwrap().push(json!({"search": q.get("q"), "user": q.get("user_id")}));
+                    Json(if q.get("q").map(String::as_str) == Some("promoção") {
+                        json!({"data": [{"id": "H1"}]})
+                    } else {
+                        json!({"data": []})
+                    })
+                }),
+            )
+            .route(
+                "/v24.0/H1/top_media",
+                get(|| async {
+                    Json(json!({"data": [
+                        {"id": "A", "caption": "dica boa", "media_type": "IMAGE", "permalink": "https://ig/A", "like_count": 120, "comments_count": 4, "timestamp": "2026-12-29T10:00:00+0000"},
+                        {"id": "B", "media_type": "VIDEO"}
+                    ]}))
+                }),
+            )
+            .route(
                 "/refresh_access_token",
                 get(|Query(q): Query<HashMap<String, String>>| async move {
                     if q.get("access_token").map(String::as_str) == Some("T1") {
@@ -1067,5 +1177,40 @@ mod tests {
             graph_error(500, &Value::Null).to_string(),
             "falha no Instagram: erro sem descrição (HTTP 500)"
         );
+    }
+
+    #[tokio::test]
+    async fn hashtag_search_needs_a_facebook_token_and_caches_the_id() {
+        let (base, seen) = fake_graph().await;
+        let ig = GraphInstagram::with_base(
+            token_path("tags", Some(r#"{"token":"EAA2","userId":"1784"}"#)),
+            base.clone(),
+        );
+        let top = ig.hashtag_top("promoção", 10).await.unwrap();
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0].hashtag, "promoção");
+        assert_eq!(top[0].likes, 120);
+        assert_eq!(top[0].score(), 132);
+        assert_eq!(top[0].permalink.as_deref(), Some("https://ig/A"));
+        assert_eq!(top[1].caption, "");
+        ig.hashtag_top("promoção", 10).await.unwrap();
+        let searches = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v.get("search").is_some())
+            .count();
+        assert_eq!(searches, 1, "o id da hashtag fica guardado");
+        let missing = ig.hashtag_top("nada", 10).await.unwrap_err().to_string();
+        assert!(missing.contains("#nada"), "{missing}");
+
+        let instagram_login = GraphInstagram::with_base(token_path("tags-ig", Some("T1")), base);
+        let error = instagram_login
+            .hashtag_top("promoção", 10)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("token do Facebook"), "{error}");
+        assert_eq!(encode("promoção x"), "promo%C3%A7%C3%A3o%20x");
     }
 }
