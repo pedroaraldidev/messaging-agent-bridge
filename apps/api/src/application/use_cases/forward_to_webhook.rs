@@ -1,6 +1,8 @@
 //! Caso de uso: entregar cada mensagem recebida de um contato permitido ao webhook do bot.
 //! O formato segue o do relay do Orca (esquema 1): os campos de uma mensagem, mais `messages`.
 
+use std::collections::HashMap;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,6 +50,9 @@ pub struct ForwardToWebhookUseCase<W: WebhookPort> {
     /// Conexão de WhatsApp de onde as mensagens vêm (`id`, nome), para o bot saber por qual
     /// número responder.
     origin: Option<(String, String)>,
+    /// Nomes dos projetos do Orca liberados por grupo, só como informação no webhook
+    /// (`allowedProjects`). A fonte de verdade é `GET /groups/permissions`.
+    allowed_projects: HashMap<String, Vec<String>>,
 }
 
 impl<W: WebhookPort> ForwardToWebhookUseCase<W> {
@@ -57,7 +62,14 @@ impl<W: WebhookPort> ForwardToWebhookUseCase<W> {
             routes,
             attendance: None,
             origin: None,
+            allowed_projects: HashMap::new(),
         }
+    }
+
+    /// Projetos liberados por grupo (nomes), para o webhook das mensagens desses grupos.
+    pub fn with_allowed_projects(mut self, allowed: HashMap<String, Vec<String>>) -> Self {
+        self.allowed_projects = allowed;
+        self
     }
 
     /// Marca cada entrega com a conexão de origem: `connection` e `connectionName`.
@@ -107,6 +119,11 @@ impl<W: WebhookPort> ForwardToWebhookUseCase<W> {
             if let Some(mut payload) = payload {
                 if let Some((id, name)) = &self.origin {
                     with_origin(&mut payload, id, name);
+                }
+                if let Some(names) = self.allowed_projects.get(&message.chat)
+                    && !names.is_empty()
+                {
+                    payload["allowedProjects"] = serde_json::json!(names);
                 }
                 if let (Some(attendance), true) = (&self.attendance, fresh) {
                     attendance.incoming(message);
@@ -587,5 +604,47 @@ mod tests {
         assert_eq!(body["connection"], "loja");
         assert_eq!(body["connectionName"], "Loja");
         assert_eq!(body["messages"][1]["connection"], "loja");
+    }
+
+    #[tokio::test]
+    async fn group_webhook_lists_the_allowed_projects_only_as_information() {
+        let webhook = Arc::new(FlakyWebhook {
+            failures_left: Mutex::new(0),
+            bodies: Mutex::new(Vec::new()),
+        });
+        let (tx, rx) = broadcast::channel(8);
+        let chat = format!("{OWNER}@s.whatsapp.net");
+        let use_case = ForwardToWebhookUseCase::new(vec![Route {
+            webhook: Arc::clone(&webhook),
+            audience: allowed(),
+            groups: vec!["1@g.us".into(), "2@g.us".into()],
+        }])
+        .with_allowed_projects(HashMap::from([
+            (
+                "1@g.us".to_string(),
+                vec!["site".to_string(), "api".to_string()],
+            ),
+            ("2@g.us".to_string(), Vec::new()),
+        ]));
+        let task = tokio::spawn(Arc::new(use_case).run(rx));
+        tx.send(text("1@g.us", &chat, "corrige o bug")).unwrap();
+        tx.send(text("2@g.us", &chat, "oi")).unwrap();
+        tx.send(text(&chat, &chat, "oi")).unwrap();
+        drop(tx);
+        task.await.unwrap();
+
+        let bodies: Vec<Value> = webhook
+            .bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|b| serde_json::from_str(b).unwrap())
+            .collect();
+        assert_eq!(bodies[0]["allowedProjects"], json!(["site", "api"]));
+        assert!(
+            bodies[1].get("allowedProjects").is_none(),
+            "grupo sem projetos: corpo de sempre"
+        );
+        assert!(bodies[2].get("allowedProjects").is_none());
     }
 }

@@ -36,7 +36,7 @@ use crate::domain::contact::{Contact, Group};
 use crate::domain::message::{Content, IncomingMessage, Media, MediaKind, OutgoingButtons};
 use crate::domain::session::SessionState;
 use crate::infra::activity::ActivityEvent;
-use crate::infra::config::{Config, DEFAULT_CONNECTION};
+use crate::infra::config::{Config, DEFAULT_CONNECTION, GroupProjects, OrcaProject};
 use crate::infra::conversations::{Author, ConversationLog};
 use crate::infra::instagram::GraphInstagram;
 use crate::infra::instagram::accounts as instagram_accounts;
@@ -85,6 +85,8 @@ struct AppState {
     connection: Arc<connections::ConnectionInfo>,
     /// Nomes dos grupos do WhatsApp para os atendimentos, guardados por alguns minutos.
     group_names: Arc<conversations::GroupNames>,
+    /// Projetos do Orca liberados por grupo (`GROUP_PROJECTS`).
+    group_projects: Arc<GroupProjects>,
     token: Arc<str>,
 }
 
@@ -237,7 +239,18 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         None
     } else {
         tracing::info!("{} rota(s) de webhook ativa(s)", routes.len());
-        let mut forward = ForwardToWebhookUseCase::new(routes);
+        let mut forward = ForwardToWebhookUseCase::new(routes).with_allowed_projects(
+            config
+                .group_projects
+                .iter()
+                .map(|(chat, projects)| {
+                    (
+                        chat.clone(),
+                        projects.iter().map(|p| p.name.clone()).collect(),
+                    )
+                })
+                .collect(),
+        );
         // A conexão vai no webhook quando há mais de um número. Sozinho, o principal manda o
         // corpo de sempre, sem campos novos.
         if config.connection_id != DEFAULT_CONNECTION || !config.peers.is_empty() {
@@ -363,6 +376,7 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
             config.peers.clone(),
         )),
         group_names: Arc::default(),
+        group_projects: Arc::new(config.group_projects.clone()),
         token: Arc::from(token),
     };
     let listener = tokio::net::TcpListener::bind(config.http_bind)
@@ -426,6 +440,7 @@ fn router(state: AppState) -> Router {
         .route("/messages/delete", post(delete_message))
         .route("/contacts", get(contacts))
         .route("/groups", get(groups))
+        .route("/groups/permissions", get(group_permissions))
         .route("/activity", get(activity))
         .route("/pairing", get(pairing))
         .route("/channels", get(channels))
@@ -554,6 +569,40 @@ async fn groups(
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(found))
+}
+
+#[derive(Deserialize)]
+struct PermissionsQuery {
+    chat: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionsBody {
+    chat: String,
+    /// Nome do grupo no WhatsApp; `null` se a sessão ainda não o informou.
+    group_name: Option<String>,
+    projects: Vec<OrcaProject>,
+}
+
+/// `GET /groups/permissions?chat=<...@g.us>`: projetos do Orca que a equipe deste grupo pode pedir
+/// ao bot. Grupo sem configuração: `projects` vazio. É a fonte de verdade para o bot.
+async fn group_permissions(
+    State(state): State<AppState>,
+    Query(query): Query<PermissionsQuery>,
+) -> Result<Json<PermissionsBody>, ApiError> {
+    let chat = query.chat.trim().to_string();
+    if !chat.ends_with("@g.us") {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "chat precisa ser um grupo (...@g.us)",
+        ));
+    }
+    Ok(Json(PermissionsBody {
+        projects: state.group_projects.get(&chat).cloned().unwrap_or_default(),
+        group_name: conversations::group_name(&state, &chat).await,
+        chat,
+    }))
 }
 
 /// Maior número de contatos numa resposta.

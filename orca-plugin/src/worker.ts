@@ -13,6 +13,7 @@ import {
   DEFAULT_SETTINGS,
   MAIN_CONNECTION,
   newConnection,
+  parseOrcaRepos,
   withConnectionFields,
   dataDirFor,
   formatRoutes,
@@ -79,6 +80,8 @@ export type Deps = {
   clearInterval: (handle: unknown) => void
   /** Hora atual em milissegundos. */
   now: () => number
+  /** Saída de `orca repo list --json`: os projetos registrados no Orca. */
+  orcaRepos: () => Promise<string>
 }
 
 export const realDeps: Deps = {
@@ -92,6 +95,7 @@ export const realDeps: Deps = {
   setInterval: (fn, ms) => setInterval(fn, ms),
   clearInterval: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
   now: () => Date.now(),
+  orcaRepos: listOrcaRepos,
 }
 
 let deps: Deps = realDeps
@@ -118,6 +122,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('bridge.deleteKnowledge', (async (input: unknown) => deleteKnowledge(input)) as never)
   // Números de WhatsApp: cada um é uma conexão (processo, sessão, rotas e base próprios).
   orca.panels.handle('whatsapp.connections', (async () => connectionsView()) as never)
+  // Projetos do Orca liberados por grupo do WhatsApp.
+  orca.panels.handle('orca.projects', (async () => parseOrcaRepos(await deps.orcaRepos())) as never)
+  orca.panels.handle('whatsapp.saveGroupProjects', (async (input: unknown) => saveGroupProjects(input)) as never)
   orca.panels.handle('whatsapp.addConnection', (async (input: unknown) => addConnection(input)) as never)
   orca.panels.handle('whatsapp.removeConnection', (async (input: unknown) => removeConnection(input)) as never)
   orca.panels.handle('instagram.saveToken', (async (input: unknown) => saveInstagramToken(input)) as never)
@@ -319,6 +326,49 @@ async function connectionsView(): Promise<unknown> {
   return list
 }
 
+/**
+ * Projetos do Orca que um grupo do WhatsApp pode pedir ao bot. Recebe `{ connection?, chat,
+ * projectIds }`; os ids precisam estar entre os repos do Orca. Lista vazia tira o grupo. Grava
+ * settings.json (com backup) e reinicia o bridge para valer.
+ */
+async function saveGroupProjects(input: unknown): Promise<unknown> {
+  const body = objectOf(input)
+  const chat = stringOf(body.chat)
+  if (chat === null || !chat.endsWith('@g.us')) throw new Error('escolha um grupo do WhatsApp')
+  const ids = Array.isArray(body.projectIds) ? body.projectIds.filter((id): id is string => typeof id === 'string') : []
+  const all = normalizeSettings(await readSettings(settingsFile()))
+  const target = targetOf(all, input)
+  const repos = ids.length === 0 ? [] : parseOrcaRepos(await deps.orcaRepos())
+  const projects = ids.map((id) => {
+    const repo = repos.find((r) => r.id === id)
+    if (repo === undefined) throw new Error(`projeto não encontrado no Orca: ${id}`)
+    return repo
+  })
+  const groupProjects = { ...target.settings.groupProjects }
+  if (projects.length === 0) delete groupProjects[chat]
+  else groupProjects[chat] = projects
+  await writeSettings(withConnectionFields(all, target.id, { groupProjects }))
+  current().orca.log(`projetos liberados para um grupo (${target.id}): ${projects.length}`)
+  await startBridge()
+  return statusView(input)
+}
+
+/** `orca repo list --json`, pelo `orca` do PATH ou pelo que vem junto com o Orca. */
+export function listOrcaRepos(): Promise<string> {
+  const run = (command: string) =>
+    new Promise<string>((resolve, reject) => {
+      execFile(command, ['repo', 'list', '--json'], { windowsHide: true, timeout: 15_000 }, (err, stdout) =>
+        err ? reject(err) : resolve(stdout),
+      )
+    })
+  const bundled = path.join(path.dirname(process.execPath), 'resources', 'bin', process.platform === 'win32' ? 'orca.exe' : 'orca')
+  return run('orca').catch(() =>
+    run(bundled).catch(() => {
+      throw new Error('não foi possível listar os projetos do Orca (orca repo list)')
+    }),
+  )
+}
+
 /** Cria um número novo (sem sessão: o painel mostra o QR para parear) e liga o processo dele. */
 async function addConnection(input: unknown): Promise<unknown> {
   const settings = normalizeSettings(await readSettings(settingsFile()))
@@ -410,6 +460,7 @@ async function statusView(input?: unknown): Promise<unknown> {
       knowledgeBase: settings.knowledgeBase,
       markReadOnReply: settings.markReadOnReply,
       conversationLog: settings.conversationLog,
+      groupProjects: settings.groupProjects,
       instagram: settings.channels.instagram.enabled,
     },
     hasInstagramToken: await exists(instagramTokenFileFor(current().dataDir)),

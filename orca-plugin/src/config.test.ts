@@ -4,6 +4,9 @@ import { test } from 'node:test'
 import {
   activityDays,
   bridgeEnv,
+  groupProjectsFrom,
+  parseOrcaRepos,
+  projectsFrom,
   connectionDirFor,
   connectionSettings,
   newConnection,
@@ -281,4 +284,25 @@ test('connection fields go to the right number', () => {
   assert.equal(changed.sendIntervalSecs, 20)
   assert.equal(changed.whatsappConnections[0].sendIntervalSecs, 1)
   assert.throws(() => withConnectionFields(settings, 'outra', fields), /desconhecida/)
+})
+
+test("group projects keep only groups and valid projects", () => {
+  assert.deepEqual(groupProjectsFrom(undefined), {})
+  assert.deepEqual(groupProjectsFrom([1]), {})
+  assert.throws(() => groupProjectsFrom({ "5511@s.whatsapp.net": [] }), /não é um grupo/)
+  assert.deepEqual(groupProjectsFrom({ "1@g.us": "x" }), { "1@g.us": [] })
+  assert.deepEqual(
+    projectsFrom([{ id: "a", path: "/code/site" }, { id: "a", path: "/x" }, { path: "/sem-id" }, null, { id: "b", name: "API", path: "/code/api" }]),
+    [{ id: "a", name: "site", path: "/code/site" }, { id: "b", name: "API", path: "/code/api" }],
+  )
+  const settings = normalizeSettings({ groupProjects: { "1@g.us": [{ id: "a", name: "site", path: "/s" }], "2@g.us": [] }, whatsappConnections: [{ id: "loja", port: 8081, groupProjects: { "3@g.us": [{ id: "b", path: "/b" }] } }] })
+  assert.equal(settings.whatsappConnections[0].groupProjects["3@g.us"][0].name, "b")
+  assert.deepEqual(JSON.parse(bridgeEnv(settings, SECRETS).GROUP_PROJECTS), { "1@g.us": [{ id: "a", name: "site", path: "/s" }] })
+})
+
+test("orca repo list output becomes projects", () => {
+  assert.deepEqual(parseOrcaRepos(JSON.stringify({ result: { repos: [{ id: "r", displayName: "Site", path: "C:/s" }, "x"] } })), [{ id: "r", name: "Site", path: "C:/s" }])
+  assert.throws(() => parseOrcaRepos("x"), /lista de projetos/)
+  assert.throws(() => parseOrcaRepos("null"), /lista de projetos/)
+  assert.throws(() => parseOrcaRepos("{\"result\":{}}"), /lista de projetos/)
 })

@@ -66,6 +66,39 @@ pub struct Config {
     /// As outras conexões de WhatsApp, cada uma num processo do bridge (`WHATSAPP_CONNECTIONS`, lista
     /// JSON de `{"id", "name", "bind"}`). Pedidos com `connection` são repassados a elas.
     pub peers: Vec<Peer>,
+    /// Projetos do Orca que cada grupo pode pedir ao bot (`GROUP_PROJECTS`, JSON
+    /// `{"<chat>@g.us": [{"id", "name", "path"}]}`). Grupo fora da lista: nenhum projeto.
+    pub group_projects: GroupProjects,
+}
+
+/// Um projeto (repo) registrado no Orca.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct OrcaProject {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
+
+/// Projetos liberados por grupo do WhatsApp.
+pub type GroupProjects = std::collections::BTreeMap<String, Vec<OrcaProject>>;
+
+/// `GROUP_PROJECTS`: só chaves de grupo (`...@g.us`) e projetos com id, nome e caminho.
+pub fn parse_group_projects(json: &str) -> Result<GroupProjects, AppError> {
+    let map: GroupProjects = serde_json::from_str(json)
+        .map_err(|e| AppError::Config(format!("GROUP_PROJECTS inválido: {e}")))?;
+    for (chat, projects) in &map {
+        if !chat.ends_with("@g.us") {
+            return Err(AppError::Config(format!(
+                "GROUP_PROJECTS: {chat} não é um grupo (...@g.us)"
+            )));
+        }
+        if projects.iter().any(|p| p.id.trim().is_empty()) {
+            return Err(AppError::Config(format!(
+                "GROUP_PROJECTS: projeto sem id em {chat}"
+            )));
+        }
+    }
+    Ok(map)
 }
 
 /// Outra conexão de WhatsApp: outro processo do bridge, em outro endereço local.
@@ -172,6 +205,9 @@ impl Config {
         if let Some(json) = non_empty_var("WHATSAPP_CONNECTIONS") {
             config.peers = parse_peers(&json)?;
         }
+        if let Some(json) = non_empty_var("GROUP_PROJECTS") {
+            config.group_projects = parse_group_projects(&json)?;
+        }
         if let Ok(list) = std::env::var("INSTAGRAM_MEDIA_TUNNELS") {
             config.instagram_media_tunnels = Tunnel::parse_list(&list)
                 .map_err(|e| AppError::Config(format!("INSTAGRAM_MEDIA_TUNNELS: {e}")))?;
@@ -211,6 +247,7 @@ impl Config {
             connection_id: DEFAULT_CONNECTION.into(),
             connection_name: String::new(),
             peers: Vec::new(),
+            group_projects: GroupProjects::new(),
         })
     }
 }
@@ -425,5 +462,19 @@ mod tests {
         assert!(parse_peers(r#"[{"id":"loja","bind":"0.0.0.0:8081"}]"#).is_err());
         assert!(parse_peers(r#"[{"id":"Loja!","bind":"127.0.0.1:8081"}]"#).is_err());
         assert!(parse_peers("nao json").is_err());
+    }
+
+    #[test]
+    fn group_projects_only_accept_groups() {
+        assert!(Config::parse(None).unwrap().group_projects.is_empty());
+        let map = parse_group_projects(
+            r#"{"1@g.us":[{"id":"a","name":"site","path":"C:/code/site"}],"2@g.us":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(map["1@g.us"][0].name, "site");
+        assert!(map["2@g.us"].is_empty());
+        assert!(parse_group_projects(r#"{"5511@s.whatsapp.net":[]}"#).is_err());
+        assert!(parse_group_projects(r#"{"1@g.us":[{"id":" ","name":"x","path":"y"}]}"#).is_err());
+        assert!(parse_group_projects("[]").is_err());
     }
 }
