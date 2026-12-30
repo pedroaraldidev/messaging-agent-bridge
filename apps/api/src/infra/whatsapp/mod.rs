@@ -99,6 +99,41 @@ fn text_of(message: &wa::Message) -> Option<String> {
         .conversation
         .clone()
         .or_else(|| message.extended_text_message.text.clone())
+        .or_else(|| button_reply(message))
+}
+
+/// Clique num botão ou numa lista: vira o texto do botão (o que a pessoa "respondeu"), ou o id
+/// quando o texto não vem.
+fn button_reply(message: &wa::Message) -> Option<String> {
+    use wa::message::buttons_response_message::Response;
+    use wa::message::interactive_response_message::InteractiveResponseMessage as Flow;
+    let filled = |text: Option<String>| text.filter(|t| !t.trim().is_empty());
+    if let Some(reply) = message.interactive_response_message.as_option() {
+        let id = match &reply.interactive_response_message {
+            Some(Flow::NativeFlowResponseMessage(flow)) => flow
+                .params_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+                .and_then(|params| params["id"].as_str().map(str::to_string)),
+            _ => None,
+        };
+        tracing::info!(id = id.as_deref().unwrap_or("-"), "clique em botão");
+        return filled(reply.body.text.clone()).or(id);
+    }
+    if let Some(reply) = message.template_button_reply_message.as_option() {
+        return filled(reply.selected_display_text.clone()).or(reply.selected_id.clone());
+    }
+    if let Some(reply) = message.buttons_response_message.as_option() {
+        let text = match &reply.response {
+            Some(Response::SelectedDisplayText(text)) => Some(text.clone()),
+            _ => None,
+        };
+        return filled(text).or(reply.selected_button_id.clone());
+    }
+    if let Some(reply) = message.list_response_message.as_option() {
+        return filled(reply.title.clone()).or(reply.single_select_reply.selected_row_id.clone());
+    }
+    None
 }
 
 /// Mensagem de verdade dentro dos envelopes do WhatsApp: enviada de outro aparelho deste
@@ -207,6 +242,8 @@ fn message_kinds(message: &wa::Message) -> Vec<&'static str> {
         interactive_message,
         buttons_response_message,
         list_response_message,
+        interactive_response_message,
+        template_button_reply_message,
     );
     kinds
 }
@@ -860,6 +897,58 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn button_and_list_clicks_become_the_chosen_text() {
+        use wa::message::{
+            ButtonsResponseMessage, InteractiveResponseMessage, ListResponseMessage,
+            TemplateButtonReplyMessage, buttons_response_message, interactive_response_message,
+            list_response_message,
+        };
+
+        let mut flow = interactive_response_message::NativeFlowResponseMessage::default();
+        flow.name = Some("quick_reply".into());
+        flow.params_json = Some(r#"{"id":"apareceu"}"#.into());
+        let mut reply = InteractiveResponseMessage::default();
+        reply.interactive_response_message = Some(
+            interactive_response_message::InteractiveResponseMessage::NativeFlowResponseMessage(
+                Box::new(flow),
+            ),
+        );
+        let mut message = wa::Message::default();
+        message.interactive_response_message = reply.clone().into();
+        // Sem texto no corpo, vale o id do botão.
+        assert_eq!(text_of(&message), Some("apareceu".to_string()));
+        let mut body = interactive_response_message::Body::default();
+        body.text = Some("Apareceu ✅".into());
+        reply.body = body.into();
+        message.interactive_response_message = reply.into();
+        assert_eq!(text_of(&message), Some("Apareceu ✅".to_string()));
+        assert!(message_kinds(&message).contains(&"interactive_response_message"));
+
+        let mut template = TemplateButtonReplyMessage::default();
+        template.selected_id = Some("t1".into());
+        let mut message = wa::Message::default();
+        message.template_button_reply_message = template.into();
+        assert_eq!(text_of(&message), Some("t1".to_string()));
+
+        let mut old = ButtonsResponseMessage::default();
+        old.selected_button_id = Some("b1".into());
+        old.response = Some(buttons_response_message::Response::SelectedDisplayText(
+            "Sim".into(),
+        ));
+        let mut message = wa::Message::default();
+        message.buttons_response_message = old.into();
+        assert_eq!(text_of(&message), Some("Sim".to_string()));
+
+        let mut row = list_response_message::SingleSelectReply::default();
+        row.selected_row_id = Some("linha-2".into());
+        let mut list = ListResponseMessage::default();
+        list.single_select_reply = row.into();
+        let mut message = wa::Message::default();
+        message.list_response_message = list.into();
+        assert_eq!(text_of(&message), Some("linha-2".to_string()));
+    }
 
     #[test]
     fn reads_plain_text_messages() {
