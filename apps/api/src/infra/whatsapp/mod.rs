@@ -25,7 +25,7 @@ use crate::domain::channel::{ChannelKind, ChannelState, ChannelStatus, Feature};
 use crate::domain::chat::phone_digits;
 use crate::domain::contact::Contact;
 use crate::domain::message::{
-    Content, IncomingMessage, OutgoingImage, OutgoingVideo, SentKind, SentMessage,
+    Content, IncomingMessage, OutgoingButtons, OutgoingImage, OutgoingVideo, SentKind, SentMessage,
 };
 use crate::domain::session::{SessionSnapshot, SessionState};
 use crate::infra::contacts::ContactBook;
@@ -747,6 +747,42 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         let mut message = wa::Message::default();
         message.video_message = clip.into();
         self.send_and_record(&client, &to, message, SentKind::Video)
+            .await
+    }
+
+    async fn send_buttons(&self, chat: &str, buttons: OutgoingButtons) -> Result<String, AppError> {
+        use wa::message::interactive_message::{
+            self as im, NativeFlowMessage, native_flow_message::NativeFlowButton,
+        };
+        let client = self.connected_client()?;
+        let to = recipient(chat)?;
+        let mut flow = NativeFlowMessage::default();
+        flow.message_version = Some(1);
+        flow.buttons = buttons
+            .buttons
+            .iter()
+            .map(|(id, label)| {
+                let mut button = NativeFlowButton::default();
+                button.name = Some("quick_reply".into());
+                button.button_params_json =
+                    Some(serde_json::json!({ "display_text": label, "id": id }).to_string());
+                button
+            })
+            .collect();
+        let mut interactive = wa::message::InteractiveMessage::default();
+        let mut body = im::Body::default();
+        body.text = Some(buttons.text);
+        interactive.body = body.into();
+        if let Some(text) = buttons.footer {
+            let mut footer = im::Footer::default();
+            footer.text = Some(text);
+            interactive.footer = footer.into();
+        }
+        interactive.interactive_message =
+            Some(im::InteractiveMessage::NativeFlowMessage(Box::new(flow)));
+        let mut message = wa::Message::default();
+        message.interactive_message = interactive.into();
+        self.send_and_record(&client, &to, message, SentKind::Interactive)
             .await
     }
 

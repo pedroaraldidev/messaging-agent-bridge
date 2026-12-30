@@ -33,7 +33,7 @@ use crate::application::use_cases::send_text::SendTextUseCase;
 use crate::application::use_cases::send_video::{SendVideoUseCase, load_video};
 use crate::domain::channel::ChannelStatus;
 use crate::domain::contact::Contact;
-use crate::domain::message::{Content, IncomingMessage, Media, MediaKind};
+use crate::domain::message::{Content, IncomingMessage, Media, MediaKind, OutgoingButtons};
 use crate::domain::session::SessionState;
 use crate::infra::config::Config;
 use crate::infra::instagram::GraphInstagram;
@@ -262,6 +262,7 @@ fn router(state: AppState) -> Router {
         .route("/messages", get(messages).post(send_message))
         .route("/messages/image", post(send_image_message))
         .route("/messages/video", post(send_video_message))
+        .route("/messages/buttons", post(send_buttons_message))
         .route("/messages/read", post(read_messages))
         .route("/messages/edit", post(edit_message))
         .route("/messages/delete", post(delete_message))
@@ -389,6 +390,46 @@ async fn send_image_message(
     let id = state
         .send_image
         .execute(&body.chat, image)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    mark_read_after_reply(&state, &body.chat).await;
+    Ok(Json(SentBody { status: "sent", id }))
+}
+
+#[derive(Deserialize)]
+struct ButtonInput {
+    id: Option<String>,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct ButtonsBody {
+    chat: String,
+    text: String,
+    footer: Option<String>,
+    buttons: Vec<ButtonInput>,
+}
+
+/// `POST /messages/buttons`: texto com 1 a 3 botões de resposta rápida. Experimental: o WhatsApp
+/// pode não mostrar os botões em alguns aparelhos, e o clique ainda não chega ao webhook.
+async fn send_buttons_message(
+    State(state): State<AppState>,
+    Json(body): Json<ButtonsBody>,
+) -> Result<Json<SentBody>, ApiError> {
+    if body.chat.trim().is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "chat vazio"));
+    }
+    let buttons: Vec<(Option<String>, String)> =
+        body.buttons.into_iter().map(|b| (b.id, b.text)).collect();
+    let message = OutgoingButtons::new(&body.text, body.footer.as_deref(), &buttons)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    if !state.status.execute().await?.state.can_send() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "sessão não conectada"));
+    }
+    state.pacer.wait_turn(&body.chat).await;
+    let id = state
+        .session
+        .send_buttons(&body.chat, message)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
     mark_read_after_reply(&state, &body.chat).await;

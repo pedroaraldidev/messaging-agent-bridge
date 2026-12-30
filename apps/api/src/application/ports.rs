@@ -7,7 +7,9 @@ use crate::application::error::AppError;
 use crate::domain::channel::ChannelStatus;
 use crate::domain::contact::Contact;
 use crate::domain::instagram::{ContainerRequest, ContainerState, InstagramAccount, Post};
-use crate::domain::message::{IncomingMessage, OutgoingImage, OutgoingVideo, SentMessage};
+use crate::domain::message::{
+    IncomingMessage, OutgoingButtons, OutgoingImage, OutgoingVideo, SentMessage,
+};
 use crate::domain::session::SessionSnapshot;
 
 /// Porta para a sessão do WhatsApp. A implementação com whatsapp-rust fica em `infra`.
@@ -34,6 +36,15 @@ pub trait WhatsAppSessionPort: Send + Sync {
     /// Envia um vídeo MP4 com legenda opcional. Devolve o id da mensagem enviada.
     async fn send_video(&self, _chat: &str, _video: OutgoingVideo) -> Result<String, AppError> {
         Err(AppError::Whatsapp("envio de vídeo não suportado".into()))
+    }
+
+    /// Envia uma mensagem com botões de resposta rápida (experimental). Devolve o id da mensagem.
+    async fn send_buttons(
+        &self,
+        _chat: &str,
+        _buttons: OutgoingButtons,
+    ) -> Result<String, AppError> {
+        Err(AppError::Whatsapp("envio de botões não suportado".into()))
     }
 
     /// Procura uma mensagem com `id` na conversa `chat` (aceita `@lid` ou `@s.whatsapp.net` para o

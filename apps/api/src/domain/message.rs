@@ -29,6 +29,71 @@ impl IncomingMessage {
     }
 }
 
+/// Mensagem com botões de resposta rápida (experimental: o WhatsApp pode não mostrar os botões
+/// em todos os aparelhos quando a mensagem sai de um cliente não oficial).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingButtons {
+    pub text: String,
+    pub footer: Option<String>,
+    /// `(id, texto do botão)`, de 1 a 3.
+    pub buttons: Vec<(String, String)>,
+}
+
+pub const MAX_BUTTONS: usize = 3;
+pub const MAX_BUTTON_TEXT: usize = 20;
+pub const MAX_BUTTONS_BODY: usize = 1024;
+
+impl OutgoingButtons {
+    /// Confere os limites do WhatsApp: texto de até 1024 caracteres, de 1 a 3 botões com até 20
+    /// caracteres e ids diferentes. Botão sem id usa o próprio texto.
+    pub fn new(
+        text: &str,
+        footer: Option<&str>,
+        buttons: &[(Option<String>, String)],
+    ) -> Result<Self, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("texto vazio".into());
+        }
+        if text.chars().count() > MAX_BUTTONS_BODY {
+            return Err(format!("texto com mais de {MAX_BUTTONS_BODY} caracteres"));
+        }
+        if buttons.is_empty() || buttons.len() > MAX_BUTTONS {
+            return Err(format!("informe de 1 a {MAX_BUTTONS} botões"));
+        }
+        let mut list: Vec<(String, String)> = Vec::with_capacity(buttons.len());
+        for (id, label) in buttons {
+            let label = label.trim();
+            if label.is_empty() {
+                return Err("botão sem texto".into());
+            }
+            if label.chars().count() > MAX_BUTTON_TEXT {
+                return Err(format!(
+                    "botão \"{label}\" com mais de {MAX_BUTTON_TEXT} caracteres"
+                ));
+            }
+            let id = id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .unwrap_or(label)
+                .to_string();
+            if list.iter().any(|(other, _)| *other == id) {
+                return Err(format!("dois botões com o id \"{id}\""));
+            }
+            list.push((id, label.to_string()));
+        }
+        Ok(Self {
+            text: text.to_string(),
+            footer: footer
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .map(str::to_string),
+            buttons: list,
+        })
+    }
+}
+
 /// Vídeo a enviar, já lido e validado (MP4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutgoingVideo {
@@ -117,6 +182,72 @@ pub enum SentKind {
     Text,
     Image,
     Video,
+    /// Mensagem com botões: não dá para editar o texto.
+    Interactive,
     /// Vinda da base de conhecimento, que só guarda o texto ou a legenda.
     Unknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn b(id: Option<&str>, text: &str) -> (Option<String>, String) {
+        (id.map(str::to_string), text.to_string())
+    }
+
+    #[test]
+    fn buttons_follow_whatsapp_limits() {
+        let ok = OutgoingButtons::new(
+            " Oi ",
+            Some(" teste "),
+            &[b(Some("sim"), "Sim"), b(None, "Não")],
+        )
+        .unwrap();
+        assert_eq!(ok.text, "Oi");
+        assert_eq!(ok.footer.as_deref(), Some("teste"));
+        assert_eq!(
+            ok.buttons,
+            vec![("sim".into(), "Sim".into()), ("Não".into(), "Não".into())]
+        );
+        assert_eq!(
+            OutgoingButtons::new("x", Some(" "), &[b(None, "A")])
+                .unwrap()
+                .footer,
+            None
+        );
+
+        assert_eq!(
+            OutgoingButtons::new(" ", None, &[b(None, "A")]).unwrap_err(),
+            "texto vazio"
+        );
+        assert!(OutgoingButtons::new(&"a".repeat(1025), None, &[b(None, "A")]).is_err());
+        assert!(
+            OutgoingButtons::new("x", None, &[])
+                .unwrap_err()
+                .contains("de 1 a 3")
+        );
+        assert!(
+            OutgoingButtons::new(
+                "x",
+                None,
+                &[b(None, "A"), b(None, "B"), b(None, "C"), b(None, "D")]
+            )
+            .is_err()
+        );
+        assert_eq!(
+            OutgoingButtons::new("x", None, &[b(None, " ")]).unwrap_err(),
+            "botão sem texto"
+        );
+        assert!(
+            OutgoingButtons::new("x", None, &[b(None, &"a".repeat(21))])
+                .unwrap_err()
+                .contains("20")
+        );
+        assert!(
+            OutgoingButtons::new("x", None, &[b(Some("1"), "A"), b(Some("1"), "B")])
+                .unwrap_err()
+                .contains("id")
+        );
+    }
 }
