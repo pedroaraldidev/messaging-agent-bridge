@@ -10,15 +10,10 @@ Liga canais a bots do Orca, sem o Messenger Relay. Enquanto o Orca estiver abert
 
 ## Painel
 
-O painel "Messaging Agent Bridge" mostra se o bridge está rodando e o estado do WhatsApp, e mostra o QR de pareamento quando há sessão para parear. Também permite:
+O painel abre em **Conexões**, com um card por canal (estado, conta e detalhes) e o estado do bridge no topo (Pausar/Iniciar). Cada card abre o dashboard do canal:
 
-- **Bots e números:** uma linha por bot, no formato `URL do webhook | números`. Um número só vai para o primeiro bot da lista que o atende. `*` quer dizer qualquer número.
-- **Token do webhook:** opcional, guardado nos segredos do plugin. Vale para todas as rotas.
-- Botões para iniciar e parar o bridge.
-- **Canais:** o estado de cada canal ligado (de `GET /channels`).
-- **Instagram:** liga o canal, salva o token (e o ID da conta, para token `EAA…`) e lista os posts com o estado, o erro ou o link, com botões para publicar já, tentar de novo e cancelar. Quem cria os posts é a IA, pela API local (`POST /instagram/posts`, ver o README do repositório); o painel não tem formulário de post. A IA pode mandar a mídia como URL `https://` ou como caminho de arquivo nesta máquina; o bridge entrega o arquivo sozinho (vídeo direto para a Meta, foto por um túnel temporário sem cadastro).
-
-O painel tem um guia de como copiar a URL do webhook do bot no Orca e outro de como gerar o token do Instagram.
+- **WhatsApp:** recebidas, enviadas, lidas, cliques em botões, editadas/apagadas e conversas no período (7 ou 30 dias), gráfico por dia e últimas ações. Os números vêm de `activity.jsonl` no bridge, que guarda só o tipo, a hora e a conversa de cada evento, nunca o conteúdo. Em Configurações: bots e números, QR de pareamento, base de conhecimento, pausa entre envios, confirmação de leitura e token do webhook.
+- **Instagram:** publicados, agendados, aguardando aprovação e falhas; próximos posts com o estado da aprovação (publicar já, cancelar); publicados com o link; conta, seguidores e cota de publicação. Em Configurações: ligar o canal, token e ID da conta. Quem cria os posts é a IA, pela API local; o painel não tem formulário de post.
 
 ## Estado atual
 

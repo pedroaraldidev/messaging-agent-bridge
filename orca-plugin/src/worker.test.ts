@@ -135,7 +135,7 @@ test('ativa: cria o token, grava o arquivo restrito, sobe o bridge e liga a barr
   // A primeira atualização roda antes de o bridge subir.
   assert.equal((hostCalls[0] as { params: { text: string } }).params.text, 'WhatsApp: parado')
 
-  assert.equal(handlers.size, 10)
+  assert.equal(handlers.size, 12)
 
   // O timer da barra de status chama a atualização de novo; desativar para tudo.
   intervals[0].fn()
@@ -567,4 +567,31 @@ test('instagram: ID da conta salvo junto, mantido ao trocar o token e mostrado n
 
   view = (await handlers.get('instagram.saveToken')!({ token: '' })) as Record<string, unknown>
   assert.equal(view.instagramUserId, null)
+})
+
+test('painel: atividade do WhatsApp por período, conta do Instagram e número conectado', async () => {
+  useDeps(deps())
+  const { orca, handlers } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+
+  const urls: string[] = []
+  fetchImpl = async (url) => {
+    urls.push(url)
+    if (url.endsWith('/session')) return Response.json({ state: 'connected', phone: '5511900004820' })
+    return Response.json([])
+  }
+  await handlers.get('bridge.activity')!({ days: 30 })
+  await handlers.get('bridge.activity')!()
+  await handlers.get('instagram.account')!()
+  const now = 1_700_000_000
+  assert.ok(urls.includes(`http://127.0.0.1:8080/activity?since=${now - 30 * 86_400}`), urls.join('\n'))
+  assert.ok(urls.includes(`http://127.0.0.1:8080/activity?since=${now - 7 * 86_400}`))
+  assert.ok(urls.includes('http://127.0.0.1:8080/instagram/account'))
+
+  const view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.equal(view.session, 'connected')
+  assert.equal(view.phone, '5511900004820')
+  fetchImpl = async (url) => (url.endsWith('/session') ? Response.json({ state: 'connected', phone: 5 }) : Response.json([]))
+  assert.equal(((await handlers.get('bridge.status')!()) as Record<string, unknown>).phone, null)
 })

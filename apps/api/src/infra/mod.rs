@@ -1,5 +1,6 @@
 //! Implementações: configuração e adaptadores das portas (WhatsApp, banco, rede).
 
+pub mod activity;
 pub mod config;
 pub mod contacts;
 pub mod instagram;

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import path from 'node:path'
 import { test } from 'node:test'
 import {
+  activityDays,
   bridgeEnv,
   dataDirFor,
   DEFAULT_SETTINGS,
@@ -182,4 +183,11 @@ test('canal Instagram ligado manda o arquivo do token ao bridge; desligado, nada
   assert.equal(bridgeEnv(on, { ...SECRETS, instagramTokenFile: file }).INSTAGRAM_TOKEN_FILE, file)
   assert.equal(bridgeEnv(on, SECRETS).INSTAGRAM_TOKEN_FILE, undefined)
   assert.equal(bridgeEnv(normalizeSettings({}), { ...SECRETS, instagramTokenFile: file }).INSTAGRAM_TOKEN_FILE, undefined)
+})
+
+test('dias de atividade do painel: de 1 a 90, padrão 7', () => {
+  assert.equal(activityDays({ days: 30 }), 30)
+  assert.equal(activityDays({ days: '14' }), 14)
+  for (const days of [0, 91, 1.5, 'x', null]) assert.equal(activityDays({ days }), 7)
+  assert.equal(activityDays(undefined), 7)
 })

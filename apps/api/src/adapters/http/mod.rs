@@ -35,6 +35,7 @@ use crate::domain::channel::ChannelStatus;
 use crate::domain::contact::{Contact, Group};
 use crate::domain::message::{Content, IncomingMessage, Media, MediaKind, OutgoingButtons};
 use crate::domain::session::SessionState;
+use crate::infra::activity::ActivityEvent;
 use crate::infra::config::Config;
 use crate::infra::instagram::GraphInstagram;
 use crate::infra::instagram::media_host::TunnelMediaHost;
@@ -295,6 +296,7 @@ fn router(state: AppState) -> Router {
         .route("/messages/delete", post(delete_message))
         .route("/contacts", get(contacts))
         .route("/groups", get(groups))
+        .route("/activity", get(activity))
         .route("/pairing", get(pairing))
         .route("/channels", get(channels))
         .merge(instagram::routes())
@@ -323,6 +325,9 @@ async fn require_token(State(state): State<AppState>, request: Request, next: Ne
 #[derive(Serialize)]
 struct SessionBody {
     state: &'static str,
+    /// Número conectado (só dígitos), quando a sessão já sabe.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phone: Option<String>,
 }
 
 /// QR de pareamento em SVG, enquanto a sessão espera ser pareada. 404 quando não há QR.
@@ -353,7 +358,10 @@ async fn session(State(state): State<AppState>) -> Result<Json<SessionBody>, Api
         SessionState::AwaitingPairing => "awaiting_pairing",
         SessionState::Disconnected => "disconnected",
     };
-    Ok(Json(SessionBody { state: label }))
+    Ok(Json(SessionBody {
+        state: label,
+        phone: state.session.own_phone(),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -365,6 +373,23 @@ struct MessagesQuery {
 struct ContactsQuery {
     q: Option<String>,
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ActivityQuery {
+    since: Option<i64>,
+    limit: Option<usize>,
+}
+
+/// `GET /activity?since=<unix>&limit=N`: atividade do WhatsApp (tipo, hora e conversa; nunca o
+/// conteúdo), do mais antigo ao mais novo. Padrão: últimos 30 dias, até 20 mil eventos.
+async fn activity(
+    State(state): State<AppState>,
+    Query(query): Query<ActivityQuery>,
+) -> Json<Vec<ActivityEvent>> {
+    let since = query.since.unwrap_or_else(|| unix_now() - 30 * 86_400);
+    let limit = query.limit.unwrap_or(20_000).clamp(1, 50_000);
+    Json(state.session.activity_since(since, limit))
 }
 
 #[derive(Deserialize)]

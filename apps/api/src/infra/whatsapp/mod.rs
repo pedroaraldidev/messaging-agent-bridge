@@ -29,6 +29,7 @@ use crate::domain::message::{
     SentMessage,
 };
 use crate::domain::session::{SessionSnapshot, SessionState};
+use crate::infra::activity::{ActivityEvent, ActivityKind, ActivityLog};
 use crate::infra::contacts::ContactBook;
 use crate::infra::knowledge::{KnowledgeEntry, KnowledgeStore, Source};
 use crate::infra::sent_log::SentLog;
@@ -56,6 +57,8 @@ pub struct WhatsAppRustSession {
     contacts: Arc<ContactBook>,
     /// Mensagens enviadas pelo bridge, em `sent-messages.json` ao lado da sessão.
     sent: Arc<SentLog>,
+    /// Atividade para o painel (só tipo, hora e conversa), em `activity.jsonl` ao lado da sessão.
+    activity: Arc<ActivityLog>,
 }
 
 /// Dias de histórico pedidos na pareação com a base de conhecimento ligada (o WhatsApp corta no
@@ -68,6 +71,10 @@ impl WhatsAppRustSession {
         let (replies, _) = broadcast::channel(INCOMING_CAPACITY);
         let contacts = Arc::new(ContactBook::open(db_path.with_file_name("contacts.json")));
         let sent = Arc::new(SentLog::open(db_path.with_file_name("sent-messages.json")));
+        let activity = Arc::new(ActivityLog::open(
+            db_path.with_file_name("activity.jsonl"),
+            unix_now(),
+        ));
         Self {
             media_dir: db_path.with_file_name("media"),
             db_path,
@@ -79,7 +86,19 @@ impl WhatsAppRustSession {
             knowledge: None,
             contacts,
             sent,
+            activity,
         }
+    }
+
+    /// Atividade a partir de `since` (segundos Unix), até `limit` eventos.
+    pub fn activity_since(&self, since: i64, limit: usize) -> Vec<ActivityEvent> {
+        self.activity.since(since, limit)
+    }
+
+    /// Telefone (só dígitos) do número conectado, quando a sessão já sabe.
+    pub fn own_phone(&self) -> Option<String> {
+        let client = self.client.lock().ok()?.clone()?;
+        client.pn().map(|jid| jid.user.to_string())
     }
 
     /// Liga a base de conhecimento: grava o histórico sincronizado e as mensagens novas em
@@ -291,10 +310,13 @@ async fn content_of(ctx: &MessageContext, media_dir: &Path) -> Option<Content> {
 const STATUS_BROADCAST: &str = "status@broadcast";
 
 /// Repassa só mensagens de conversas, recebidas de outras pessoas, com texto ou mídia.
+// Recebe as dependências da sessão uma a uma (canais, registros, pastas); agrupar não ajudaria.
+#[allow(clippy::too_many_arguments)]
 async fn forward(
     tx: &broadcast::Sender<IncomingMessage>,
     replies: &broadcast::Sender<ReplyEvent>,
     sent: &SentLog,
+    activity: &ActivityLog,
     ctx: &MessageContext,
     media_dir: &Path,
     knowledge: Option<&Arc<KnowledgeStore>>,
@@ -334,6 +356,9 @@ async fn forward(
         let button_id = button_reply_id(&ctx.message);
         let text = text_of(&ctx.message);
         if button_id.is_some() || text.is_some() {
+            if button_id.is_some() {
+                activity.record(ActivityKind::ButtonClick, Some(&chat), unix_now());
+            }
             let phone = if source.is_from_me {
                 None
             } else {
@@ -371,6 +396,7 @@ async fn forward(
     tracing::info!(id = %ctx.info.id, sender_phone = sender_phone.as_deref().unwrap_or("-"), "telefone do remetente");
     // Sem assinante, o envio falha; é esperado quando ninguém está ouvindo.
     let push_name = ctx.info.push_name.to_string();
+    activity.record(ActivityKind::Received, Some(&chat), unix_now());
     let _ = tx.send(IncomingMessage {
         id: ctx.info.id.to_string(),
         chat,
@@ -526,6 +552,14 @@ impl WhatsAppRustSession {
         let id = result.message_id.to_string();
         self.sent
             .record(&id, &to.to_non_ad().to_string(), unix_now(), kind);
+        let activity = match kind {
+            SentKind::Image => ActivityKind::SentImage,
+            SentKind::Video => ActivityKind::SentVideo,
+            SentKind::Interactive => ActivityKind::SentButtons,
+            SentKind::Text | SentKind::Unknown => ActivityKind::SentText,
+        };
+        self.activity
+            .record(activity, Some(&to.to_non_ad().to_string()), unix_now());
         Ok(id)
     }
 
@@ -639,6 +673,7 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         let incoming = self.incoming.clone();
         let replies = self.replies.clone();
         let sent_live = Arc::clone(&self.sent);
+        let activity_live = Arc::clone(&self.activity);
         let media_dir = self.media_dir.clone();
         let knowledge = self.knowledge.clone();
         let history_store = self.knowledge.clone();
@@ -738,6 +773,7 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
                 let tx = incoming.clone();
                 let replies = replies.clone();
                 let sent = Arc::clone(&sent_live);
+                let activity = Arc::clone(&activity_live);
                 let media_dir = media_dir.clone();
                 let knowledge = knowledge.clone();
                 let contacts = Arc::clone(&contacts_live);
@@ -746,6 +782,7 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
                         &tx,
                         &replies,
                         &sent,
+                        &activity,
                         &ctx,
                         &media_dir,
                         knowledge.as_ref(),
@@ -919,7 +956,10 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         client
             .mark_as_read(&chat, sender.as_ref(), &ids)
             .await
-            .map_err(|e| AppError::Whatsapp(format!("confirmar leitura: {e}")))
+            .map_err(|e| AppError::Whatsapp(format!("confirmar leitura: {e}")))?;
+        self.activity
+            .record(ActivityKind::Read, Some(&chat.to_string()), unix_now());
+        Ok(())
     }
 
     async fn search_groups(&self, query: &str) -> Result<Vec<Group>, AppError> {
@@ -983,9 +1023,11 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         let mut message = wa::Message::default();
         message.conversation = Some(text.to_string());
         let result = client
-            .edit_message_raw(to, id, message, EditOptions::default())
+            .edit_message_raw(to.clone(), id, message, EditOptions::default())
             .await
             .map_err(|e| AppError::Whatsapp(format!("editar: {e}")))?;
+        self.activity
+            .record(ActivityKind::Edited, Some(&to.to_string()), unix_now());
         Ok(result.message_id.to_string())
     }
 
@@ -993,9 +1035,11 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         let client = self.connected_client()?;
         let to = recipient(chat)?.to_non_ad();
         let result = client
-            .revoke_message_raw(to, id, RevokeType::Sender)
+            .revoke_message_raw(to.clone(), id, RevokeType::Sender)
             .await
             .map_err(|e| AppError::Whatsapp(format!("apagar para todos: {e}")))?;
+        self.activity
+            .record(ActivityKind::Deleted, Some(&to.to_string()), unix_now());
         Ok(result.message_id.to_string())
     }
 }

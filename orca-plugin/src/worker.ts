@@ -11,6 +11,7 @@ import {
   DEFAULT_SETTINGS,
   dataDirFor,
   formatRoutes,
+  activityDays,
   knowledgeDirFor,
   normalizeSettings,
   parseRoutesInput,
@@ -89,6 +90,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('bridge.deleteKnowledge', (async () => deleteKnowledge()) as never)
   orca.panels.handle('instagram.saveToken', (async (input: unknown) => saveInstagramToken(input)) as never)
   orca.panels.handle('instagram.posts', (async () => bridgeRequest('GET', '/instagram/posts')) as never)
+  orca.panels.handle('instagram.account', (async () => bridgeRequest('GET', '/instagram/account')) as never)
+  orca.panels.handle('bridge.activity', (async (input: unknown) =>
+    bridgeRequest('GET', `/activity?since=${Math.floor(deps.now() / 1000) - activityDays(input) * 86_400}`)) as never)
   orca.panels.handle('instagram.cancel', (async (input: unknown) =>
     bridgeRequest('DELETE', `/instagram/posts/${postId(input)}`)) as never)
   orca.panels.handle('instagram.publishNow', (async (input: unknown) =>
@@ -124,7 +128,7 @@ export async function refreshStatusBar(): Promise<void> {
   try {
     const settings = normalizeSettings(await readSettings(settingsFile()))
     const apiToken = await orca.secrets.get(API_TOKEN_KEY)
-    const session = apiToken === null ? null : await probeSession(settings.bind, apiToken)
+    const session = apiToken === null ? null : (await probeSession(settings.bind, apiToken)).state
     await orca.host.call('statusBar.update', { id: STATUS_ITEM, ...statusLook(supervisor.running(), session) })
   } catch {
     // Sem barra de status (ou configuração ilegível): o bridge segue rodando do mesmo jeito.
@@ -217,7 +221,8 @@ async function statusView(): Promise<unknown> {
   }
 
   const apiToken = await orca.secrets.get(API_TOKEN_KEY)
-  const session = apiToken === null ? null : await probeSession(settings.bind, apiToken)
+  const probe = apiToken === null ? NO_SESSION : await probeSession(settings.bind, apiToken)
+  const session = probe.state
   const qrSvg = session === 'awaiting_pairing' && apiToken !== null ? await fetchQr(settings.bind, apiToken) : null
 
   return {
@@ -236,6 +241,7 @@ async function statusView(): Promise<unknown> {
     channels: session === null || apiToken === null ? null : await fetchChannels(settings.bind, apiToken),
     knowledgeChats: await knowledgeChats(),
     session,
+    phone: probe.phone,
     qrSvg,
   }
 }
@@ -338,17 +344,24 @@ async function deleteKnowledge(): Promise<unknown> {
 }
 
 /** Estado da sessão segundo a API do bridge, ou `null` se ela não responde. */
-async function probeSession(bind: string, apiToken: string): Promise<string | null> {
+type SessionInfo = { state: string | null; phone: string | null }
+const NO_SESSION: SessionInfo = { state: null, phone: null }
+
+/** Estado da sessão e número conectado segundo a API do bridge; `null` no que ela não responder. */
+async function probeSession(bind: string, apiToken: string): Promise<SessionInfo> {
   try {
     const response = await deps.fetch(`http://${bind}/session`, {
       headers: { Authorization: `Bearer ${apiToken}` },
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
     })
-    if (!response.ok) return null
-    const body = (await response.json()) as { state?: unknown }
-    return typeof body.state === 'string' ? body.state : null
+    if (!response.ok) return NO_SESSION
+    const body = (await response.json()) as { state?: unknown; phone?: unknown }
+    return {
+      state: typeof body.state === 'string' ? body.state : null,
+      phone: typeof body.phone === 'string' ? body.phone : null,
+    }
   } catch {
-    return null
+    return NO_SESSION
   }
 }
 

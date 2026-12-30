@@ -217,3 +217,10 @@ function normalizeNumbers(values: unknown[]): string[] {
 function text(value: unknown): string | null {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
 }
+
+/** Dias de atividade pedidos pelo painel: de 1 a 90, padrão 7. */
+export function activityDays(input: unknown): number {
+  const raw = typeof input === 'object' && input !== null ? (input as Record<string, unknown>).days : undefined
+  const days = Number(raw)
+  return Number.isInteger(days) && days >= 1 && days <= 90 ? days : 7
+}
