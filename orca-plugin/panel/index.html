@@ -195,7 +195,7 @@
     <section id="page-whatsapp" hidden>
       <button class="back" type="button" data-go="">← Conexões</button>
       <div class="head">
-        <div><h1>WhatsApp</h1><p id="wa-sub" class="sub"></p></div>
+        <div><h1 id="wa-title">WhatsApp</h1><p id="wa-sub" class="sub"></p></div>
         <div class="seg" id="wa-range"><button data-days="7" class="on" type="button">7 dias</button><button data-days="30" type="button">30 dias</button></div>
       </div>
       <div class="tabs"><button class="tab on" data-tab="wa-overview" type="button">Visão geral</button><button class="tab" data-tab="wa-chats" type="button">Atendimentos <span id="chats-badge" class="muted"></span></button><button class="tab" data-tab="wa-settings" type="button">Configurações</button></div>
@@ -243,7 +243,7 @@
       <div id="wa-overview">
         <div id="wa-pair" class="panel" hidden>
           <h2>Conectar o telefone</h2>
-          <p class="muted">No WhatsApp: Aparelhos conectados › Conectar um aparelho, e leia o código.</p>
+          <p class="muted">No celular deste número, abra o WhatsApp: Aparelhos conectados › Conectar um aparelho, e leia o código. O código muda a cada poucos segundos; esta tela acompanha.</p>
           <div id="qr"></div>
         </div>
         <div id="wa-kpis" class="kpis"></div>
@@ -286,6 +286,11 @@
           <div class="field"><input id="webhook-token" type="password" autocomplete="off" placeholder="Enviado a todos os bots" /></div>
           <button id="save-webhook-token" class="btn primary" type="button">Salvar token</button>
           <button id="clear-webhook-token" class="btn" type="button">Remover</button>
+        </div>
+        <div id="wa-remove-box" class="panel" hidden>
+          <h2>Remover esta conexão</h2>
+          <p class="muted">Para o processo deste número e tira a conexão da lista. A sessão, a base de conhecimento e os atendimentos ficam guardados neste computador: criar de novo uma conexão com o mesmo nome volta a usá-los. Para desconectar o aparelho de vez, remova-o no celular (Aparelhos conectados).</p>
+          <button id="wa-remove" class="btn small danger" type="button">Remover esta conexão</button>
         </div>
       </div>
     </section>
@@ -349,7 +354,7 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-const state = { view: null, days: 7, activity: [], posts: [], account: null, accountError: null, routesDraft: null, busy: false, chats: [], chatsOff: false, chatsError: null, chatSel: null, conv: null, chatFilter: 'all' };
+const state = { view: null, days: 7, activity: [], posts: [], account: null, accountError: null, routesDraft: null, busy: false, chats: [], chatsOff: false, chatsError: null, chatSel: null, conv: null, chatFilter: 'all', waConns: [], waView: null, waFor: null };
 
 /* ---------- utilidades ---------- */
 function h(tag, props, ...kids) {
@@ -368,7 +373,10 @@ function clearError() { $('error').hidden = true; }
 async function call(name, input) { clearError(); return orca.plugin.request(name, input || {}); }
 async function act(fn) {
   state.busy = true;
-  try { const view = await fn(); if (view) render(view); } catch (err) { showError(err); } finally { state.busy = false; }
+  let ok = false;
+  try { await fn(); ok = true; } catch (err) { showError(err); } finally { state.busy = false; }
+  // Recarrega tudo: a resposta pode ser de outro número que não o da tela.
+  if (ok) await refreshPage();
 }
 function maskPhone(p) {
   if (!p) return '';
@@ -405,11 +413,17 @@ function go(page) { location.hash = page ? '#' + page : ''; }
 function igPage() { const r = route(); return r === 'instagram' || r.startsWith('instagram/'); }
 function igId() { const r = route(); return r.startsWith('instagram/') ? r.slice('instagram/'.length) : 'principal'; }
 function igLink(id) { return id === 'principal' ? 'instagram' : 'instagram/' + id; }
+/** WhatsApp: `#whatsapp` é o número principal; `#whatsapp/<id>`, os outros números. */
+function waPage() { const r = route(); return r === 'whatsapp' || r.startsWith('whatsapp/'); }
+function waId() { const r = route(); return r.startsWith('whatsapp/') ? r.slice('whatsapp/'.length) : 'principal'; }
+function waLink(id) { return id === 'principal' ? 'whatsapp' : 'whatsapp/' + id; }
+/** Pedido ao número da tela aberta. */
+function waReq(extra) { return { connection: waId(), ...(extra || {}) }; }
 window.addEventListener('hashchange', () => { showPage(); refreshPage(); });
 function showPage() {
   const page = route();
   $('page-home').hidden = page !== '';
-  $('page-whatsapp').hidden = page !== 'whatsapp';
+  $('page-whatsapp').hidden = !waPage();
   $('page-instagram').hidden = !igPage();
 }
 document.addEventListener('click', (e) => {
@@ -441,6 +455,16 @@ function renderHome(v) {
     h('div', { class: 'actions' },
       h('button', { class: 'btn', type: 'button', onclick: () => go('whatsapp') }, '⚙️ Abrir'),
       h('button', { class: 'btn', type: 'button', onclick: () => showError('Para desconectar o WhatsApp, remova este aparelho no celular: Aparelhos conectados. O bridge não desconecta a sessão sozinho.') }, '⛓️ Desconectar')));
+  const waCards = [wa, ...state.waConns.filter((c) => !c.main).map((c) => {
+    const pill = { connected: ['ok', 'Conectado'], awaiting_pairing: ['wait', 'Aguardando QR'], disconnected: ['off', 'Desconectado'] }[c.session] || ['off', c.running ? 'Conectando…' : 'Parado'];
+    return h('div', { class: 'card', html: wave(['#25d366', '#25d366', '#1fa855']) },
+      h('div', { class: 'logo wa', html: ICONS.wa }),
+      h('div', { class: 'card-title' }, h('b', {}, c.name || c.id), h('span', { class: 'pill ' + pill[0] }, h('span', { class: 'dot ' + pill[0] }), pill[1])),
+      h('div', { class: 'account' }, c.phone ? maskPhone(c.phone) : 'Número ainda não conectado'),
+      h('div', { class: 'rows' }, h('div', { class: 'row' }, h('span', {}, '💬 WhatsApp'), h('b', {}, 'conexão ' + c.id))),
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn', type: 'button', onclick: () => go(waLink(c.id)) }, c.session === 'awaiting_pairing' ? '📷 Ler o QR' : '⚙️ Abrir')));
+  })];
 
   const igCard = (title, pill, accountLine, rows, actions) => h('div', { class: 'card', html: wave(['#fd5949', '#d6249f', '#8a3ab9']) },
     h('div', { class: 'logo ig', html: ICONS.ig }),
@@ -451,7 +475,7 @@ function renderHome(v) {
 
   // Instagram desligado: um card só, para ligar o canal.
   if (!s.instagram) {
-    $('cards').replaceChildren(wa, igCard('Instagram', igState, 'Canal desligado', [['🗓️ Publicações', '—']], [
+    $('cards').replaceChildren(...waCards, igCard('Instagram', igState, 'Canal desligado', [['🗓️ Publicações', '—']], [
       h('button', { class: 'btn', type: 'button', onclick: () => go('instagram') }, '⚙️ Abrir'),
       h('button', { class: 'btn primary', type: 'button', onclick: () => act(() => call('bridge.saveSettings', { routes: s.routes, instagram: true })) }, '🔗 Ligar'),
     ]));
@@ -474,7 +498,7 @@ function renderHome(v) {
       h('button', { class: 'btn', type: 'button', onclick: () => openIgSettings(a.id) }, '🛠️ Configurar'),
     ]);
   });
-  $('cards').replaceChildren(wa, ...cards);
+  $('cards').replaceChildren(...waCards, ...cards);
 }
 
 /* ---------- WhatsApp ---------- */
@@ -484,6 +508,9 @@ const KIND = {
   edited: ['✏️', 'Mensagem editada'], deleted: ['🗑️', 'Apagada para todos'], button_click: ['👆', 'Clique em botão'],
 };
 function renderWhatsApp(v) {
+  const conn = v.connection || { id: 'principal', main: true };
+  $('wa-title').textContent = conn.main ? 'WhatsApp' : `WhatsApp · ${conn.name || conn.id}`;
+  $('wa-remove-box').hidden = !!conn.main;
   $('wa-sub').textContent = `${v.phone ? maskPhone(v.phone) : 'Número não conectado'} · ${{ connected: 'conectado', awaiting_pairing: 'aguardando QR', disconnected: 'desconectado' }[v.session] || 'bridge sem resposta'}`;
   $('wa-pair').hidden = !v.qrSvg;
   if (v.qrSvg) $('qr').innerHTML = v.qrSvg;
@@ -624,17 +651,17 @@ const CHAT_STATUS = {
 };
 const AUTHOR = { customer: 'Cliente', bot: '🤖 Bot', owner: '📱 Você (celular)', operator: '🧑 Você (painel)' };
 const MEDIA = { image: '📷 imagem', video: '🎬 vídeo', audio: '🎵 áudio', voice: '🎤 áudio de voz', document: '📄 documento', sticker: '🟡 figurinha' };
-function chatsVisible() { return route() === 'whatsapp' && !$('wa-chats').hidden; }
+function chatsVisible() { return waPage() && !$('wa-chats').hidden; }
 function chatTitle(c) { return (c && c.name) || (c && c.phone ? maskPhone(c.phone) : maskChat(c && c.chat)); }
 function shortWhen(secs) {
   const d = new Date(secs * 1000), now = new Date();
   return d.toDateString() === now.toDateString() ? d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
 }
 async function loadChats() {
-  try { state.chats = await orca.plugin.request('chat.list', {}) || []; state.chatsOff = false; }
+  try { state.chats = await orca.plugin.request('chat.list', waReq()) || []; state.chatsOff = false; }
   catch (err) { state.chats = []; state.chatsOff = /desligado/.test(err && err.message || ''); state.chatsError = state.chatsOff ? null : err && err.message; }
   if (state.chatSel) {
-    try { state.conv = await orca.plugin.request('chat.messages', { chat: state.chatSel }); }
+    try { state.conv = await orca.plugin.request('chat.messages', waReq({ chat: state.chatSel })); }
     catch (err) { state.conv = null; state.chatsError = err && err.message; }
   }
 }
@@ -744,7 +771,7 @@ function closeChat() {
 }
 async function chatAction(name, extra) {
   if (!state.chatSel) return;
-  try { await call(name, { chat: state.chatSel, ...(extra || {}) }); }
+  try { await call(name, waReq({ chat: state.chatSel, ...(extra || {}) })); }
   catch (err) { showError(err); }
   await loadChats(); renderChats();
 }
@@ -752,14 +779,14 @@ async function sendReply() {
   const text = $('reply').value;
   if (!text.trim() || !state.chatSel) return;
   $('reply-send').disabled = true;
-  try { await call('chat.send', { chat: state.chatSel, text }); $('reply').value = ''; state.stick = true; }
+  try { await call('chat.send', waReq({ chat: state.chatSel, text })); $('reply').value = ''; state.stick = true; }
   catch (err) { showError(err); }
   finally { $('reply-send').disabled = false; }
   await loadChats(); renderChats();
 }
 
 /* ---------- dados ---------- */
-async function loadActivity() { try { state.activity = await orca.plugin.request('bridge.activity', { days: state.days }) || []; } catch { state.activity = []; } }
+async function loadActivity() { try { state.activity = await orca.plugin.request('bridge.activity', waReq({ days: state.days })) || []; } catch { state.activity = []; } }
 async function loadInstagram() {
   const account = igPage() ? igId() : 'principal';
   if (account === 'nova') { state.posts = []; state.account = null; return; }
@@ -777,7 +804,7 @@ function render(v) {
   $('toggle-bridge').textContent = v.running ? '⏸ Pausar' : '▶ Iniciar';
   if (v.error) showError(v.error);
   renderHome(v);
-  if (route() === 'whatsapp') renderWhatsApp(v);
+  if (waPage()) renderWhatsApp(state.waView || v);
   if (igPage()) renderInstagram(v);
 }
 let tick = 0;
@@ -785,8 +812,14 @@ async function refresh() {
   if (state.busy) return;
   try {
     const v = await orca.plugin.request('bridge.status', {});
+    // Outro número na tela: o estado, a configuração e o QR vêm do processo dele.
+    state.waView = waPage() && waId() !== 'principal' ? await orca.plugin.request('bridge.status', waReq()) : v;
+    if (waPage() && state.waFor !== waId()) {
+      state.waFor = waId(); state.routesDraft = null; state.chats = []; state.chatSel = null; state.conv = null; state.activity = []; tick = 0;
+    }
+    if (route() === '' || tick % 5 === 0) { try { state.waConns = await orca.plugin.request('whatsapp.connections', {}) || []; } catch { /* mantém a última lista */ } }
     if (chatsVisible()) await loadChats();
-    if (tick % 10 === 0) { if (route() === 'whatsapp') await loadActivity(); if ((v.settings || {}).instagram) { await loadInstagram(); await loadAccountsQuiet(); } }
+    if (tick % 10 === 0) { if (waPage()) await loadActivity(); if ((v.settings || {}).instagram) { await loadInstagram(); await loadAccountsQuiet(); } }
     tick++;
     render(v);
   } catch (err) { showError(err); }
@@ -809,11 +842,32 @@ $('new-conn').addEventListener('click', () => {
       await loadAccountsQuiet();
       go('instagram/nova');
     }),
-    option('💬', 'WhatsApp', 'Outro número: ainda não. O bridge segura uma sessão do WhatsApp por vez; a atual continua como está.', null, true),
+    option('💬', 'WhatsApp', 'Outro número, com QR, bots, configurações, base de conhecimento e atendimentos próprios. O número de hoje continua como está.', () => newWhatsApp()),
   );
   $('picker').hidden = false;
 });
 $('picker-close').addEventListener('click', () => { $('picker').hidden = true; });
+/** Nome do número novo; depois de criar, abre a tela dele com o QR para parear. */
+function newWhatsApp() {
+  const name = h('input', { placeholder: 'Ex.: Loja, Suporte, Vendas', maxlength: '60' });
+  const create = h('button', { class: 'btn primary', type: 'button' }, 'Criar e mostrar o QR');
+  const submit = async () => {
+    if (!name.value.trim()) { showError('Dê um nome para a conexão.'); return; }
+    create.disabled = true;
+    try {
+      const added = await call('whatsapp.addConnection', { name: name.value });
+      $('picker').hidden = true;
+      go(waLink(added.id));
+    } catch (err) { showError(err); } finally { create.disabled = false; }
+  };
+  create.addEventListener('click', submit);
+  name.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+  $('picker-list').replaceChildren(
+    h('div', { class: 'field' }, h('span', {}, 'Nome da conexão'), name,
+      h('p', { class: 'hint' }, 'O número novo roda num processo próprio do bridge, com sessão, bots, base de conhecimento e atendimentos separados. Depois de criar, leia o QR com o celular desse número.')),
+    h('div', { style: 'display:flex;gap:8px' }, create, h('button', { class: 'btn', type: 'button', onclick: () => $('new-conn').click() }, 'Voltar')));
+  name.focus();
+}
 $('wa-range').addEventListener('click', async (e) => {
   const b = e.target.closest('button'); if (!b) return;
   state.days = Number(b.dataset.days);
@@ -821,10 +875,13 @@ $('wa-range').addEventListener('click', async (e) => {
   await loadActivity(); render(state.lastView);
 });
 $('add-route').addEventListener('click', () => { state.routesDraft.push({ url: '', numbers: '' }); renderWaSettings(state.lastView); });
-$('save-routes').addEventListener('click', () => act(async () => { const view = await call('bridge.saveSettings', { routes: routesText() }); state.routesDraft = null; return view; }));
-$('kb').addEventListener('change', () => act(() => call('bridge.saveSettings', { routes: state.lastView.settings.routes, knowledgeBase: $('kb').checked })));
-$('kb-delete').addEventListener('click', () => act(() => call('bridge.deleteKnowledge')));
-$('save-sending').addEventListener('click', () => act(() => call('bridge.saveSettings', { routes: state.lastView.settings.routes, sendIntervalSecs: $('interval').value, sendJitterSecs: $('jitter').value, markReadOnReply: $('markread').checked })));
+/** Rotas salvas do número aberto (os outros campos de configuração mandam junto). */
+function waRoutes() { return ((state.waView || state.lastView || {}).settings || {}).routes || ''; }
+$('save-routes').addEventListener('click', () => act(async () => { await call('bridge.saveSettings', waReq({ routes: routesText() })); state.routesDraft = null; }));
+$('kb').addEventListener('change', () => act(() => call('bridge.saveSettings', waReq({ routes: waRoutes(), knowledgeBase: $('kb').checked }))));
+$('kb-delete').addEventListener('click', () => act(() => call('bridge.deleteKnowledge', waReq())));
+$('save-sending').addEventListener('click', () => act(() => call('bridge.saveSettings', waReq({ routes: waRoutes(), sendIntervalSecs: $('interval').value, sendJitterSecs: $('jitter').value, markReadOnReply: $('markread').checked }))));
+$('wa-remove').addEventListener('click', () => act(async () => { await call('whatsapp.removeConnection', waReq()); go(''); }));
 $('save-webhook-token').addEventListener('click', () => { const token = $('webhook-token').value; $('webhook-token').value = ''; act(() => call('bridge.saveWebhookToken', { token })); });
 $('clear-webhook-token').addEventListener('click', () => act(() => call('bridge.saveWebhookToken', { token: '' })));
 $('ig-enabled').addEventListener('change', () => act(() => call('bridge.saveSettings', { routes: state.lastView.settings.routes, instagram: $('ig-enabled').checked })));
@@ -934,7 +991,7 @@ function currentAccount() { return ((ig.data && ig.data.accounts) || []).find((a
 function openIgSettings(id) { go(igLink(id)); setTimeout(() => { document.querySelector('[data-tab="ig-settings"]').click(); }, 60); }
 document.querySelector('[data-tab="ig-settings"]').addEventListener('click', () => loadAccounts());
 
-$('convlog').addEventListener('change', () => act(() => call('bridge.saveSettings', { routes: state.lastView.settings.routes, conversationLog: $('convlog').checked })));
+$('convlog').addEventListener('change', () => act(() => call('bridge.saveSettings', waReq({ routes: waRoutes(), conversationLog: $('convlog').checked }))));
 $('chat-filter').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; state.chatFilter = b.dataset.f; renderChats(); });
 $('conv-pause').addEventListener('click', () => chatAction(state.conv && state.conv.paused ? 'chat.resume' : 'chat.pause'));
 $('conv-read').addEventListener('click', () => chatAction('chat.read'));

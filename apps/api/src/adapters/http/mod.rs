@@ -36,7 +36,7 @@ use crate::domain::contact::{Contact, Group};
 use crate::domain::message::{Content, IncomingMessage, Media, MediaKind, OutgoingButtons};
 use crate::domain::session::SessionState;
 use crate::infra::activity::ActivityEvent;
-use crate::infra::config::Config;
+use crate::infra::config::{Config, DEFAULT_CONNECTION};
 use crate::infra::conversations::{Author, ConversationLog};
 use crate::infra::instagram::GraphInstagram;
 use crate::infra::instagram::accounts as instagram_accounts;
@@ -235,8 +235,12 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         None
     } else {
         tracing::info!("{} rota(s) de webhook ativa(s)", routes.len());
-        let mut forward = ForwardToWebhookUseCase::new(routes)
-            .with_origin(&config.connection_id, &config.connection_name);
+        let mut forward = ForwardToWebhookUseCase::new(routes);
+        // A conexão vai no webhook quando há mais de um número. Sozinho, o principal manda o
+        // corpo de sempre, sem campos novos.
+        if config.connection_id != DEFAULT_CONNECTION || !config.peers.is_empty() {
+            forward = forward.with_origin(&config.connection_id, &config.connection_name);
+        }
         if let Some(log) = &conversations {
             forward = forward.with_attendance(Arc::clone(log) as Arc<dyn AttendancePort>);
         }
