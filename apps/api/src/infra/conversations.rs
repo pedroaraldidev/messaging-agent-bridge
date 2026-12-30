@@ -58,6 +58,10 @@ pub struct MediaEntry {
     pub mime: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_name: Option<String>,
+    /// Tamanho do arquivo em bytes. Só nas respostas ao painel (vem do disco na hora), nunca
+    /// gravado; ausente quando o arquivo não existe mais.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 /// Uma mensagem do atendimento.
@@ -94,7 +98,7 @@ pub struct ConversationEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Line {
-    Message(ConversationEntry),
+    Message(Box<ConversationEntry>),
     Delivery {
         ts: i64,
         chat: String,
@@ -134,12 +138,18 @@ pub enum ConversationStatus {
 #[serde(rename_all = "camelCase")]
 pub struct ConversationSummary {
     pub chat: String,
+    /// Conversa de grupo (`...@g.us`): uma só para o grupo todo, com quem escreveu em cada
+    /// mensagem. O nome do grupo vem da sessão do WhatsApp (`name`); `phone` fica vazio.
+    pub group: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phone: Option<String>,
     pub last_ts: i64,
     pub last_author: Author,
+    /// Num grupo, quem escreveu a última mensagem do cliente (nome ou telefone).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_sender: Option<String>,
     pub preview: String,
     pub messages: usize,
     pub paused: bool,
@@ -168,7 +178,8 @@ impl Inner {
     }
 
     fn add(&mut self, entry: ConversationEntry) {
-        if let Some(phone) = &entry.phone {
+        // Num grupo, `phone` é de quem escreveu: a conversa particular dessa pessoa não é o grupo.
+        if let (Some(phone), false) = (&entry.phone, is_group(&entry.chat)) {
             let pn = format!("{phone}@s.whatsapp.net");
             if pn != entry.chat {
                 self.aliases.insert(pn, entry.chat.clone());
@@ -179,7 +190,7 @@ impl Inner {
 
     fn apply(&mut self, line: Line) {
         match line {
-            Line::Message(entry) => self.add(entry),
+            Line::Message(entry) => self.add(*entry),
             Line::Delivery {
                 chat,
                 id,
@@ -202,6 +213,8 @@ impl Inner {
 
 pub struct ConversationLog {
     path: PathBuf,
+    /// Pasta de mídia desta conexão (`media`, ao lado do registro): a única que o painel lê.
+    media_dir: PathBuf,
     paused_path: PathBuf,
     inner: Mutex<Inner>,
     now: fn() -> i64,
@@ -242,6 +255,7 @@ impl ConversationLog {
             }
         }
         Self {
+            media_dir: path.with_file_name("media"),
             path,
             paused_path,
             inner: Mutex::new(inner),
@@ -266,7 +280,8 @@ impl ConversationLog {
         }
     }
 
-    /// Anota uma mensagem enviada por este número (pelo bot, pelo painel ou pelo dono).
+    /// Anota uma mensagem enviada por este número (pelo bot, pelo painel ou pelo dono). A mídia
+    /// enviada de fora da pasta de mídia ganha uma cópia lá, para o painel poder mostrá-la.
     pub fn outgoing(
         &self,
         chat: &str,
@@ -275,6 +290,13 @@ impl ConversationLog {
         text: Option<&str>,
         media: Option<MediaEntry>,
     ) {
+        let media = media.map(|mut media| {
+            if let Some(path) = &media.path {
+                let kept = keep_sent_copy(&self.media_dir, id.unwrap_or("sem-id"), Path::new(path));
+                media.path = Some(kept.to_string_lossy().into_owned());
+            }
+            media
+        });
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
@@ -292,7 +314,7 @@ impl ConversationLog {
             attempts: None,
             error: None,
         };
-        let line = Line::Message(entry.clone());
+        let line = Line::Message(Box::new(entry.clone()));
         inner.add(entry);
         self.append(&line);
     }
@@ -309,6 +331,7 @@ impl ConversationLog {
                 path: None,
                 mime: None,
                 file_name: None,
+                size: None,
             });
             self.outgoing(chat, Some(id), Author::Owner, text, media);
         }
@@ -349,7 +372,13 @@ impl ConversationLog {
             .into_iter()
             .filter_map(|(chat, entries)| {
                 let last = *entries.last()?;
-                let customer = entries.iter().rev().find(|e| e.author == Author::Customer);
+                let group = is_group(chat);
+                // O nome e o telefone de quem escreveu só valem para a conversa particular.
+                let customer = entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.author == Author::Customer)
+                    .filter(|_| !group);
                 let paused = inner.paused.contains(chat);
                 let status = if paused {
                     ConversationStatus::Paused
@@ -362,10 +391,14 @@ impl ConversationLog {
                 };
                 Some(ConversationSummary {
                     chat: chat.to_string(),
+                    group,
                     name: customer.and_then(|e| e.name.clone()),
                     phone: customer.and_then(|e| e.phone.clone()),
                     last_ts: last.ts,
                     last_author: last.author,
+                    last_sender: (group && last.author == Author::Customer)
+                        .then(|| last.name.clone().or_else(|| last.phone.clone()))
+                        .flatten(),
                     preview: preview(last),
                     messages: entries.len(),
                     paused,
@@ -375,6 +408,12 @@ impl ConversationLog {
             .collect();
         list.sort_by_key(|s| std::cmp::Reverse(s.last_ts));
         list
+    }
+
+    /// Caminho de um arquivo de mídia pedido pelo painel, só se ele estiver dentro da pasta de
+    /// mídia desta conexão (nada de `..` nem de outros caminhos).
+    pub fn media_file(&self, requested: &str) -> Option<PathBuf> {
+        media_file_in(&self.media_dir, requested)
     }
 
     /// As últimas `limit` mensagens da conversa, da mais antiga para a mais nova.
@@ -391,6 +430,16 @@ impl ConversationLog {
             .collect();
         if list.len() > limit {
             list.drain(..list.len() - limit);
+        }
+        drop(inner);
+        // O tamanho de cada arquivo (e se ele ainda existe), para o painel.
+        for media in list.iter_mut().filter_map(|e| e.media.as_mut()) {
+            media.size = media
+                .path
+                .as_deref()
+                .and_then(|p| self.media_file(p))
+                .and_then(|p| fs::metadata(p).ok())
+                .map(|m| m.len());
         }
         list
     }
@@ -441,7 +490,7 @@ impl AttendancePort for ConversationLog {
             attempts: None,
             error: None,
         };
-        let line = Line::Message(entry.clone());
+        let line = Line::Message(Box::new(entry.clone()));
         inner.add(entry);
         drop(inner);
         self.append(&line);
@@ -470,6 +519,11 @@ impl AttendancePort for ConversationLog {
         drop(inner);
         self.append(&line);
     }
+}
+
+/// Conversa de grupo do WhatsApp.
+pub fn is_group(chat: &str) -> bool {
+    chat.ends_with("@g.us")
 }
 
 fn write_file(path: &Path, text: &str) -> std::io::Result<()> {
@@ -510,6 +564,7 @@ fn media_entry(media: &Media) -> MediaEntry {
             .map(|p| p.to_string_lossy().into_owned()),
         mime: media.mime_type.clone(),
         file_name: media.file_name.clone(),
+        size: None,
     }
 }
 
@@ -519,7 +574,60 @@ pub fn sent_media(kind: &str, path: Option<&Path>) -> MediaEntry {
         kind: kind.to_string(),
         path: path.map(|p| p.to_string_lossy().into_owned()),
         mime: None,
-        file_name: None,
+        file_name: path
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned()),
+        size: None,
+    }
+}
+
+/// `requested` resolvido (links e `..` incluídos), se for um arquivo dentro de `media_dir`.
+pub fn media_file_in(media_dir: &Path, requested: &str) -> Option<PathBuf> {
+    let root = fs::canonicalize(media_dir).ok()?;
+    let candidate = Path::new(requested.trim());
+    let candidate = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root.join(candidate)
+    };
+    let file = fs::canonicalize(candidate).ok()?;
+    (file.starts_with(&root) && file.is_file()).then_some(file)
+}
+
+/// Cópia de um arquivo enviado em `<media_dir>/sent/`, para o painel mostrar o que o bot mandou.
+/// Já dentro da pasta de mídia, ou se a cópia falhar, fica o caminho original.
+fn keep_sent_copy(media_dir: &Path, id: &str, path: &Path) -> PathBuf {
+    if media_file_in(media_dir, &path.to_string_lossy()).is_some() {
+        return path.to_path_buf();
+    }
+    let safe_id: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or_else(|| "bin".into());
+    let dir = media_dir.join("sent");
+    let target = dir.join(format!("{safe_id}.{ext}"));
+    let copied = fs::create_dir_all(&dir).and_then(|_| {
+        fs::hard_link(path, &target).or_else(|_| fs::copy(path, &target).map(|_| ()))
+    });
+    match copied {
+        Ok(()) => target,
+        Err(_) if target.is_file() => target,
+        Err(e) => {
+            tracing::warn!("não foi possível guardar a cópia da mídia enviada: {e}");
+            path.to_path_buf()
+        }
     }
 }
 
@@ -714,5 +822,185 @@ mod tests {
         entry.text = None;
         entry.media = Some(sent_media("image", None));
         assert_eq!(preview(&entry), "[image]");
+    }
+
+    fn in_group(
+        id: &str,
+        group: &str,
+        sender: &str,
+        phone: &str,
+        name: &str,
+        ts: i64,
+    ) -> IncomingMessage {
+        IncomingMessage {
+            id: id.into(),
+            chat: group.into(),
+            sender: sender.into(),
+            sender_phone: Some(phone.into()),
+            sender_name: Some(name.into()),
+            timestamp: ts,
+            content: Content::Text(format!("msg {id}")),
+        }
+    }
+
+    #[test]
+    fn a_group_is_one_conversation_that_never_swallows_private_chats() {
+        let file = temp_file("group");
+        let log = ConversationLog::open(file.clone(), now);
+        let group = "120363000000000001@g.us";
+        let t = now();
+        // Pessoa com conversa particular (em @lid) que também escreve no grupo.
+        log.incoming(&IncomingMessage {
+            sender_phone: Some("5554999990001".into()),
+            ..customer("p1", "111@lid", "oi", t - 50)
+        });
+        log.incoming(&in_group(
+            "g1",
+            group,
+            "111@lid",
+            "5554999990001",
+            "Nicole",
+            t - 40,
+        ));
+        log.incoming(&in_group(
+            "g2",
+            group,
+            "222@lid",
+            "5554999990002",
+            "Pedro",
+            t - 30,
+        ));
+        log.outgoing(
+            group,
+            Some("b1"),
+            Author::Bot,
+            Some("resposta no grupo"),
+            None,
+        );
+        // Mensagens na forma com telefone continuam na conversa particular, não no grupo.
+        log.outgoing(
+            "5554999990002@s.whatsapp.net",
+            Some("b2"),
+            Author::Bot,
+            Some("no privado"),
+            None,
+        );
+        log.incoming(&IncomingMessage {
+            chat: "5554999990001@s.whatsapp.net".into(),
+            ..customer("p2", "5554999990001@s.whatsapp.net", "de novo", t - 10)
+        });
+
+        let reopened = ConversationLog::open(file, now);
+        for log in [&log, &reopened] {
+            let list = log.summaries();
+            let g = list.iter().find(|s| s.chat == group).unwrap();
+            assert!(g.group);
+            assert_eq!(
+                g.name, None,
+                "o nome do grupo vem da sessão, não de quem escreveu"
+            );
+            assert_eq!(g.phone, None);
+            assert_eq!(g.messages, 3);
+            assert_eq!(g.last_sender, None, "a última foi do bot");
+            let msgs = log.messages(group, 10);
+            assert_eq!(msgs[0].name.as_deref(), Some("Nicole"));
+            assert_eq!(msgs[1].phone.as_deref(), Some("5554999990002"));
+            assert!(msgs.iter().all(|m| m.chat == group));
+            assert_eq!(
+                log.canonical("5554999990002@s.whatsapp.net"),
+                "5554999990002@s.whatsapp.net"
+            );
+            let private = list.iter().find(|s| s.chat == "111@lid").unwrap();
+            assert!(!private.group);
+            assert_eq!(
+                private.messages, 2,
+                "a conversa particular junta @lid e o telefone"
+            );
+            assert!(
+                list.iter()
+                    .any(|s| s.chat == "5554999990002@s.whatsapp.net")
+            );
+        }
+
+        // Pausar e reenviar no grupo.
+        log.set_paused(group, true).unwrap();
+        assert!(log.is_paused(group));
+        assert!(!log.is_paused("111@lid"));
+        let again = log.customer_message(group, None).unwrap();
+        assert_eq!(again.chat, group);
+        assert_eq!(again.sender, "222@lid");
+        assert_eq!(
+            log.summaries()
+                .iter()
+                .find(|s| s.chat == group)
+                .unwrap()
+                .status,
+            ConversationStatus::Paused
+        );
+    }
+
+    #[test]
+    fn media_is_served_only_from_the_media_folder_and_sent_files_get_a_copy() {
+        let file = temp_file("media");
+        let log = ConversationLog::open(file.clone(), now);
+        let media = file.with_file_name("media");
+        fs::create_dir_all(&media).unwrap();
+        fs::write(media.join("foto.jpg"), b"jpg").unwrap();
+        let outside = file.with_file_name("segredo.txt");
+        fs::write(&outside, b"nao").unwrap();
+
+        assert!(
+            log.media_file(&media.join("foto.jpg").to_string_lossy())
+                .is_some()
+        );
+        assert!(
+            log.media_file("foto.jpg").is_some(),
+            "relativo à pasta de mídia"
+        );
+        assert!(log.media_file(&outside.to_string_lossy()).is_none());
+        assert!(log.media_file("../segredo.txt").is_none());
+        assert!(
+            log.media_file(&media.join("..").join("segredo.txt").to_string_lossy())
+                .is_none()
+        );
+        assert!(
+            log.media_file(&media.to_string_lossy()).is_none(),
+            "pasta não é arquivo"
+        );
+        assert!(log.media_file("nao-existe.jpg").is_none());
+
+        // Envio de um arquivo de fora: o registro aponta para a cópia na pasta de mídia.
+        let preview = file.with_file_name("previa.PNG");
+        fs::write(&preview, b"png").unwrap();
+        log.outgoing(
+            "1@g.us",
+            Some("3EB0/x"),
+            Author::Bot,
+            None,
+            Some(sent_media("image", Some(&preview))),
+        );
+        let sent = log.messages("1@g.us", 5).pop().unwrap().media.unwrap();
+        let kept = PathBuf::from(sent.path.as_deref().unwrap());
+        assert!(kept.starts_with(&media));
+        assert!(kept.to_string_lossy().ends_with("3EB0_x.png"));
+        assert_eq!(sent.size, Some(3));
+        assert_eq!(sent.file_name.as_deref(), Some("previa.PNG"));
+        // Recebida já na pasta de mídia: fica onde está; arquivo apagado: sem tamanho.
+        log.outgoing(
+            "1@g.us",
+            Some("b2"),
+            Author::Bot,
+            None,
+            Some(sent_media("image", Some(&media.join("foto.jpg")))),
+        );
+        fs::remove_file(&kept).unwrap();
+        let list = log.messages("1@g.us", 5);
+        assert_eq!(list[0].media.as_ref().unwrap().size, None);
+        assert_eq!(
+            PathBuf::from(list[1].media.as_ref().unwrap().path.as_deref().unwrap()),
+            media.join("foto.jpg")
+        );
+        // O tamanho não vai para o arquivo do registro.
+        assert!(!fs::read_to_string(&file).unwrap().contains("\"size\""));
     }
 }
