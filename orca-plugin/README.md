@@ -1,25 +1,29 @@
 # Plugin do Orca: messaging-agent-bridge
 
-Liga o WhatsApp a bots do Orca, sem o Messenger Relay. Enquanto o Orca estiver aberto, o plugin roda o `messaging-agent-bridge` (modo `http`). Cada mensagem privada de um número atendido vai ao webhook do bot dele, e as respostas do bot saem pela API local.
+Liga canais a bots do Orca, sem o Messenger Relay. Enquanto o Orca estiver aberto, o plugin roda o `messaging-agent-bridge` (modo `http`).
+
+- **WhatsApp:** cada mensagem privada de um número atendido vai ao webhook do bot dele, e as respostas do bot saem pela API local.
+- **Instagram (opcional):** publica e agenda posts (foto, carrossel, reel e story) pela API oficial da Meta.
 
 > [!WARNING]
-> **Não oficial.** Não tem aprovação do WhatsApp. O WhatsApp pode restringir ou banir a conta. Use um número secundário.
+> **WhatsApp não oficial.** Não tem aprovação do WhatsApp. O WhatsApp pode restringir ou banir a conta. Use um número secundário.
 
 ## Painel
 
-O painel "Messaging Agent Bridge" mostra se o bridge está rodando e o estado do WhatsApp, e mostra o QR de pareamento quando há sessão para parear. Também permite:
+O painel abre em **Conexões**, com um card por canal (estado, conta e detalhes) e o estado do bridge no topo (Pausar/Iniciar). Cada card abre o dashboard do canal:
 
-- **Bots e números:** uma linha por bot, no formato `URL do webhook | números`. Um número só vai para o primeiro bot da lista que o atende. `*` quer dizer qualquer número.
-- **Token do webhook:** opcional, guardado nos segredos do plugin. Vale para todas as rotas.
-- Botões para iniciar e parar o bridge.
-
-O painel tem um guia de como copiar a URL do webhook do bot no Orca.
+- **WhatsApp:** recebidas, enviadas, lidas, cliques em botões, editadas/apagadas e conversas no período (7 ou 30 dias), gráfico por dia e últimas ações. Os números vêm de `activity.jsonl` no bridge, que guarda só o tipo, a hora e a conversa de cada evento, nunca o conteúdo.
+  - **Atendimentos:** a lista das conversas com os bots (filtros: aguardando bot, falhas, pausadas) e a conversa inteira em balões: cliente, bot, você pelo celular e você pelo painel. Cada mensagem do cliente mostra se chegou ao bot. Botões: **Pausar bot e assumir** / **Devolver ao bot**, **Marcar como lida**, **Reenviar ao bot** (também em cada mensagem que falhou ou ficou segurada) e uma caixa para responder. Atualiza a cada 3 s. O texto vem de `conversations.jsonl` no bridge (30 dias, só nesta máquina); dá para desligar em Configurações › Atendimentos (`conversationLog` no `settings.json`).
+  - Em Configurações: bots e números, QR de pareamento, base de conhecimento, pausa entre envios, confirmação de leitura e token do webhook.
+- **Instagram:** publicados, agendados, aguardando aprovação e falhas; próximos posts com o estado da aprovação (publicar já, cancelar); publicados com o link; conta, seguidores e cota de publicação. Em Configurações: ligar o canal, token e ID da conta principal, e **Contas, grupos e bot**: cada conta do Instagram com nome, nicho, hashtags, os grupos do WhatsApp do projeto (escolhidos pelo nome) e o bot que atende esses grupos (um dos bots das rotas). Salvar reinicia o bridge. Quem cria os posts é a IA (o bot do grupo, com o roteiro de [`BOT-INSTAGRAM.md`](BOT-INSTAGRAM.md)) ou a equipe, mandando foto com `story`/`post`/`reel` na legenda; o painel não tem formulário de post.
 
 ## Estado atual
 
 - `orca-plugin.json`: manifesto (`trusted-worker`, `pluginApi` 1, `main` em `orca-plugin/src/worker.ts`, painel em `orca-plugin/panel/index.html`).
-- `src/worker.ts`: `activate` roda o bridge e registra os handlers do painel (`bridge.status`, `bridge.saveSettings`, `bridge.saveWebhookToken`, `bridge.start`, `bridge.stop`). `deactivate` para o processo.
-- `src/config.ts`: valida `settings.json`, lê e grava as rotas do painel, e monta o ambiente do bridge. Sem I/O.
+- `src/worker.ts`: `activate` roda o bridge e registra os handlers do painel (`bridge.status`, `bridge.saveSettings`, `bridge.saveWebhookToken`, `bridge.start`, `bridge.stop`, `bridge.deleteKnowledge` e, do Instagram, `instagram.saveToken`, `instagram.posts`, `instagram.cancel`, `instagram.publishNow`), e dos atendimentos (`chat.list`, `chat.messages`, `chat.pause`, `chat.resume`, `chat.redeliver`, `chat.send`, `chat.read`). `deactivate` para o processo.
+- `src/config.ts`: valida `settings.json` (inclusive os canais), lê e grava as rotas do painel, e monta o ambiente do bridge. Sem I/O.
+- `src/attendance.ts`: valida o que o painel manda nos atendimentos (conversa, resposta, reenvio). Sem I/O.
+- `src/instagram.ts`: arquivo do token do Instagram (token e ID da conta) e ids de post vindos do painel. Sem I/O.
 - `src/supervisor.ts`: reinicia o processo com espera crescente (1 s a 60 s) e zera a espera depois de 5 min rodando.
 - `panel/index.html`: painel em HTML e JavaScript puro, sem etapa de build. Atualiza o status a cada 2 s.
 
@@ -57,7 +61,12 @@ O painel grava `settings.json` na pasta de dados do plugin:
 - `bind` (opcional): só `127.0.0.1:porta`.
 - `sendIntervalSecs` (padrão `20`) e `sendJitterSecs` (padrão `20`): pausa entre envios pela API a números diferentes, mais uma variação aleatória de até `sendJitterSecs`. Respostas a quem já escreveu para o bot saem na hora. `0` nos dois desliga. Também dá para mudar no painel, em "Pausa entre envios pela API".
 - `knowledgeBase` (padrão `false`): usa as mensagens do WhatsApp como base de conhecimento local, gravada em `knowledge\` na mesma pasta (`%LOCALAPPDATA%\messaging-agent-bridge\knowledge\` no Windows), um JSONL por conversa. No painel, fica na seção "3. Conectar telefone". O histórico antigo só vem numa pareação nova, e o painel avisa antes de salvar. O bridge nunca desconecta a sessão sozinho. Com a opção desligada, o painel oferece apagar a base. Nada da base vai aos bots.
+- `conversationLog` (padrão `true`): registro de atendimentos (aba Atendimentos). Guarda o texto das conversas com os bots por 30 dias em `conversations.jsonl`, na mesma pasta. `false` desliga.
 - `markReadOnReply` (padrão `true`): quando o bot envia uma mensagem ou imagem para uma conversa, marca como lidas (tiques azuis) as mensagens recebidas dela. No painel, fica em "Confirmação de leitura". Para marcar sem responder, use `POST /messages/read` (ver o README do repositório).
+
+- `channels.instagram.enabled` (padrão `false`): liga o canal Instagram. Com token do Facebook (`EAA…`) sem Página ligada à conta, informe também o ID da conta do Instagram no painel; ele vai no mesmo arquivo do token (`userId`). No painel, é a caixa "Ligar o canal Instagram"; mudar reinicia o bridge, sem perder a sessão do WhatsApp.
+
+O token do Instagram fica em `instagram-token.json`, na mesma pasta, com acesso só do usuário (gravado pelo painel, nunca no log). O bridge lê o arquivo a cada chamada, então trocar o token vale sem reiniciar, e grava ali o token renovado a cada 7 dias. Os posts ficam em `instagram-posts.json`, ao lado. Para gerar o token: em developers.facebook.com, crie um app do tipo Empresa com o produto Instagram, adicione a conta profissional em "API com login do Instagram" e gere o token com `instagram_business_basic` e `instagram_business_content_publish`.
 
 O token do webhook, se o bot pedir um, vai para os segredos do plugin (chave `webhookToken`). O token da API é criado sozinho (chave `apiToken`), e o plugin o grava também em `api-token`, na mesma pasta do `settings.json` (no Windows, `%LOCALAPPDATA%\messaging-agent-bridge\api-token`), com acesso só do usuário. Assim, agentes locais podem chamar a API com `Authorization: Bearer <conteúdo do arquivo>`. O arquivo é regravado quando o token muda.
 
@@ -68,10 +77,10 @@ O programa precisa existir: `cargo install --path apps/api --force` na raiz do r
 ## Testes
 
 ```powershell
-node --test orca-plugin/src/config.test.ts orca-plugin/src/supervisor.test.ts orca-plugin/src/status.test.ts
+node --experimental-test-coverage --test-coverage-exclude='**/*.test.ts' --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100 --test orca-plugin/src/*.test.ts
 ```
 
-Os testes cobrem a validação das rotas, o formato antigo, o ambiente do bridge e o reinício do processo. O `worker.ts` não tem teste automatizado: depende da API do Orca, que só pode ser testada instalando o plugin.
+Os testes cobrem 100% de linhas, ramos e funções de `src/`, com o Orca, o processo e a rede trocados por versões falsas. O painel (`panel/index.html`) não tem teste automatizado.
 
 ## Não verificado
 
@@ -79,3 +88,4 @@ Os testes cobrem a validação das rotas, o formato antigo, o ambiente do bridge
 - Que os nomes dos menus do guia batem com o Orca instalado.
 - Entrega real de mensagens ao webhook de um bot do Orca.
 - Assinatura opcional do Orca (Standard Webhooks): o bridge ainda não assina as chamadas.
+- Publicação real no Instagram: o fluxo foi testado contra um servidor falso que imita a Graph API, não contra a conta de verdade.

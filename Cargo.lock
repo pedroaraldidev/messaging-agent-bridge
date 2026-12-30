@@ -1056,6 +1056,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "getrandom 0.4.4",
  "qrcode",
  "serde",
  "serde_json",

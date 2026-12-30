@@ -49,7 +49,7 @@ let dir: string
 let spawned: Spawned[]
 let restricted: string[]
 let intervals: { fn: () => void; cleared: boolean }[]
-let fetchImpl: (url: string) => Promise<Response>
+let fetchImpl: (url: string, init?: RequestInit) => Promise<Response>
 
 function deps(overrides: Partial<Deps> = {}): Deps {
   return {
@@ -68,9 +68,10 @@ function deps(overrides: Partial<Deps> = {}): Deps {
         },
       }
     },
-    fetch: ((url: string) => fetchImpl(url)) as typeof fetch,
+    fetch: ((url: string, init?: RequestInit) => fetchImpl(url, init)) as typeof fetch,
     restrictToUser: async (file) => void restricted.push(file),
     randomHex: () => 'a'.repeat(64),
+    now: () => 1_700_000_000_000,
     setInterval: (fn) => {
       const timer = { fn, cleared: false }
       intervals.push(timer)
@@ -134,7 +135,7 @@ test('ativa: cria o token, grava o arquivo restrito, sobe o bridge e liga a barr
   // A primeira atualização roda antes de o bridge subir.
   assert.equal((hostCalls[0] as { params: { text: string } }).params.text, 'WhatsApp: parado')
 
-  assert.equal(handlers.size, 6)
+  assert.equal(handlers.size, 26)
 
   // O timer da barra de status chama a atualização de novo; desativar para tudo.
   intervals[0].fn()
@@ -218,7 +219,17 @@ test('status com sessão pareando mostra o QR; respostas ruins viram null', asyn
   assert.equal(view.running, true)
   assert.equal(view.hasWebhookToken, false)
   assert.equal(view.knowledgeChats, 0)
-  assert.deepEqual(view.settings, { routes: '', sendIntervalSecs: 20, sendJitterSecs: 20, knowledgeBase: false, markReadOnReply: true })
+  assert.deepEqual(view.settings, {
+    routes: '',
+    sendIntervalSecs: 20,
+    sendJitterSecs: 20,
+    knowledgeBase: false,
+    markReadOnReply: true,
+    conversationLog: true,
+    instagram: false,
+  })
+  assert.equal(view.hasInstagramToken, false)
+  assert.equal(view.channels, null)
 
   fetchImpl = async (url) =>
     url.endsWith('/session') ? Response.json({ state: 'awaiting_pairing' }) : new Response('nada')
@@ -400,5 +411,412 @@ test('as dependências reais funcionam', async () => {
   await new Promise((resolve) => setTimeout(resolve, 20))
   realDeps.clearInterval(timer)
   assert.equal(ran, true)
+  assert.equal(typeof realDeps.now(), 'number')
   await assert.rejects(realDeps.fetch('http://127.0.0.1:1/'))
+})
+
+test('instagram: token salvo restrito e fora do log, depois removido', async () => {
+  useDeps(deps())
+  const { orca, handlers, logs } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  const file = path.join(dataDir(), 'instagram-token.json')
+
+  let view = (await handlers.get('instagram.saveToken')!({ token: '  IGtoken123 ' })) as Record<string, unknown>
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { token: 'IGtoken123', savedAt: 1_700_000_000 })
+  assert.ok(restricted.includes(file))
+  assert.equal(view.hasInstagramToken, true)
+  assert.ok(logs.includes('token do Instagram salvo'))
+  assert.ok(!logs.some((l) => l.includes('IGtoken123')), 'o token nunca vai para o log')
+
+  await assert.rejects(handlers.get('instagram.saveToken')!({ token: 'dois pedaços' }), /não pode ter espaços/)
+
+  view = (await handlers.get('instagram.saveToken')!({ token: '' })) as Record<string, unknown>
+  assert.equal(view.hasInstagramToken, false)
+  await assert.rejects(stat(file))
+  assert.ok(logs.includes('token do Instagram removido'))
+})
+
+test('instagram: fora do Windows o token é salvo sem icacls', async () => {
+  useDeps(deps({ platform: 'linux', env: { XDG_DATA_HOME: dir } }))
+  const { orca, handlers } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  await handlers.get('instagram.saveToken')!({ token: 'IG' })
+  assert.deepEqual(restricted, [])
+})
+
+test('instagram: ligar o canal salva em channels e passa o arquivo do token ao bridge', async () => {
+  useDeps(deps())
+  const { orca, handlers } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+
+  await handlers.get('bridge.saveSettings')!({ routes: '', instagram: true })
+  let saved = JSON.parse(await readFile(settingsPath(), 'utf8'))
+  assert.deepEqual(saved.channels, { instagram: { enabled: true } })
+  assert.equal(spawned.at(-1)!.env.INSTAGRAM_TOKEN_FILE, path.join(dataDir(), 'instagram-token.json'))
+
+  // Sem o campo, mantém; false desliga.
+  await handlers.get('bridge.saveSettings')!({ routes: '' })
+  assert.equal(JSON.parse(await readFile(settingsPath(), 'utf8')).channels.instagram.enabled, true)
+  const view = (await handlers.get('bridge.saveSettings')!({ routes: '', instagram: false })) as {
+    settings: Record<string, unknown>
+  }
+  saved = JSON.parse(await readFile(settingsPath(), 'utf8'))
+  assert.equal(saved.channels.instagram.enabled, false)
+  assert.equal(view.settings.instagram, false)
+  assert.equal(spawned.at(-1)!.env.INSTAGRAM_TOKEN_FILE, undefined)
+})
+
+test('instagram: posts passam pela API do bridge com o token e erros viram mensagens', async () => {
+  useDeps(deps())
+  const { orca, handlers, secrets } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+
+  const calls: { url: string; method: string; body: unknown; auth: string | null; type: string | null }[] = []
+  fetchImpl = async (url, init) => {
+    const headers = new Headers(init?.headers)
+    calls.push({
+      url,
+      method: init?.method ?? 'GET',
+      body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
+      auth: headers.get('authorization'),
+      type: headers.get('content-type'),
+    })
+    return Response.json({ ok: true })
+  }
+
+  assert.deepEqual(await handlers.get('instagram.posts')!(), { ok: true })
+  await handlers.get('instagram.cancel')!({ id: 'ig1' })
+  await handlers.get('instagram.publishNow')!({ id: 'ig2' })
+
+  assert.deepEqual(
+    calls.map((c) => `${c.method} ${c.url}`),
+    [
+      'GET http://127.0.0.1:8080/instagram/posts',
+      'DELETE http://127.0.0.1:8080/instagram/posts/ig1',
+      'POST http://127.0.0.1:8080/instagram/posts/ig2/publish',
+    ],
+  )
+  assert.equal(calls[0].auth, `Bearer ${'a'.repeat(64)}`)
+  assert.equal(calls[0].type, null)
+  assert.equal(calls[2].type, null)
+
+  await assert.rejects(handlers.get('instagram.cancel')!({ id: '../x' }), /id de post inválido/)
+
+  fetchImpl = async () => Response.json({ error: 'post não encontrado' }, { status: 404 })
+  await assert.rejects(handlers.get('instagram.cancel')!({ id: 'ig9' }), /^Error: post não encontrado$/)
+  fetchImpl = async () => new Response('quebrado', { status: 500 })
+  await assert.rejects(handlers.get('instagram.posts')!(), /HTTP 500/)
+  fetchImpl = async () => {
+    throw new Error('recusado')
+  }
+  await assert.rejects(handlers.get('instagram.posts')!(), /não respondeu/)
+  secrets.delete('apiToken')
+  await assert.rejects(handlers.get('instagram.posts')!(), /ainda não iniciou/)
+})
+
+test('status lista os canais do bridge; respostas ruins viram null', async () => {
+  useDeps(deps())
+  const { orca, handlers } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  const channels = [{ id: 'whatsapp', state: 'connected' }, { id: 'instagram', state: 'not_configured' }]
+
+  fetchImpl = async (url) => (url.endsWith('/session') ? Response.json({ state: 'connected' }) : Response.json(channels))
+  let view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.deepEqual(view.channels, channels)
+
+  fetchImpl = async (url) => (url.endsWith('/session') ? Response.json({ state: 'connected' }) : Response.json({}))
+  view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.equal(view.channels, null)
+
+  fetchImpl = async (url) =>
+    url.endsWith('/session') ? Response.json({ state: 'connected' }) : new Response('', { status: 500 })
+  view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.equal(view.channels, null)
+
+  fetchImpl = async (url) => {
+    if (url.endsWith('/session')) return Response.json({ state: 'connected' })
+    throw new Error('caiu')
+  }
+  view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.equal(view.channels, null)
+})
+
+test('instagram: ID da conta salvo junto, mantido ao trocar o token e mostrado no status', async () => {
+  useDeps(deps())
+  const { orca, handlers } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  const file = path.join(dataDir(), 'instagram-token.json')
+
+  await assert.rejects(handlers.get('instagram.saveToken')!({ userId: '17841400000000000' }), /salve o token antes/)
+
+  let view = (await handlers.get('instagram.saveToken')!({ token: 'EAA1', userId: '17841400000000000' })) as Record<string, unknown>
+  assert.equal(view.instagramUserId, '17841400000000000')
+  // Token novo sem ID: o ID fica.
+  await handlers.get('instagram.saveToken')!({ token: 'EAA2', userId: '' })
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { token: 'EAA2', savedAt: 1_700_000_000, userId: '17841400000000000' })
+  // Só o ID: o token fica.
+  view = (await handlers.get('instagram.saveToken')!({ token: '', userId: '17841400000000001' })) as Record<string, unknown>
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).token, 'EAA2')
+  assert.equal(view.instagramUserId, '17841400000000001')
+  await assert.rejects(handlers.get('instagram.saveToken')!({ token: 'EAA3', userId: 'abc' }), /só números/)
+
+  view = (await handlers.get('instagram.saveToken')!({ token: '' })) as Record<string, unknown>
+  assert.equal(view.instagramUserId, null)
+})
+
+test('painel: atividade do WhatsApp por período, conta do Instagram e número conectado', async () => {
+  useDeps(deps())
+  const { orca, handlers } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+
+  const urls: string[] = []
+  fetchImpl = async (url) => {
+    urls.push(url)
+    if (url.endsWith('/session')) return Response.json({ state: 'connected', phone: '5511900004820' })
+    return Response.json([])
+  }
+  await handlers.get('bridge.activity')!({ days: 30 })
+  await handlers.get('bridge.activity')!()
+  await handlers.get('instagram.account')!()
+  const now = 1_700_000_000
+  assert.ok(urls.includes(`http://127.0.0.1:8080/activity?since=${now - 30 * 86_400}`), urls.join('\n'))
+  assert.ok(urls.includes(`http://127.0.0.1:8080/activity?since=${now - 7 * 86_400}`))
+  assert.ok(urls.includes('http://127.0.0.1:8080/instagram/account'))
+
+  const view = (await handlers.get('bridge.status')!()) as Record<string, unknown>
+  assert.equal(view.session, 'connected')
+  assert.equal(view.phone, '5511900004820')
+  fetchImpl = async (url) => (url.endsWith('/session') ? Response.json({ state: 'connected', phone: 5 }) : Response.json([]))
+  assert.equal(((await handlers.get('bridge.status')!()) as Record<string, unknown>).phone, null)
+})
+
+test('atendimentos: conversas, ações e resposta pelo painel passam pela API do bridge', async () => {
+  useDeps(deps())
+  const { orca, handlers } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+
+  const calls: { route: string; body: unknown; type: string | null }[] = []
+  fetchImpl = async (url, init) => {
+    calls.push({
+      route: `${init?.method ?? 'GET'} ${url.replace('http://127.0.0.1:8080', '')}`,
+      body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
+      type: new Headers(init?.headers).get('content-type'),
+    })
+    return Response.json({ ok: true })
+  }
+  const chat = '123@lid'
+  await handlers.get('chat.list')!()
+  await handlers.get('chat.messages')!({ chat })
+  await handlers.get('chat.pause')!({ chat })
+  await handlers.get('chat.resume')!({ chat })
+  await handlers.get('chat.redeliver')!({ chat, id: 'A1' })
+  await handlers.get('chat.send')!({ chat, text: 'deixa comigo' })
+  await handlers.get('chat.read')!({ chat })
+
+  assert.deepEqual(calls, [
+    { route: 'GET /conversations', body: undefined, type: null },
+    { route: 'GET /conversations/messages?chat=123%40lid&limit=300', body: undefined, type: null },
+    { route: 'POST /conversations/pause', body: { chat }, type: 'application/json' },
+    { route: 'POST /conversations/resume', body: { chat }, type: 'application/json' },
+    { route: 'POST /conversations/redeliver', body: { chat, id: 'A1' }, type: 'application/json' },
+    { route: 'POST /messages', body: { chat, text: 'deixa comigo', origin: 'panel' }, type: 'application/json' },
+    { route: 'POST /messages/read', body: { chat }, type: 'application/json' },
+  ])
+  await assert.rejects(handlers.get('chat.pause')!({ chat: 'x' }), /conversa inválida/)
+  await assert.rejects(handlers.get('chat.send')!({ chat, text: '' }), /escreva a mensagem/)
+
+  // Registro de atendimentos: ligado por padrão, a opção do painel vai para settings e ambiente.
+  assert.equal(((await handlers.get('bridge.status')!()) as { settings: Record<string, unknown> }).settings.conversationLog, true)
+  await handlers.get('bridge.saveSettings')!({ routes: '', conversationLog: false })
+  assert.equal(JSON.parse(await readFile(settingsPath(), 'utf8')).conversationLog, false)
+  assert.equal(spawned.at(-1)!.env.CONVERSATION_LOG, 'false')
+})
+
+test('instagram: contas com grupos, bot e token próprio; a principal não sai', async () => {
+  useDeps(deps())
+  const { orca, handlers, logs } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  await handlers.get('bridge.saveSettings')!({ routes: 'https://bot-a/hook | 5511999990000', instagram: true })
+
+  fetchImpl = async (url) => {
+    if (url.endsWith('/groups')) return Response.json([{ jid: '1203@g.us', name: 'Projeto Loja' }])
+    if (url.endsWith('/instagram/accounts')) return Response.json([{ id: 'loja', username: 'loja_ig' }])
+    throw new Error('sem rede')
+  }
+  const before = spawned.length
+  const view = (await handlers.get('instagram.saveAccount')!({
+    name: 'Loja',
+    niche: 'moda',
+    hashtags: '#moda look',
+    groups: ['1203@g.us'],
+    bot: 0,
+    token: 'EAAloja',
+    userId: '17841400000000001',
+  })) as { accounts: Record<string, unknown>[]; bots: unknown[] }
+  assert.ok(spawned.length > before, 'salvar reinicia o bridge')
+
+  const file = path.join(dataDir(), 'instagram-accounts.json')
+  const saved = JSON.parse(await readFile(file, 'utf8'))
+  assert.deepEqual(saved.accounts.map((a: { id: string }) => a.id), ['principal', 'loja'])
+  assert.equal(saved.accounts[1].botUrl, 'https://bot-a/hook')
+  assert.ok(restricted.includes(file))
+  const token = path.join(dataDir(), 'instagram', 'loja', 'instagram-token.json')
+  assert.deepEqual(JSON.parse(await readFile(token, 'utf8')), {
+    token: 'EAAloja',
+    savedAt: 1_700_000_000,
+    userId: '17841400000000001',
+  })
+  assert.ok(!logs.some((l) => l.includes('EAAloja')), 'o token nunca vai para o log')
+
+  const loja = view.accounts[1]
+  assert.equal(loja.bot, 0)
+  assert.equal(loja.hasToken, true)
+  assert.equal(loja.username, 'loja_ig')
+  assert.deepEqual(loja.groups, [{ jid: '1203@g.us', name: 'Projeto Loja' }])
+  assert.equal(JSON.stringify(view).includes('https://bot-a'), false, 'a URL do bot não vai ao painel')
+  assert.deepEqual(view.bots, [{ index: 0, numbers: ['5511999990000'] }])
+
+  await assert.rejects(handlers.get('instagram.deleteAccount')!({ id: 'principal' }), /principal/)
+  const after = (await handlers.get('instagram.deleteAccount')!({ id: 'loja' })) as { accounts: unknown[] }
+  assert.equal(after.accounts.length, 1)
+  await assert.rejects(stat(token))
+})
+
+test('instagram: cada conta fala com as rotas dela; a principal, com as de sempre', async () => {
+  useDeps(deps())
+  const { orca, handlers } = fakeOrca()
+  activate(orca)
+  await flush(logsOf(orca))
+  const calls: string[] = []
+  fetchImpl = async (url, init) => {
+    calls.push(`${init?.method ?? 'GET'} ${url}`)
+    return Response.json([])
+  }
+  await handlers.get('instagram.posts')!({ account: 'loja' })
+  await handlers.get('instagram.account')!({ account: 'loja' })
+  await handlers.get('instagram.cancel')!({ account: 'loja', id: 'ig1' })
+  await handlers.get('instagram.publishNow')!({ account: 'loja', id: 'ig2' })
+  await handlers.get('instagram.posts')!({ account: 'principal' })
+  assert.deepEqual(calls, [
+    'GET http://127.0.0.1:8080/instagram/loja/posts',
+    'GET http://127.0.0.1:8080/instagram/loja/account',
+    'DELETE http://127.0.0.1:8080/instagram/loja/posts/ig1',
+    'POST http://127.0.0.1:8080/instagram/loja/posts/ig2/publish',
+    'GET http://127.0.0.1:8080/instagram/posts',
+  ])
+  await assert.rejects(handlers.get('instagram.posts')!({ account: '../x' }), /conta inválida/)
+})
+
+test('números de WhatsApp: adicionar, configurar, conversar, apagar base e remover', async () => {
+  useDeps(deps())
+  const { orca, handlers, logs } = fakeOrca()
+  await mkdir(dataDir(), { recursive: true })
+  await writeFile(settingsPath(), JSON.stringify({ routes: [{ webhookUrl: 'https://bot/principal', numbers: ['*'] }] }))
+  activate(orca)
+  await flush(logsOf(orca))
+  assert.equal(spawned.length, 1)
+  assert.equal(spawned[0].env.WHATSAPP_CONNECTIONS, undefined)
+
+  const urls: string[] = []
+  fetchImpl = async (url) => {
+    urls.push(url)
+    if (url.endsWith('/session')) {
+      return url.includes(':8080') ? Response.json({ state: 'connected', phone: '5511' }) : Response.json({ state: 'awaiting_pairing' })
+    }
+    if (url.endsWith('/pairing')) return new Response('<svg>qr</svg>')
+    return Response.json([])
+  }
+
+  await assert.rejects(handlers.get('whatsapp.addConnection')!({ name: ' ' }), /nome/)
+  const added = (await handlers.get('whatsapp.addConnection')!({ name: 'Loja' })) as { id: string; connections: Record<string, unknown>[] }
+  assert.equal(added.id, 'loja')
+  assert.deepEqual(
+    added.connections.map((c) => [c.id, c.session, c.running]),
+    [
+      ['principal', 'connected', true],
+      ['loja', 'awaiting_pairing', true],
+    ],
+  )
+  // Backup do settings antes da mudança, com as rotas de antes.
+  const backup = JSON.parse(await readFile(`${settingsPath()}.bak`, 'utf8'))
+  assert.equal(backup.whatsappConnections, undefined)
+  assert.equal(backup.routes[0].webhookUrl, 'https://bot/principal')
+
+  const main = spawned.filter((c) => c.env.CONNECTION_ID === undefined).at(-1)!
+  assert.deepEqual(JSON.parse(main.env.WHATSAPP_CONNECTIONS), [{ id: 'loja', name: 'Loja', bind: '127.0.0.1:8081' }])
+  assert.equal(main.env.WHATSAPP_SESSION_DB, path.join(dataDir(), 'whatsapp-session.db'))
+  const loja = spawned.filter((c) => c.env.CONNECTION_ID === 'loja').at(-1)!
+  const lojaDir = path.join(dataDir(), 'whatsapp', 'loja')
+  assert.equal(loja.env.WHATSAPP_SESSION_DB, path.join(lojaDir, 'whatsapp-session.db'))
+  assert.equal(loja.env.HTTP_BIND, '127.0.0.1:8081')
+  assert.equal(loja.env.WEBHOOK_ROUTES, undefined)
+  assert.ok((await stat(lojaDir)).isDirectory())
+  assert.ok(logs.some((l) => l.includes('iniciando o número loja com 0 rota(s)')))
+
+  // Status e QR do número novo.
+  const view = (await handlers.get('bridge.status')!({ connection: 'loja' })) as Record<string, unknown>
+  assert.deepEqual(view.connection, { id: 'loja', name: 'Loja', main: false })
+  assert.equal(view.qrSvg, '<svg>qr</svg>')
+  assert.equal(view.running, true)
+  assert.equal((view.settings as { instagram: boolean }).instagram, false)
+  await assert.rejects(handlers.get('bridge.status')!({ connection: 'nada' }).then((v) => {
+    throw new Error((v as { error: string }).error)
+  }), /desconhecida: nada/)
+
+  // Configurar o número novo não mexe no principal; Instagram não liga nele.
+  await handlers.get('bridge.saveSettings')!({ connection: 'loja', routes: 'https://bot/loja | *', knowledgeBase: true, instagram: true })
+  const saved = JSON.parse(await readFile(settingsPath(), 'utf8'))
+  assert.equal(saved.routes[0].webhookUrl, 'https://bot/principal')
+  assert.equal(saved.channels.instagram.enabled, false)
+  assert.equal(saved.whatsappConnections[0].routes[0].webhookUrl, 'https://bot/loja')
+  const lojaNow = spawned.filter((c) => c.env.CONNECTION_ID === 'loja').at(-1)!
+  assert.equal(lojaNow.env.KNOWLEDGE_DIR, path.join(lojaDir, 'knowledge'))
+  assert.equal(lojaNow.env.CONNECTION_NAME, 'Loja')
+
+  // Pedidos do painel vão direto ao processo do número.
+  urls.length = 0
+  await handlers.get('chat.list')!({ connection: 'loja' })
+  await handlers.get('chat.send')!({ connection: 'loja', chat: '1@s.whatsapp.net', text: 'oi' })
+  await handlers.get('chat.list')!()
+  await handlers.get('whatsapp.groups')!({ connection: 'loja' })
+  await handlers.get('bridge.activity')!({ connection: 'loja', days: 1 })
+  assert.deepEqual(
+    urls.map((u) => new URL(u).port + new URL(u).pathname),
+    ['8081/conversations', '8081/messages', '8080/conversations', '8081/groups', '8081/activity'],
+  )
+
+  // Base de conhecimento separada.
+  await mkdir(path.join(lojaDir, 'knowledge'), { recursive: true })
+  await writeFile(path.join(lojaDir, 'knowledge', 'a.jsonl'), '{}')
+  assert.equal(((await handlers.get('bridge.status')!({ connection: 'loja' })) as { knowledgeChats: number }).knowledgeChats, 1)
+  assert.equal(((await handlers.get('bridge.status')!()) as { knowledgeChats: number }).knowledgeChats, 0)
+  await assert.rejects(handlers.get('bridge.deleteKnowledge')!({ connection: 'loja' }), /desligue/)
+  await handlers.get('bridge.saveSettings')!({ connection: 'loja', routes: '', knowledgeBase: false })
+  await handlers.get('bridge.deleteKnowledge')!({ connection: 'loja' })
+  assert.ok(logs.some((l) => l === 'base de conhecimento do número loja apagada'))
+
+  // O log do processo do número sai com o id dele na frente.
+  const exited = spawned.filter((c) => c.env.CONNECTION_ID === 'loja').at(-1)!
+  exited.exit?.(1)
+  assert.ok(logs.some((l) => l.startsWith('[loja] ')))
+
+  // Parar para todos; remover tira o processo, mas deixa os arquivos.
+  await handlers.get('bridge.stop')!({ connection: 'loja' })
+  assert.ok(spawned.filter((c) => c !== exited).every((c) => c.killed))
+  await assert.rejects(handlers.get('whatsapp.removeConnection')!({}), /principal não pode/)
+  const after = (await handlers.get('whatsapp.removeConnection')!({ connection: 'loja' })) as { id: string }[]
+  assert.deepEqual(after.map((c) => c.id), ['principal'])
+  assert.deepEqual(JSON.parse(await readFile(settingsPath(), 'utf8')).whatsappConnections, [])
+  assert.ok((await stat(path.join(lojaDir, 'whatsapp-session.db')).catch(() => null)) === null)
+  assert.ok((await stat(lojaDir)).isDirectory())
+  assert.ok(spawned.filter((c) => c.env.CONNECTION_ID === 'loja' && c !== exited).every((c) => c.killed))
 })

@@ -54,7 +54,11 @@ impl SentLog {
             id: id.to_string(),
             chat: chat.to_string(),
             ts,
-            image: kind == SentKind::Image,
+            // Foto e vídeo: não dá para editar o texto, só apagar.
+            image: matches!(
+                kind,
+                SentKind::Image | SentKind::Video | SentKind::Interactive
+            ),
         });
         if let Err(e) = self.save(&records) {
             tracing::warn!("não foi possível gravar {}: {e}", self.path.display());
@@ -68,6 +72,14 @@ impl SentLog {
         let tmp = self.path.with_extension("json.tmp");
         fs::write(&tmp, serde_json::to_string(records)?)?;
         fs::rename(&tmp, &self.path)
+    }
+
+    /// O bridge enviou uma mensagem com este id?
+    pub fn contains(&self, id: &str) -> bool {
+        self.records
+            .lock()
+            .map(|records| records.iter().any(|r| r.id == id))
+            .unwrap_or(false)
     }
 
     /// A mensagem `id` enviada para uma das conversas `chats`.

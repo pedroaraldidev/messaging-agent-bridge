@@ -11,6 +11,12 @@ export type Route = {
   numbers: string[]
 }
 
+/** Canais além do WhatsApp (que está sempre ligado). Cada um liga e desliga sozinho. */
+export type Channels = {
+  /** Publicar e agendar posts no Instagram (conta profissional, API oficial da Meta). */
+  instagram: { enabled: boolean }
+}
+
 export type Settings = {
   /** Programa do bridge: nome no PATH ou caminho absoluto. */
   binary: string
@@ -29,7 +35,44 @@ export type Settings = {
   knowledgeBase: boolean
   /** Quando o bot responde numa conversa, marcar como lidas (tiques azuis) as mensagens dela. */
   markReadOnReply: boolean
+  /**
+   * Registro de atendimentos para o painel: o texto das conversas com os bots, por 30 dias, só
+   * nesta máquina (`conversations.jsonl` ao lado da sessão).
+   */
+  conversationLog: boolean
+  channels: Channels
+  /**
+   * Outros números de WhatsApp. Cada um é uma conexão com processo, sessão, rotas, base de
+   * conhecimento e atendimentos próprios, em `<pasta de dados>/whatsapp/<id>`. A conexão de sempre
+   * (`principal`) é a de cima: usa os campos acima e a pasta de dados.
+   */
+  whatsappConnections: WhatsAppConnection[]
 }
+
+/** Id da conexão de WhatsApp de sempre. */
+export const MAIN_CONNECTION = 'principal'
+
+/** Configuração de um número de WhatsApp além do principal. */
+export type WhatsAppConnection = {
+  /** Letras minúsculas, dígitos e `-`; nome da pasta e valor de `connection` na API. */
+  id: string
+  /** Nome no painel. */
+  name: string
+  /** Porta da API do processo deste número (sempre em 127.0.0.1). */
+  port: number
+  routes: Route[]
+  sendIntervalSecs: number
+  sendJitterSecs: number
+  knowledgeBase: boolean
+  markReadOnReply: boolean
+  conversationLog: boolean
+}
+
+/** Os campos de configuração que cada conexão tem para si. */
+export type ConnectionFields = Pick<
+  Settings,
+  'routes' | 'sendIntervalSecs' | 'sendJitterSecs' | 'knowledgeBase' | 'markReadOnReply' | 'conversationLog'
+>
 
 export const DEFAULT_SETTINGS: Settings = {
   binary: 'messaging-agent-bridge',
@@ -39,6 +82,9 @@ export const DEFAULT_SETTINGS: Settings = {
   sendJitterSecs: 20,
   knowledgeBase: false,
   markReadOnReply: true,
+  conversationLog: true,
+  channels: { instagram: { enabled: false } },
+  whatsappConnections: [],
 }
 
 /** Valida o conteúdo de settings.json. Lança erro com uma mensagem para o usuário. */
@@ -59,7 +105,120 @@ export function normalizeSettings(input: unknown): Settings {
     sendJitterSecs: seconds(raw.sendJitterSecs, 'sendJitterSecs', DEFAULT_SETTINGS.sendJitterSecs),
     knowledgeBase: raw.knowledgeBase === true,
     markReadOnReply: raw.markReadOnReply !== false,
+    conversationLog: raw.conversationLog !== false,
+    channels: { instagram: { enabled: channelEnabled(raw.channels, 'instagram') } },
+    whatsappConnections: connectionsFrom(raw.whatsappConnections, bind),
   }
+}
+
+export function validConnectionId(id: string): boolean {
+  return /^[a-z0-9-]{1,40}$/.test(id)
+}
+
+/** `whatsappConnections` de settings.json. Ids e portas não se repetem nem batem com o principal. */
+function connectionsFrom(input: unknown, mainBind: string): WhatsAppConnection[] {
+  if (!Array.isArray(input)) return []
+  const ids = new Set<string>([MAIN_CONNECTION])
+  const ports = new Set<number>([Number(mainBind.split(':')[1])])
+  return input.map((item) => {
+    const raw = typeof item === 'object' && item !== null ? (item as Record<string, unknown>) : {}
+    const id = text(raw.id) ?? ''
+    if (!validConnectionId(id)) throw new Error(`conexão de WhatsApp com id inválido: "${id}"`)
+    if (ids.has(id)) throw new Error(`conexão de WhatsApp repetida: ${id}`)
+    ids.add(id)
+    const port = Number(raw.port)
+    if (!Number.isInteger(port) || port < 1024 || port > 65_535 || ports.has(port)) {
+      throw new Error(`a conexão ${id} precisa de uma porta só dela, de 1024 a 65535`)
+    }
+    ports.add(port)
+    return {
+      id,
+      name: text(raw.name) ?? id,
+      port,
+      routes: Array.isArray(raw.routes) ? routesFrom(raw.routes) : [],
+      sendIntervalSecs: seconds(raw.sendIntervalSecs, 'sendIntervalSecs', DEFAULT_SETTINGS.sendIntervalSecs),
+      sendJitterSecs: seconds(raw.sendJitterSecs, 'sendJitterSecs', DEFAULT_SETTINGS.sendJitterSecs),
+      knowledgeBase: raw.knowledgeBase === true,
+      markReadOnReply: raw.markReadOnReply !== false,
+      conversationLog: raw.conversationLog !== false,
+    }
+  })
+}
+
+/** Pasta de um número além do principal: sessão, base de conhecimento, atendimentos e mídia. */
+export function connectionDirFor(dataDir: string, id: string): string {
+  return path.join(dataDir, 'whatsapp', id)
+}
+
+/**
+ * Uma conexão nova a partir do nome do painel: id tirado do nome (sem repetir) e a próxima porta
+ * livre depois da do principal.
+ */
+export function newConnection(settings: Settings, name: string): WhatsAppConnection {
+  const clean = name.trim()
+  if (clean === '') throw new Error('dê um nome para a conexão')
+  if (clean.length > 60) throw new Error('nome grande demais (até 60 letras)')
+  const base =
+    clean
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 30) || 'whatsapp'
+  const taken = new Set([MAIN_CONNECTION, ...settings.whatsappConnections.map((c) => c.id)])
+  let id = base
+  for (let n = 2; taken.has(id); n++) id = `${base}-${n}`
+  const used = new Set([Number(settings.bind.split(':')[1]), ...settings.whatsappConnections.map((c) => c.port)])
+  let port = Number(settings.bind.split(':')[1]) + 1
+  while (used.has(port)) port++
+  return {
+    id,
+    name: clean,
+    port,
+    routes: [],
+    sendIntervalSecs: DEFAULT_SETTINGS.sendIntervalSecs,
+    sendJitterSecs: DEFAULT_SETTINGS.sendJitterSecs,
+    knowledgeBase: false,
+    markReadOnReply: true,
+    conversationLog: true,
+  }
+}
+
+/**
+ * Configuração do processo de um número além do principal, no formato de `Settings`, para
+ * `bridgeEnv`. O Instagram só roda no principal.
+ */
+export function connectionSettings(settings: Settings, connection: WhatsAppConnection): Settings {
+  return {
+    ...settings,
+    bind: `127.0.0.1:${connection.port}`,
+    routes: connection.routes,
+    sendIntervalSecs: connection.sendIntervalSecs,
+    sendJitterSecs: connection.sendJitterSecs,
+    knowledgeBase: connection.knowledgeBase,
+    markReadOnReply: connection.markReadOnReply,
+    conversationLog: connection.conversationLog,
+    channels: { instagram: { enabled: false } },
+    whatsappConnections: [],
+  }
+}
+
+/** Troca os campos de uma conexão (o principal fica nos campos de cima de `Settings`). */
+export function withConnectionFields(settings: Settings, id: string, fields: ConnectionFields): Settings {
+  if (id === MAIN_CONNECTION) return { ...settings, ...fields }
+  if (!settings.whatsappConnections.some((c) => c.id === id)) throw new Error(`conexão desconhecida: ${id}`)
+  return {
+    ...settings,
+    whatsappConnections: settings.whatsappConnections.map((c) => (c.id === id ? { ...c, ...fields } : c)),
+  }
+}
+
+/** `channels.<nome>.enabled === true` em settings.json. Ausente: desligado. */
+function channelEnabled(channels: unknown, name: string): boolean {
+  if (typeof channels !== 'object' || channels === null) return false
+  const channel = (channels as Record<string, unknown>)[name]
+  return typeof channel === 'object' && channel !== null && (channel as Record<string, unknown>).enabled === true
 }
 
 /** Pasta da base de conhecimento, dentro da pasta de dados do plugin. */
@@ -149,7 +308,17 @@ export function dataDirFor(
  */
 export function bridgeEnv(
   settings: Settings,
-  secrets: { apiToken: string; webhookToken: string | null; sessionDb: string; knowledgeDir?: string },
+  secrets: {
+    apiToken: string
+    webhookToken: string | null
+    sessionDb: string
+    knowledgeDir?: string
+    instagramTokenFile?: string
+    /** Quem é este processo; sem isso, o bridge se apresenta como `principal`. */
+    connection?: { id: string; name: string }
+    /** Os outros números, para o principal repassar os pedidos com `connection`. */
+    peers?: { id: string; name: string; bind: string }[]
+  },
 ): Record<string, string> {
   const env: Record<string, string> = {
     MODE: 'http',
@@ -160,6 +329,7 @@ export function bridgeEnv(
     SEND_INTERVAL_SECS: String(settings.sendIntervalSecs),
     SEND_JITTER_SECS: String(settings.sendJitterSecs),
     MARK_READ_ON_REPLY: settings.markReadOnReply ? 'true' : 'false',
+    CONVERSATION_LOG: settings.conversationLog ? 'true' : 'false',
   }
   if (settings.routes.length > 0) {
     env.WEBHOOK_ROUTES = JSON.stringify(
@@ -167,8 +337,17 @@ export function bridgeEnv(
     )
   }
   if (secrets.webhookToken) env.WEBHOOK_TOKEN = secrets.webhookToken
+  if (secrets.connection) {
+    env.CONNECTION_ID = secrets.connection.id
+    if (secrets.connection.name !== '') env.CONNECTION_NAME = secrets.connection.name
+  }
+  if (secrets.peers && secrets.peers.length > 0) env.WHATSAPP_CONNECTIONS = JSON.stringify(secrets.peers)
   // Desligada, a variável não existe: o bridge não grava nada.
   if (settings.knowledgeBase && secrets.knowledgeDir) env.KNOWLEDGE_DIR = secrets.knowledgeDir
+  // Canal Instagram: o bridge só o liga com a variável; o token fica no arquivo, não no ambiente.
+  if (settings.channels.instagram.enabled && secrets.instagramTokenFile) {
+    env.INSTAGRAM_TOKEN_FILE = secrets.instagramTokenFile
+  }
   return env
 }
 
@@ -190,4 +369,11 @@ function normalizeNumbers(values: unknown[]): string[] {
 
 function text(value: unknown): string | null {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
+}
+
+/** Dias de atividade pedidos pelo painel: de 1 a 90, padrão 7. */
+export function activityDays(input: unknown): number {
+  const raw = typeof input === 'object' && input !== null ? (input as Record<string, unknown>).days : undefined
+  const days = Number(raw)
+  return Number.isInteger(days) && days >= 1 && days <= 90 ? days : 7
 }

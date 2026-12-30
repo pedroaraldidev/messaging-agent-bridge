@@ -3,6 +3,7 @@
 
 mod media;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -20,12 +21,18 @@ use whatsapp_rust::{
 };
 
 use crate::application::error::AppError;
-use crate::application::ports::WhatsAppSessionPort;
+use crate::application::ports::{ChannelPort, WhatsAppSessionPort};
+use crate::domain::channel::{ChannelKind, ChannelState, ChannelStatus, Feature};
 use crate::domain::chat::phone_digits;
-use crate::domain::contact::Contact;
-use crate::domain::message::{Content, IncomingMessage, OutgoingImage, SentKind, SentMessage};
+use crate::domain::contact::{Contact, Group};
+use crate::domain::message::{
+    Content, IncomingMessage, OutgoingButtons, OutgoingImage, OutgoingVideo, ReplyEvent, SentKind,
+    SentMessage,
+};
 use crate::domain::session::{SessionSnapshot, SessionState};
+use crate::infra::activity::{ActivityEvent, ActivityKind, ActivityLog};
 use crate::infra::contacts::ContactBook;
+use crate::infra::conversations::ConversationLog;
 use crate::infra::knowledge::{KnowledgeEntry, KnowledgeStore, Source};
 use crate::infra::sent_log::SentLog;
 
@@ -44,12 +51,22 @@ pub struct WhatsAppRustSession {
     /// Cliente do whatsapp-rust, preenchido quando conecta. Usado para enviar.
     client: Arc<Mutex<Option<Arc<Client>>>>,
     incoming: broadcast::Sender<IncomingMessage>,
+    /// Cliques e textos para a aprovação de posts (inclusive do próprio número).
+    replies: broadcast::Sender<ReplyEvent>,
+    /// Conversas cujas fotos e vídeos também vão em `replies`, já baixados (o grupo de
+    /// aprovação, onde uma foto com "story" na legenda vira post).
+    media_chats: Arc<Mutex<HashSet<String>>>,
     /// Base de conhecimento local, quando o dono liga a opção. `None`: nada é gravado.
     knowledge: Option<Arc<KnowledgeStore>>,
     /// Nomes para a busca de contatos, em `contacts.json` ao lado da sessão.
     contacts: Arc<ContactBook>,
     /// Mensagens enviadas pelo bridge, em `sent-messages.json` ao lado da sessão.
     sent: Arc<SentLog>,
+    /// Atividade para o painel (só tipo, hora e conversa), em `activity.jsonl` ao lado da sessão.
+    activity: Arc<ActivityLog>,
+    /// Registro do atendimento (painel), para anotar o que o dono escreve pelo celular nas
+    /// conversas com os bots. `None`: desligado.
+    conversations: Option<Arc<ConversationLog>>,
 }
 
 /// Dias de histórico pedidos na pareação com a base de conhecimento ligada (o WhatsApp corta no
@@ -59,8 +76,13 @@ const FULL_SYNC_DAYS: u32 = 3650;
 impl WhatsAppRustSession {
     pub fn new(db_path: PathBuf) -> Self {
         let (incoming, _) = broadcast::channel(INCOMING_CAPACITY);
+        let (replies, _) = broadcast::channel(INCOMING_CAPACITY);
         let contacts = Arc::new(ContactBook::open(db_path.with_file_name("contacts.json")));
         let sent = Arc::new(SentLog::open(db_path.with_file_name("sent-messages.json")));
+        let activity = Arc::new(ActivityLog::open(
+            db_path.with_file_name("activity.jsonl"),
+            unix_now(),
+        ));
         Self {
             media_dir: db_path.with_file_name("media"),
             db_path,
@@ -68,16 +90,52 @@ impl WhatsAppRustSession {
             handle: Mutex::new(None),
             client: Arc::new(Mutex::new(None)),
             incoming,
+            replies,
+            media_chats: Arc::default(),
             knowledge: None,
             contacts,
             sent,
+            activity,
+            conversations: None,
         }
+    }
+
+    /// Atividade a partir de `since` (segundos Unix), até `limit` eventos.
+    pub fn activity_since(&self, since: i64, limit: usize) -> Vec<ActivityEvent> {
+        self.activity.since(since, limit)
+    }
+
+    /// Telefone (só dígitos) do número conectado, quando a sessão já sabe.
+    pub fn own_phone(&self) -> Option<String> {
+        let client = self.client.lock().ok()?.clone()?;
+        client.pn().map(|jid| jid.user.to_string())
     }
 
     /// Liga a base de conhecimento: grava o histórico sincronizado e as mensagens novas em
     /// `dir`, e pede o histórico completo na próxima pareação.
     pub fn with_knowledge(mut self, dir: PathBuf) -> Self {
         self.knowledge = Some(Arc::new(KnowledgeStore::new(dir)));
+        self
+    }
+
+    /// Grupo de projeto: passa a mandar em `replies` as fotos e os vídeos dele (baixados), e o que
+    /// o dono escreve lá pelo celular também vai ao bot.
+    pub fn watch_media_in(&self, chat: &str) {
+        if let Ok(mut chats) = self.media_chats.lock() {
+            chats.insert(chat.to_string());
+        }
+    }
+
+    /// Põe uma mensagem na fila das recebidas, como se tivesse chegado (vai ao bot pela rota da
+    /// conversa). É assim que o bridge conta ao bot de um grupo que pediram ajuste num post.
+    pub fn inject(&self, message: IncomingMessage) {
+        let _ = self.incoming.send(message);
+    }
+
+    /// Liga o registro do atendimento: o que o dono escrever pelo celular numa conversa com um
+    /// bot também aparece no painel.
+    pub fn with_conversations(mut self, log: Arc<ConversationLog>) -> Self {
+        self.conversations = Some(log);
         self
     }
 
@@ -96,6 +154,89 @@ fn text_of(message: &wa::Message) -> Option<String> {
         .conversation
         .clone()
         .or_else(|| message.extended_text_message.text.clone())
+        .or_else(|| button_reply(message))
+}
+
+/// Id do botão ou da linha de lista clicada, se a mensagem for um clique.
+fn button_reply_id(message: &wa::Message) -> Option<String> {
+    use wa::message::interactive_response_message::InteractiveResponseMessage as Flow;
+    let message = base_message(message);
+    if let Some(reply) = message.interactive_response_message.as_option() {
+        return match &reply.interactive_response_message {
+            Some(Flow::NativeFlowResponseMessage(flow)) => flow
+                .params_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+                .and_then(|params| params["id"].as_str().map(str::to_string)),
+            _ => None,
+        };
+    }
+    if let Some(reply) = message.template_button_reply_message.as_option() {
+        return reply.selected_id.clone();
+    }
+    if let Some(reply) = message.buttons_response_message.as_option() {
+        return reply.selected_button_id.clone();
+    }
+    message
+        .list_response_message
+        .as_option()
+        .and_then(|reply| reply.single_select_reply.selected_row_id.clone())
+}
+
+/// Clique num botão ou numa lista: vira o texto do botão (o que a pessoa "respondeu"), ou o id
+/// quando o texto não vem.
+fn button_reply(message: &wa::Message) -> Option<String> {
+    use wa::message::buttons_response_message::Response;
+    use wa::message::interactive_response_message::InteractiveResponseMessage as Flow;
+    let filled = |text: Option<String>| text.filter(|t| !t.trim().is_empty());
+    if let Some(reply) = message.interactive_response_message.as_option() {
+        let id = match &reply.interactive_response_message {
+            Some(Flow::NativeFlowResponseMessage(flow)) => flow
+                .params_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+                .and_then(|params| params["id"].as_str().map(str::to_string)),
+            _ => None,
+        };
+        tracing::info!(id = id.as_deref().unwrap_or("-"), "clique em botão");
+        return filled(reply.body.text.clone()).or(id);
+    }
+    if let Some(reply) = message.template_button_reply_message.as_option() {
+        return filled(reply.selected_display_text.clone()).or(reply.selected_id.clone());
+    }
+    if let Some(reply) = message.buttons_response_message.as_option() {
+        let text = match &reply.response {
+            Some(Response::SelectedDisplayText(text)) => Some(text.clone()),
+            _ => None,
+        };
+        return filled(text).or(reply.selected_button_id.clone());
+    }
+    if let Some(reply) = message.list_response_message.as_option() {
+        return filled(reply.title.clone()).or(reply.single_select_reply.selected_row_id.clone());
+    }
+    None
+}
+
+/// Tipo da mídia de uma mensagem (para o painel), quando ela tem uma.
+fn media_label(message: &wa::Message) -> Option<&'static str> {
+    let message = base_message(message);
+    if message.image_message.as_option().is_some() {
+        Some("image")
+    } else if message.video_message.as_option().is_some() {
+        Some("video")
+    } else if let Some(audio) = message.audio_message.as_option() {
+        Some(if audio.ptt == Some(true) {
+            "voice"
+        } else {
+            "audio"
+        })
+    } else if message.document_message.as_option().is_some() {
+        Some("document")
+    } else if message.sticker_message.as_option().is_some() {
+        Some("sticker")
+    } else {
+        None
+    }
 }
 
 /// Mensagem de verdade dentro dos envelopes do WhatsApp: enviada de outro aparelho deste
@@ -204,6 +345,8 @@ fn message_kinds(message: &wa::Message) -> Vec<&'static str> {
         interactive_message,
         buttons_response_message,
         list_response_message,
+        interactive_response_message,
+        template_button_reply_message,
     );
     kinds
 }
@@ -220,12 +363,19 @@ async fn content_of(ctx: &MessageContext, media_dir: &Path) -> Option<Content> {
 const STATUS_BROADCAST: &str = "status@broadcast";
 
 /// Repassa só mensagens de conversas, recebidas de outras pessoas, com texto ou mídia.
+// Recebe as dependências da sessão uma a uma (canais, registros, pastas); agrupar não ajudaria.
+#[allow(clippy::too_many_arguments)]
 async fn forward(
     tx: &broadcast::Sender<IncomingMessage>,
+    replies: &broadcast::Sender<ReplyEvent>,
+    media_chats: &Mutex<HashSet<String>>,
+    sent: &SentLog,
+    activity: &ActivityLog,
     ctx: &MessageContext,
     media_dir: &Path,
     knowledge: Option<&Arc<KnowledgeStore>>,
     contacts: &ContactBook,
+    conversations: Option<&Arc<ConversationLog>>,
 ) {
     let source = &ctx.info.source;
     let chat = source.chat.to_string();
@@ -255,7 +405,63 @@ async fn forward(
     {
         remember_live(store, ctx).await;
     }
-    if source.is_from_me {
+    // Foto ou vídeo numa conversa vigiada (o grupo de aprovação): baixa uma vez só, para a
+    // aprovação e, se for o caso, para o webhook. O que o próprio bridge mandou (as prévias)
+    // não volta.
+    let watched = media_chats.lock().is_ok_and(|chats| chats.contains(&chat))
+        && !(source.is_from_me && sent.contains(&ctx.info.id));
+    let command_media = if watched && has_photo_or_video(&ctx.message) {
+        media::media_of(ctx, media_dir).await
+    } else {
+        None
+    };
+    // Cliques e textos vão para a aprovação de posts, inclusive os do próprio número (é assim
+    // que o dono responde na conversa consigo mesmo). Nada disso vai ao webhook por aqui.
+    if chat != STATUS_BROADCAST {
+        let button_id = button_reply_id(&ctx.message);
+        let text = text_of(&ctx.message);
+        if button_id.is_some() || text.is_some() || command_media.is_some() {
+            if button_id.is_some() {
+                activity.record(ActivityKind::ButtonClick, Some(&chat), unix_now());
+            }
+            let phone = if source.is_from_me {
+                None
+            } else {
+                sender_phone(ctx).await
+            };
+            let _ = replies.send(ReplyEvent {
+                chat: chat.clone(),
+                from_me: source.is_from_me,
+                sender_phone: phone,
+                sender_name: Some(ctx.info.push_name.to_string()).filter(|n| !n.is_empty()),
+                button_id,
+                text,
+                media: command_media.clone(),
+            });
+        }
+    }
+    // O dono respondendo pelo celular numa conversa do atendimento: aparece no painel. O que o
+    // próprio bridge enviou já foi anotado no envio. Num grupo de projeto, o que ele escreve vai
+    // ao bot como pedido (e é anotado assim).
+    let project_group = media_chats.lock().is_ok_and(|chats| chats.contains(&chat));
+    if source.is_from_me
+        && !is_self_chat(source)
+        && !project_group
+        && !sent.contains(&ctx.info.id)
+        && let Some(log) = conversations
+    {
+        let text = knowledge_text(&ctx.message);
+        let media = media_label(&ctx.message);
+        if text.is_some() || media.is_some() {
+            log.owner_message(&chat, &ctx.info.id, text.as_deref(), media);
+        }
+    }
+    // Do próprio número, só passa o que o dono escreve na conversa consigo mesmo (é o canal de
+    // comando dele com o bot) e nos grupos de projeto (onde ele pede posts ao bot). O que o bridge
+    // enviou não volta, para não virar laço.
+    if source.is_from_me
+        && (!(is_self_chat(source) || project_group) || sent.contains(&ctx.info.id))
+    {
         tracing::info!(id = %ctx.info.id, "ignorada: enviada por este próprio número");
         return;
     }
@@ -263,7 +469,11 @@ async fn forward(
         tracing::info!(id = %ctx.info.id, "ignorada: status do WhatsApp");
         return;
     }
-    let Some(content) = content_of(ctx, media_dir).await else {
+    let content = match command_media {
+        Some(media) => Some(Content::Media(media)),
+        None => content_of(ctx, media_dir).await,
+    };
+    let Some(content) = content else {
         tracing::info!(
             id = %ctx.info.id,
             kinds = ?message_kinds(&ctx.message),
@@ -275,6 +485,7 @@ async fn forward(
     tracing::info!(id = %ctx.info.id, sender_phone = sender_phone.as_deref().unwrap_or("-"), "telefone do remetente");
     // Sem assinante, o envio falha; é esperado quando ninguém está ouvindo.
     let push_name = ctx.info.push_name.to_string();
+    activity.record(ActivityKind::Received, Some(&chat), unix_now());
     let _ = tx.send(IncomingMessage {
         id: ctx.info.id.to_string(),
         chat,
@@ -284,6 +495,21 @@ async fn forward(
         timestamp: ctx.info.timestamp.as_secs(),
         content,
     });
+}
+
+fn has_photo_or_video(message: &wa::Message) -> bool {
+    let message = base_message(message);
+    message.image_message.as_option().is_some() || message.video_message.as_option().is_some()
+}
+
+/// Conversa do dono consigo mesmo ("Você"): a conversa é o próprio remetente.
+fn is_self_chat(source: &whatsapp_rust::wacore::types::message::MessageSource) -> bool {
+    let me = source.sender.to_non_ad();
+    source.chat.to_non_ad() == me
+        || source
+            .sender_alt
+            .as_ref()
+            .is_some_and(|alt| alt.to_non_ad() == source.chat.to_non_ad())
 }
 
 /// Telefone do remetente (só dígitos). Com endereçamento por telefone, é o próprio `sender`. Com
@@ -420,6 +646,14 @@ impl WhatsAppRustSession {
         let id = result.message_id.to_string();
         self.sent
             .record(&id, &to.to_non_ad().to_string(), unix_now(), kind);
+        let activity = match kind {
+            SentKind::Image => ActivityKind::SentImage,
+            SentKind::Video => ActivityKind::SentVideo,
+            SentKind::Interactive => ActivityKind::SentButtons,
+            SentKind::Text | SentKind::Unknown => ActivityKind::SentText,
+        };
+        self.activity
+            .record(activity, Some(&to.to_non_ad().to_string()), unix_now());
         Ok(id)
     }
 
@@ -460,6 +694,26 @@ fn update(state: &Mutex<SessionSnapshot>, value: SessionState, pairing_code: Opt
     if let Ok(mut current) = state.lock() {
         current.state = value;
         current.pairing_code = pairing_code;
+    }
+}
+
+#[async_trait]
+impl ChannelPort for WhatsAppRustSession {
+    async fn channel_status(&self) -> ChannelStatus {
+        let state = match self.snapshot().await.map(|s| s.state) {
+            Ok(SessionState::Connected) => ChannelState::Connected,
+            Ok(SessionState::AwaitingPairing) => ChannelState::AwaitingPairing,
+            _ => ChannelState::Disconnected,
+        };
+        ChannelStatus {
+            id: "whatsapp",
+            kind: ChannelKind::Whatsapp,
+            state,
+            features: vec![Feature::Messages],
+            account: None,
+            detail: (state == ChannelState::AwaitingPairing)
+                .then(|| "escaneie o QR no painel".to_string()),
+        }
     }
 }
 
@@ -511,6 +765,10 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         let on_logged_out = Arc::clone(&self.state);
         let client_slot = Arc::clone(&self.client);
         let incoming = self.incoming.clone();
+        let replies = self.replies.clone();
+        let media_chats = Arc::clone(&self.media_chats);
+        let sent_live = Arc::clone(&self.sent);
+        let activity_live = Arc::clone(&self.activity);
         let media_dir = self.media_dir.clone();
         let knowledge = self.knowledge.clone();
         let history_store = self.knowledge.clone();
@@ -518,6 +776,7 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         let contacts_history = Arc::clone(&self.contacts);
         let contacts_agenda = Arc::clone(&self.contacts);
         let contacts_connected = Arc::clone(&self.contacts);
+        let conversations_live = self.conversations.clone();
 
         // Nome do aparelho na lista "Aparelhos conectados" do celular. Só vale na pareação inicial.
         let device_props = match &self.knowledge {
@@ -608,11 +867,28 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
             })
             .on_message(move |ctx| {
                 let tx = incoming.clone();
+                let replies = replies.clone();
+                let media_chats = Arc::clone(&media_chats);
+                let sent = Arc::clone(&sent_live);
+                let activity = Arc::clone(&activity_live);
                 let media_dir = media_dir.clone();
                 let knowledge = knowledge.clone();
                 let contacts = Arc::clone(&contacts_live);
+                let conversations = conversations_live.clone();
                 async move {
-                    forward(&tx, &ctx, &media_dir, knowledge.as_ref(), &contacts).await;
+                    forward(
+                        &tx,
+                        &replies,
+                        &media_chats,
+                        &sent,
+                        &activity,
+                        &ctx,
+                        &media_dir,
+                        knowledge.as_ref(),
+                        &contacts,
+                        conversations.as_ref(),
+                    )
+                    .await;
                 }
             })
             // Histórico: só para a base de conhecimento. Não passa por `forward`, então nunca
@@ -674,6 +950,10 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         self.incoming.subscribe()
     }
 
+    fn replies(&self) -> broadcast::Receiver<ReplyEvent> {
+        self.replies.subscribe()
+    }
+
     async fn send_image(&self, chat: &str, image: OutgoingImage) -> Result<String, AppError> {
         let client = self.connected_client()?;
         let to = recipient(chat)?;
@@ -702,6 +982,67 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
             .await
     }
 
+    async fn send_video(&self, chat: &str, video: OutgoingVideo) -> Result<String, AppError> {
+        let client = self.connected_client()?;
+        let to = recipient(chat)?;
+        let upload = client
+            .upload(video.bytes, MediaType::Video, UploadOptions::new())
+            .await
+            .map_err(|e| AppError::Whatsapp(format!("enviar o vídeo ao WhatsApp: {e}")))?;
+
+        let mut clip = wa::message::VideoMessage::default();
+        clip.url = Some(upload.url);
+        clip.direct_path = Some(upload.direct_path);
+        clip.media_key = Some(upload.media_key.to_vec());
+        clip.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+        clip.file_sha256 = Some(upload.file_sha256.to_vec());
+        clip.file_length = Some(upload.file_length);
+        clip.media_key_timestamp = Some(upload.media_key_timestamp);
+        clip.mimetype = Some(video.mime.to_string());
+        clip.caption = video.caption;
+        clip.seconds = video.seconds;
+        let mut message = wa::Message::default();
+        message.video_message = clip.into();
+        self.send_and_record(&client, &to, message, SentKind::Video)
+            .await
+    }
+
+    async fn send_buttons(&self, chat: &str, buttons: OutgoingButtons) -> Result<String, AppError> {
+        use wa::message::interactive_message::{
+            self as im, NativeFlowMessage, native_flow_message::NativeFlowButton,
+        };
+        let client = self.connected_client()?;
+        let to = recipient(chat)?;
+        let mut flow = NativeFlowMessage::default();
+        flow.message_version = Some(1);
+        flow.buttons = buttons
+            .buttons
+            .iter()
+            .map(|(id, label)| {
+                let mut button = NativeFlowButton::default();
+                button.name = Some("quick_reply".into());
+                button.button_params_json =
+                    Some(serde_json::json!({ "display_text": label, "id": id }).to_string());
+                button
+            })
+            .collect();
+        let mut interactive = wa::message::InteractiveMessage::default();
+        let mut body = im::Body::default();
+        body.text = Some(buttons.text);
+        interactive.body = body.into();
+        if let Some(text) = buttons.footer {
+            let mut footer = im::Footer::default();
+            footer.text = Some(text);
+            interactive.footer = footer.into();
+        }
+        interactive.interactive_message =
+            Some(im::InteractiveMessage::NativeFlowMessage(Box::new(flow)));
+        let mut message = wa::Message::default();
+        message.interactive_message = interactive.into();
+        self.send_and_record(&client, &to, message, SentKind::Interactive)
+            .await
+    }
+
     async fn mark_read(
         &self,
         chat: &str,
@@ -715,7 +1056,33 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         client
             .mark_as_read(&chat, sender.as_ref(), &ids)
             .await
-            .map_err(|e| AppError::Whatsapp(format!("confirmar leitura: {e}")))
+            .map_err(|e| AppError::Whatsapp(format!("confirmar leitura: {e}")))?;
+        self.activity
+            .record(ActivityKind::Read, Some(&chat.to_string()), unix_now());
+        Ok(())
+    }
+
+    async fn search_groups(&self, query: &str) -> Result<Vec<Group>, AppError> {
+        let client = self.connected_client()?;
+        let groups = client
+            .groups()
+            .list_participating()
+            .await
+            .map_err(|e| AppError::Whatsapp(format!("listar grupos: {e}")))?;
+        let wanted = query.trim().to_lowercase();
+        let mut found: Vec<Group> = groups
+            .into_iter()
+            .filter_map(|g| {
+                let name = g.subject.unwrap_or_default();
+                (wanted.is_empty() || name.to_lowercase().contains(&wanted)).then(|| Group {
+                    name,
+                    jid: g.id.to_string(),
+                    members: g.participant_count,
+                })
+            })
+            .collect();
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(found)
     }
 
     async fn search_contacts(&self, query: &str, limit: usize) -> Result<Vec<Contact>, AppError> {
@@ -756,9 +1123,11 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         let mut message = wa::Message::default();
         message.conversation = Some(text.to_string());
         let result = client
-            .edit_message_raw(to, id, message, EditOptions::default())
+            .edit_message_raw(to.clone(), id, message, EditOptions::default())
             .await
             .map_err(|e| AppError::Whatsapp(format!("editar: {e}")))?;
+        self.activity
+            .record(ActivityKind::Edited, Some(&to.to_string()), unix_now());
         Ok(result.message_id.to_string())
     }
 
@@ -766,9 +1135,11 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         let client = self.connected_client()?;
         let to = recipient(chat)?.to_non_ad();
         let result = client
-            .revoke_message_raw(to, id, RevokeType::Sender)
+            .revoke_message_raw(to.clone(), id, RevokeType::Sender)
             .await
             .map_err(|e| AppError::Whatsapp(format!("apagar para todos: {e}")))?;
+        self.activity
+            .record(ActivityKind::Deleted, Some(&to.to_string()), unix_now());
         Ok(result.message_id.to_string())
     }
 }
@@ -776,6 +1147,58 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn button_and_list_clicks_become_the_chosen_text() {
+        use wa::message::{
+            ButtonsResponseMessage, InteractiveResponseMessage, ListResponseMessage,
+            TemplateButtonReplyMessage, buttons_response_message, interactive_response_message,
+            list_response_message,
+        };
+
+        let mut flow = interactive_response_message::NativeFlowResponseMessage::default();
+        flow.name = Some("quick_reply".into());
+        flow.params_json = Some(r#"{"id":"apareceu"}"#.into());
+        let mut reply = InteractiveResponseMessage::default();
+        reply.interactive_response_message = Some(
+            interactive_response_message::InteractiveResponseMessage::NativeFlowResponseMessage(
+                Box::new(flow),
+            ),
+        );
+        let mut message = wa::Message::default();
+        message.interactive_response_message = reply.clone().into();
+        // Sem texto no corpo, vale o id do botão.
+        assert_eq!(text_of(&message), Some("apareceu".to_string()));
+        let mut body = interactive_response_message::Body::default();
+        body.text = Some("Apareceu ✅".into());
+        reply.body = body.into();
+        message.interactive_response_message = reply.into();
+        assert_eq!(text_of(&message), Some("Apareceu ✅".to_string()));
+        assert!(message_kinds(&message).contains(&"interactive_response_message"));
+
+        let mut template = TemplateButtonReplyMessage::default();
+        template.selected_id = Some("t1".into());
+        let mut message = wa::Message::default();
+        message.template_button_reply_message = template.into();
+        assert_eq!(text_of(&message), Some("t1".to_string()));
+
+        let mut old = ButtonsResponseMessage::default();
+        old.selected_button_id = Some("b1".into());
+        old.response = Some(buttons_response_message::Response::SelectedDisplayText(
+            "Sim".into(),
+        ));
+        let mut message = wa::Message::default();
+        message.buttons_response_message = old.into();
+        assert_eq!(text_of(&message), Some("Sim".to_string()));
+
+        let mut row = list_response_message::SingleSelectReply::default();
+        row.selected_row_id = Some("linha-2".into());
+        let mut list = ListResponseMessage::default();
+        list.single_select_reply = row.into();
+        let mut message = wa::Message::default();
+        message.list_response_message = list.into();
+        assert_eq!(text_of(&message), Some("linha-2".to_string()));
+    }
 
     #[test]
     fn reads_plain_text_messages() {

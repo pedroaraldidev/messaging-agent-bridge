@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::{Query, Request, State};
 use axum::http::{StatusCode, header::AUTHORIZATION, header::CONTENT_TYPE};
@@ -16,25 +17,38 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::application::error::AppError;
-use crate::application::ports::WhatsAppSessionPort;
+use crate::application::ports::{AttendancePort, ChannelPort, WhatsAppSessionPort};
 use crate::application::use_cases::connect_session::ConnectSessionUseCase;
 use crate::application::use_cases::edit_message::{
     ActionDone, MessageActionError, MessageActionsUseCase,
 };
 use crate::application::use_cases::forward_to_webhook::{Audience, ForwardToWebhookUseCase, Route};
 use crate::application::use_cases::get_session_status::GetSessionStatusUseCase;
+use crate::application::use_cases::instagram_posts::InstagramPostsUseCase;
 use crate::application::use_cases::mark_read::{MarkReadUseCase, ReadTracker};
 use crate::application::use_cases::receive_messages::ReceiveMessagesUseCase;
 use crate::application::use_cases::send_image::{SendImageUseCase, load_image};
 use crate::application::use_cases::send_pacer::SendPacer;
 use crate::application::use_cases::send_text::SendTextUseCase;
-use crate::domain::contact::Contact;
-use crate::domain::message::{Content, IncomingMessage, Media, MediaKind};
+use crate::application::use_cases::send_video::{SendVideoUseCase, load_video};
+use crate::domain::channel::ChannelStatus;
+use crate::domain::contact::{Contact, Group};
+use crate::domain::message::{Content, IncomingMessage, Media, MediaKind, OutgoingButtons};
 use crate::domain::session::SessionState;
-use crate::infra::config::Config;
+use crate::infra::activity::ActivityEvent;
+use crate::infra::config::{Config, DEFAULT_CONNECTION};
+use crate::infra::conversations::{Author, ConversationLog};
+use crate::infra::instagram::GraphInstagram;
+use crate::infra::instagram::accounts as instagram_accounts;
+use crate::infra::instagram::media_host::TunnelMediaHost;
+use crate::infra::instagram::store::JsonPostStore;
 use crate::infra::webhook::HttpWebhook;
 use crate::infra::whatsapp::{WhatsAppRustSession, unix_now};
 
+mod approval;
+mod connections;
+mod conversations;
+mod instagram;
 mod qr;
 
 use qr::pairing_svg;
@@ -43,11 +57,15 @@ use qr::pairing_svg;
 const INBOX_CAPACITY: usize = 200;
 const DEFAULT_LIMIT: usize = 50;
 
+/// Posts do Instagram com a Graph API e o arquivo de posts.
+type InstagramPosts = InstagramPostsUseCase<GraphInstagram, JsonPostStore>;
+
 #[derive(Clone)]
 struct AppState {
     status: Arc<GetSessionStatusUseCase<WhatsAppRustSession>>,
     send: Arc<SendTextUseCase<WhatsAppRustSession>>,
     send_image: Arc<SendImageUseCase<WhatsAppRustSession>>,
+    send_video: Arc<SendVideoUseCase<WhatsAppRustSession>>,
     session: Arc<WhatsAppRustSession>,
     inbox: Arc<Mutex<VecDeque<IncomingMessage>>>,
     pacer: Arc<SendPacer>,
@@ -55,6 +73,16 @@ struct AppState {
     mark_read: Arc<MarkReadUseCase<WhatsAppRustSession>>,
     /// Marca as recebidas como lidas quando o bot responde na conversa.
     mark_read_on_reply: bool,
+    /// Canais ligados, na ordem em que aparecem em `GET /channels`.
+    channels: Arc<Vec<Arc<dyn ChannelPort>>>,
+    /// Canal do Instagram; `None` quando desligado.
+    instagram: Option<Arc<instagram::InstagramHub>>,
+    /// Registro do atendimento (painel); `None` com `CONVERSATION_LOG` desligado.
+    conversations: Option<Arc<ConversationLog>>,
+    /// Repasse ao webhook, para o painel reenviar uma mensagem; `None` sem rotas.
+    forward: Option<Arc<ForwardToWebhookUseCase<HttpWebhook>>>,
+    /// Esta conexão de WhatsApp e as outras (cada número roda num processo).
+    connection: Arc<connections::ConnectionInfo>,
     token: Arc<str>,
 }
 
@@ -72,12 +100,28 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         }
         None => tracing::info!("base de conhecimento desligada"),
     }
+    let conversations = if config.conversation_log {
+        tracing::info!("registro de atendimentos ligado (30 dias, só nesta máquina)");
+        Some(Arc::new(ConversationLog::open(
+            config
+                .whatsapp_session_db
+                .with_file_name("conversations.jsonl"),
+            unix_now,
+        )))
+    } else {
+        tracing::info!("registro de atendimentos desligado");
+        None
+    };
+    if let Some(log) = &conversations {
+        session = session.with_conversations(Arc::clone(log));
+    }
     let session = Arc::new(session);
     let connect = ConnectSessionUseCase::new(Arc::clone(&session));
     let status = GetSessionStatusUseCase::new(Arc::clone(&session));
     let receive = ReceiveMessagesUseCase::new(Arc::clone(&session));
     let send = SendTextUseCase::new(Arc::clone(&session));
     let send_image = SendImageUseCase::new(Arc::clone(&session));
+    let send_video = SendVideoUseCase::new(Arc::clone(&session));
     let tracker = Arc::new(ReadTracker::new());
     let mark_read = MarkReadUseCase::new(Arc::clone(&session), Arc::clone(&tracker));
 
@@ -105,9 +149,35 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         tracker,
     ));
 
+    // Contas do Instagram (e a aprovação geral) antes das rotas: os grupos de cada conta vão ao
+    // bot dela.
+    let instagram_setup = config.instagram_token_file.as_ref().map(|token_file| {
+        let global =
+            approval::ApprovalConfig::load(&token_file.with_file_name("instagram-approval.json"));
+        let mut accounts = instagram_accounts::load(token_file);
+        // Sem grupo próprio, a principal fica com o grupo geral de aprovação (como era antes).
+        if accounts[0].groups.is_empty()
+            && let Some(chat) = global.as_ref().and_then(|g| g.chat.clone())
+        {
+            accounts[0].groups.push(chat);
+        }
+        (token_file.clone(), accounts, global)
+    });
+    let bot_groups = |url: &str| -> Vec<String> {
+        instagram_setup
+            .iter()
+            .flat_map(|(_, accounts, _)| accounts.iter())
+            .filter(|a| a.bot_url.as_deref() == Some(url))
+            .flat_map(|a| a.groups.iter().cloned())
+            .collect()
+    };
+
     let mut routes = Vec::new();
+    let mut route_urls: Vec<String> = Vec::new();
     for route in &config.webhook_routes {
-        if route.numbers.is_empty() && !route.anyone {
+        let mut groups = route.groups.clone();
+        groups.extend(bot_groups(&route.url));
+        if route.numbers.is_empty() && !route.anyone && groups.is_empty() {
             tracing::warn!("uma rota de webhook não tem números: ela não recebe nenhuma mensagem");
         }
         let audience = if route.anyone {
@@ -115,12 +185,14 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
         } else {
             Audience::Numbers(route.numbers.clone())
         };
+        route_urls.push(route.url.clone());
         routes.push(Route {
             webhook: Arc::new(HttpWebhook::new(
                 route.url.clone(),
                 config.webhook_token.clone(),
             )),
             audience,
+            groups,
         });
     }
     // WEBHOOK_URL é a rota única antiga: continua valendo, depois das rotas.
@@ -136,27 +208,155 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
             }
             Audience::Numbers(config.allowed_numbers.clone())
         };
+        let groups = bot_groups(&url);
+        route_urls.push(url.clone());
         routes.push(Route {
             webhook: Arc::new(HttpWebhook::new(url, config.webhook_token.clone())),
             audience,
+            groups,
         });
     }
-    if !routes.is_empty() {
-        tracing::info!("{} rota(s) de webhook ativa(s)", routes.len());
-        let forward = ForwardToWebhookUseCase::new(routes);
-        tokio::spawn(forward.run(to_webhook));
+    // Bot de conta do Instagram que não está nas rotas: ganha uma rota só para os grupos.
+    if let Some((_, accounts, _)) = &instagram_setup {
+        for account in accounts {
+            if let Some(url) = &account.bot_url
+                && !route_urls.contains(url)
+            {
+                route_urls.push(url.clone());
+                routes.push(Route {
+                    webhook: Arc::new(HttpWebhook::new(url.clone(), config.webhook_token.clone())),
+                    audience: Audience::Numbers(Vec::new()),
+                    groups: bot_groups(url),
+                });
+            }
+        }
     }
+    let forward = if routes.is_empty() {
+        None
+    } else {
+        tracing::info!("{} rota(s) de webhook ativa(s)", routes.len());
+        let mut forward = ForwardToWebhookUseCase::new(routes);
+        // A conexão vai no webhook quando há mais de um número. Sozinho, o principal manda o
+        // corpo de sempre, sem campos novos.
+        if config.connection_id != DEFAULT_CONNECTION || !config.peers.is_empty() {
+            forward = forward.with_origin(&config.connection_id, &config.connection_name);
+        }
+        if let Some(log) = &conversations {
+            forward = forward.with_attendance(Arc::clone(log) as Arc<dyn AttendancePort>);
+        }
+        let forward = Arc::new(forward);
+        tokio::spawn(Arc::clone(&forward).run(to_webhook));
+        Some(forward)
+    };
+
+    let mut channels: Vec<Arc<dyn ChannelPort>> =
+        vec![Arc::clone(&session) as Arc<dyn ChannelPort>];
+    let instagram = match instagram_setup {
+        Some((token_file, accounts, global)) => {
+            let tunnels = &config.instagram_media_tunnels;
+            let host = if tunnels.is_empty() {
+                tracing::info!("fotos locais desligadas: só URLs https:// no Instagram");
+                None
+            } else {
+                let data_dir = token_file.parent().unwrap_or(Path::new("."));
+                let host = TunnelMediaHost::start(data_dir, tunnels.clone()).await?;
+                let names: Vec<&str> = tunnels.iter().map(|t| t.name()).collect();
+                tracing::info!(tunnels = %names.join(","), "fotos locais entregues por link público temporário");
+                Some(host)
+            };
+            let lead = global
+                .as_ref()
+                .map_or(approval::DEFAULT_LEAD_SECS, |g| g.lead_secs);
+            let single = accounts.len() == 1;
+            let mut list = Vec::new();
+            for account in accounts {
+                if let Some(dir) = account.token_file.parent()
+                    && let Err(e) = std::fs::create_dir_all(dir)
+                {
+                    tracing::warn!("pasta da conta {} do Instagram: {e}", account.id);
+                }
+                let graph = Arc::new(GraphInstagram::new(account.token_file.clone()));
+                let store = JsonPostStore::new(account.posts_file());
+                let mut posts =
+                    InstagramPostsUseCase::new(Arc::clone(&graph), store, Duration::from_secs(5));
+                if let Some(host) = &host {
+                    posts = posts.with_media_host(Arc::clone(host) as _);
+                }
+                let targets = approval::targets_for(&account, global.as_ref());
+                if targets.is_empty() {
+                    tracing::info!(account = %account.id, "aprovação de posts desligada");
+                } else {
+                    tracing::info!(
+                        account = %account.id,
+                        conversations = targets.len(),
+                        lead_minutes = lead / 60,
+                        "aprovação de posts ligada: sem permissão, não publica"
+                    );
+                    posts = posts.with_approval(
+                        Arc::new(approval::WhatsAppApproval::new(
+                            Arc::clone(&session),
+                            &account,
+                            !single,
+                            targets,
+                        )),
+                        lead,
+                    );
+                }
+                // Grupos de projeto: fotos e vídeos com "story"/"post"/"reel" viram post, e o que
+                // o dono escreve lá vai ao bot.
+                for group in &account.groups {
+                    session.watch_media_in(group);
+                }
+                let posts = Arc::new(posts);
+                tracing::info!(
+                    account = %account.id,
+                    token = posts.configured(),
+                    "conta do Instagram ligada (publicar e agendar)"
+                );
+                tokio::spawn(Arc::clone(&posts).run(unix_now));
+                if list.is_empty() {
+                    channels.push(Arc::clone(&graph) as Arc<dyn ChannelPort>);
+                }
+                list.push(Arc::new(instagram::IgAccount {
+                    config: account,
+                    posts,
+                    graph,
+                }));
+            }
+            let hub = Arc::new(instagram::InstagramHub { accounts: list });
+            tokio::spawn(approval::listen(
+                Arc::clone(&session),
+                Arc::clone(&hub),
+                global,
+            ));
+            Some(hub)
+        }
+        None => {
+            tracing::info!("canal Instagram desligado");
+            None
+        }
+    };
 
     let state = AppState {
         status: Arc::new(status),
         send: Arc::new(send),
         send_image: Arc::new(send_image),
+        send_video: Arc::new(send_video),
         session: Arc::clone(&session),
         inbox,
         pacer,
         actions: Arc::new(MessageActionsUseCase::new(Arc::clone(&session))),
         mark_read: Arc::new(mark_read),
         mark_read_on_reply: config.mark_read_on_reply,
+        channels: Arc::new(channels),
+        instagram,
+        conversations,
+        forward,
+        connection: Arc::new(connections::ConnectionInfo::new(
+            config.connection_id.clone(),
+            config.connection_name.clone(),
+            config.peers.clone(),
+        )),
         token: Arc::from(token),
     };
     let listener = tokio::net::TcpListener::bind(config.http_bind)
@@ -167,7 +367,12 @@ pub async fn bootstrap(config: &Config) -> Result<(), AppError> {
                 config.http_bind
             ))
         })?;
-    tracing::info!(bind = %config.http_bind, "API local pronta");
+    tracing::info!(
+        bind = %config.http_bind,
+        connection = %config.connection_id,
+        others = config.peers.len(),
+        "API local pronta"
+    );
 
     axum::serve(listener, router(state))
         .with_graceful_shutdown(async {
@@ -208,11 +413,24 @@ fn router(state: AppState) -> Router {
         .route("/session", get(session))
         .route("/messages", get(messages).post(send_message))
         .route("/messages/image", post(send_image_message))
+        .route("/messages/video", post(send_video_message))
+        .route("/messages/buttons", post(send_buttons_message))
         .route("/messages/read", post(read_messages))
         .route("/messages/edit", post(edit_message))
         .route("/messages/delete", post(delete_message))
         .route("/contacts", get(contacts))
+        .route("/groups", get(groups))
+        .route("/activity", get(activity))
         .route("/pairing", get(pairing))
+        .route("/channels", get(channels))
+        .merge(conversations::routes())
+        .merge(instagram::routes())
+        .route("/connections", get(connections::list))
+        // Primeiro o token (camada de fora), depois o repasse para a conexão pedida.
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            connections::route_to_connection,
+        ))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
 
     Router::new()
@@ -238,6 +456,13 @@ async fn require_token(State(state): State<AppState>, request: Request, next: Ne
 #[derive(Serialize)]
 struct SessionBody {
     state: &'static str,
+    /// Id da conexão de WhatsApp (`principal` para a de sempre).
+    connection: String,
+    #[serde(rename = "connectionName", skip_serializing_if = "String::is_empty")]
+    connection_name: String,
+    /// Número conectado (só dígitos), quando a sessão já sabe.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phone: Option<String>,
 }
 
 /// QR de pareamento em SVG, enquanto a sessão espera ser pareada. 404 quando não há QR.
@@ -252,6 +477,15 @@ async fn pairing(State(state): State<AppState>) -> Result<Response, ApiError> {
     Ok(([(CONTENT_TYPE, "image/svg+xml")], svg).into_response())
 }
 
+/// `GET /channels`: os canais ligados (WhatsApp, Instagram...) e o estado de cada um.
+async fn channels(State(state): State<AppState>) -> Json<Vec<ChannelStatus>> {
+    let mut list = Vec::with_capacity(state.channels.len());
+    for channel in state.channels.iter() {
+        list.push(channel.channel_status().await);
+    }
+    Json(list)
+}
+
 async fn session(State(state): State<AppState>) -> Result<Json<SessionBody>, ApiError> {
     let snapshot = state.status.execute().await?;
     let label = match snapshot.state {
@@ -259,7 +493,12 @@ async fn session(State(state): State<AppState>) -> Result<Json<SessionBody>, Api
         SessionState::AwaitingPairing => "awaiting_pairing",
         SessionState::Disconnected => "disconnected",
     };
-    Ok(Json(SessionBody { state: label }))
+    Ok(Json(SessionBody {
+        state: label,
+        connection: state.connection.id.clone(),
+        connection_name: state.connection.name.clone(),
+        phone: state.session.own_phone(),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -271,6 +510,44 @@ struct MessagesQuery {
 struct ContactsQuery {
     q: Option<String>,
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ActivityQuery {
+    since: Option<i64>,
+    limit: Option<usize>,
+}
+
+/// `GET /activity?since=<unix>&limit=N`: atividade do WhatsApp (tipo, hora e conversa; nunca o
+/// conteúdo), do mais antigo ao mais novo. Padrão: últimos 30 dias, até 20 mil eventos.
+async fn activity(
+    State(state): State<AppState>,
+    Query(query): Query<ActivityQuery>,
+) -> Json<Vec<ActivityEvent>> {
+    let since = query.since.unwrap_or_else(|| unix_now() - 30 * 86_400);
+    let limit = query.limit.unwrap_or(20_000).clamp(1, 50_000);
+    Json(state.session.activity_since(since, limit))
+}
+
+#[derive(Deserialize)]
+struct GroupsQuery {
+    q: Option<String>,
+}
+
+/// `GET /groups?q=nome`: grupos de que este número participa, cujo nome contém `q` (sem `q`: todos).
+async fn groups(
+    State(state): State<AppState>,
+    Query(query): Query<GroupsQuery>,
+) -> Result<Json<Vec<Group>>, ApiError> {
+    if !state.status.execute().await?.state.can_send() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "sessão não conectada"));
+    }
+    let found = state
+        .session
+        .search_groups(query.q.as_deref().unwrap_or_default())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(found))
 }
 
 /// Maior número de contatos numa resposta.
@@ -313,8 +590,9 @@ async fn send_image_message(
     if body.chat.trim().is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "chat vazio"));
     }
+    conversations::ensure_bot_may_send(&state, &body.chat, Author::Bot)?;
     // Valida antes de entrar na fila, para um erro de arquivo não custar a pausa.
-    let image = load_image(Path::new(&body.path), body.caption)
+    let image = load_image(Path::new(&body.path), body.caption.clone())
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     if !state.status.execute().await?.state.can_send() {
@@ -326,12 +604,100 @@ async fn send_image_message(
         .execute(&body.chat, image)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    conversations::record_sent(
+        &state,
+        &body.chat,
+        &id,
+        Author::Bot,
+        body.caption.as_deref(),
+        Some(("image", Path::new(&body.path))),
+    );
+    mark_read_after_reply(&state, &body.chat).await;
+    Ok(Json(SentBody { status: "sent", id }))
+}
+
+#[derive(Deserialize)]
+struct ButtonInput {
+    id: Option<String>,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct ButtonsBody {
+    chat: String,
+    text: String,
+    footer: Option<String>,
+    buttons: Vec<ButtonInput>,
+}
+
+/// `POST /messages/buttons`: texto com 1 a 3 botões de resposta rápida. Experimental: o WhatsApp
+/// pode não mostrar os botões em alguns aparelhos, e o clique ainda não chega ao webhook.
+async fn send_buttons_message(
+    State(state): State<AppState>,
+    Json(body): Json<ButtonsBody>,
+) -> Result<Json<SentBody>, ApiError> {
+    if body.chat.trim().is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "chat vazio"));
+    }
+    conversations::ensure_bot_may_send(&state, &body.chat, Author::Bot)?;
+    let buttons: Vec<(Option<String>, String)> =
+        body.buttons.into_iter().map(|b| (b.id, b.text)).collect();
+    let message = OutgoingButtons::new(&body.text, body.footer.as_deref(), &buttons)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    if !state.status.execute().await?.state.can_send() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "sessão não conectada"));
+    }
+    state.pacer.wait_turn(&body.chat).await;
+    let id = state
+        .session
+        .send_buttons(&body.chat, message)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let labels: Vec<&str> = buttons.iter().map(|(_, text)| text.as_str()).collect();
+    let shown = format!("{}\n[ {} ]", body.text, labels.join(" | "));
+    conversations::record_sent(&state, &body.chat, &id, Author::Bot, Some(&shown), None);
+    mark_read_after_reply(&state, &body.chat).await;
+    Ok(Json(SentBody { status: "sent", id }))
+}
+
+/// `POST /messages/video`: envia um vídeo MP4 local (até 64 MB), com a mesma pausa da imagem.
+async fn send_video_message(
+    State(state): State<AppState>,
+    Json(body): Json<SendImageBody>,
+) -> Result<Json<SentBody>, ApiError> {
+    if body.chat.trim().is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "chat vazio"));
+    }
+    conversations::ensure_bot_may_send(&state, &body.chat, Author::Bot)?;
+    // Valida antes de entrar na fila, para um erro de arquivo não custar a pausa.
+    let video = load_video(Path::new(&body.path), body.caption.clone())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if !state.status.execute().await?.state.can_send() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "sessão não conectada"));
+    }
+    state.pacer.wait_turn(&body.chat).await;
+    let id = state
+        .send_video
+        .execute(&body.chat, video)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    conversations::record_sent(
+        &state,
+        &body.chat,
+        &id,
+        Author::Bot,
+        body.caption.as_deref(),
+        Some(("video", Path::new(&body.path))),
+    );
     mark_read_after_reply(&state, &body.chat).await;
     Ok(Json(SentBody { status: "sent", id }))
 }
 
 #[derive(Serialize)]
 struct MessageBody {
+    /// Conexão (número) que recebeu a mensagem.
+    connection: String,
     chat: String,
     sender: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -350,13 +716,14 @@ struct MediaBody {
     path: Option<String>,
 }
 
-impl From<&IncomingMessage> for MessageBody {
-    fn from(message: &IncomingMessage) -> Self {
+impl MessageBody {
+    fn new(connection: &str, message: &IncomingMessage) -> Self {
         let (text, media) = match &message.content {
             Content::Text(text) => (Some(text.clone()), None),
             Content::Media(media) => (None, Some(MediaBody::from(media))),
         };
         Self {
+            connection: connection.to_string(),
             chat: message.chat.clone(),
             sender: message.sender.clone(),
             text,
@@ -405,7 +772,11 @@ async fn messages(
         .lock()
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "caixa indisponível"))?;
     let skip = queue.len().saturating_sub(limit);
-    let body = queue.iter().skip(skip).map(MessageBody::from).collect();
+    let body = queue
+        .iter()
+        .skip(skip)
+        .map(|m| MessageBody::new(&state.connection.id, m))
+        .collect();
     Ok(Json(body))
 }
 
@@ -413,6 +784,9 @@ async fn messages(
 struct SendBody {
     chat: String,
     text: String,
+    /// `panel`: resposta de uma pessoa pelo painel (passa mesmo com a conversa pausada).
+    /// Ausente: o bot.
+    origin: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -429,6 +803,8 @@ async fn send_message(
     if body.text.trim().is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "mensagem vazia"));
     }
+    let author = conversations::author_of(body.origin.as_deref());
+    conversations::ensure_bot_may_send(&state, &body.chat, author)?;
     if !state.status.execute().await?.state.can_send() {
         return Err(ApiError::new(StatusCode::CONFLICT, "sessão não conectada"));
     }
@@ -439,6 +815,7 @@ async fn send_message(
         .execute(&body.chat, &body.text)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    conversations::record_sent(&state, &body.chat, &id, author, Some(&body.text), None);
     mark_read_after_reply(&state, &body.chat).await;
     Ok(Json(SentBody { status: "sent", id }))
 }

@@ -5,569 +5,1008 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Messaging Agent Bridge</title>
   <style>
-    :root { color-scheme: light dark; }
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
     body {
-      font: 14px/1.45 system-ui, sans-serif;
-      margin: 0;
-      padding: 16px;
-      color: var(--orca-text, CanvasText);
-      background: var(--orca-bg, Canvas);
+      margin: 0; font: 14px/1.45 'Segoe UI', system-ui, sans-serif;
+      color: #ececf1; background: #0e0e11;
     }
-    h1 { font-size: 16px; margin: 0 0 4px; }
-    h2 { font-size: 14px; margin: 0 0 8px; }
-    p { margin: 4px 0 8px; opacity: 0.85; }
-    ol { margin: 6px 0 8px; padding-left: 20px; opacity: 0.9; }
-    li { margin: 4px 0; }
-    label { display: block; margin: 10px 0 4px; font-weight: 600; }
-    label.check { display: flex; align-items: center; gap: 6px; font-weight: 400; margin: 8px 0; }
-    label.check input { width: auto; }
-    input {
-      width: 100%;
-      box-sizing: border-box;
-      padding: 6px 8px;
-      font: inherit;
-      color: inherit;
-      background: transparent;
-      border: 1px solid rgba(127, 127, 127, 0.5);
-      border-radius: 6px;
-    }
-    input:disabled { opacity: 0.45; }
-    button {
-      font: inherit;
-      padding: 6px 12px;
-      margin: 8px 6px 0 0;
-      border-radius: 6px;
-      border: 1px solid rgba(127, 127, 127, 0.5);
-      background: transparent;
-      color: inherit;
-      cursor: pointer;
-    }
-    button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+    a { color: #b69cff; }
+    button { font: inherit; color: inherit; cursor: pointer; }
     button:disabled { opacity: 0.5; cursor: default; }
-    section { border: 1px solid rgba(127, 127, 127, 0.3); border-radius: 10px; padding: 12px 14px; margin: 14px 0; }
-    .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
-    .dot { width: 10px; height: 10px; border-radius: 50%; background: #9ca3af; flex: none; }
-    .dot.ok { background: #16a34a; }
-    .dot.wait { background: #d97706; }
-    .dot.off { background: #dc2626; }
-    .error { color: #dc2626; margin: 8px 0; white-space: pre-wrap; }
-    .notice { font-size: 12px; opacity: 0.7; margin: 6px 0 0; }
-    .warn { color: #b45309; font-size: 12px; margin: 6px 0; }
-    .card { border: 1px solid rgba(127, 127, 127, 0.4); border-radius: 8px; padding: 10px; margin: 10px 0; overflow-wrap: anywhere; }
-    .url { font-family: ui-monospace, Consolas, monospace; font-size: 11px; opacity: 0.7; margin: 4px 0; }
-    .card-head { display: flex; justify-content: space-between; align-items: center; }
-    .card-head button { margin: 0; }
-    .steps { display: flex; gap: 6px; font-size: 12px; opacity: 0.7; margin-bottom: 8px; }
-    .steps span.on { opacity: 1; font-weight: 600; }
-    details { margin: 8px 0; }
-    summary { cursor: pointer; font-weight: 600; }
-    .list { margin: 4px 0 8px; padding-left: 18px; }
-    .list li { font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; }
-    .check-item { display: flex; gap: 8px; align-items: flex-start; margin: 6px 0; }
-    .check-item .mark { width: 18px; text-align: center; flex: none; }
-    #qr { width: 220px; height: 220px; margin: 8px 0; background: #fff; padding: 8px; border-radius: 8px; }
+    input, textarea, select {
+      width: 100%; font: inherit; color: inherit; background: #121216;
+      border: 1px solid #2c2c33; border-radius: 10px; padding: 9px 11px;
+    }
+    textarea { resize: vertical; }
+    label.check { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
+    label.check input { width: auto; }
+
+    .top { display: flex; align-items: center; justify-content: space-between; padding: 18px 28px; border-bottom: 1px solid #1f1f25; }
+    .brand { display: flex; align-items: center; gap: 12px; font-weight: 700; font-size: 16px; }
+    .brand svg { width: 30px; height: 30px; }
+    .top-actions { display: flex; align-items: center; gap: 12px; }
+    .live { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #6b6b75; display: inline-block; }
+    .dot.ok { background: #34d27b; } .dot.wait { background: #f2b544; } .dot.off { background: #ef5b5b; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 9px 16px; border-radius: 10px; border: 1px solid #2c2c33; background: #1a1a1f; font-weight: 600; }
+    .btn:hover:not(:disabled) { background: #222228; }
+    .btn.primary { background: #b69cff; border-color: #b69cff; color: #17121f; }
+    .btn.primary:hover:not(:disabled) { background: #c6b1ff; }
+    .btn.danger { border-color: #4a2525; color: #ff9b9b; }
+    .btn.small { padding: 6px 11px; font-size: 13px; }
+    .icon-btn { width: 34px; height: 34px; border-radius: 50%; border: 1px solid #2c2c33; background: transparent; font-weight: 700; }
+
+    main { max-width: 1120px; margin: 0 auto; padding: 34px 28px 48px; }
+    .head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 26px; }
+    h1 { font-size: 34px; margin: 0; letter-spacing: -0.5px; }
+    h2 { font-size: 17px; margin: 0 0 12px; }
+    .sub { color: #9a9aa6; margin: 6px 0 0; }
+    .muted { color: #9a9aa6; }
+    .error { background: #2a1416; border: 1px solid #5a2328; color: #ffb3b3; padding: 10px 14px; border-radius: 10px; margin-bottom: 18px; white-space: pre-wrap; }
+
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 22px; }
+    .card { position: relative; overflow: hidden; background: #17171c; border: 1px solid #26262d; border-radius: 20px; padding: 26px; }
+    .wave { position: absolute; left: 0; right: 0; top: 0; height: 120px; opacity: 0.9; pointer-events: none; }
+    .card > *:not(.wave) { position: relative; }
+    .logo { width: 58px; height: 58px; border-radius: 14px; display: flex; align-items: center; justify-content: center; }
+    .logo svg { width: 34px; height: 34px; }
+    .logo.wa { background: #25d366; }
+    .logo.ig { background: radial-gradient(circle at 30% 107%, #fdf497 0%, #fdf497 5%, #fd5949 45%, #d6249f 60%, #285aeb 90%); }
+    .card-title { display: flex; justify-content: space-between; align-items: center; margin-top: 18px; }
+    .card-title b { font-size: 22px; }
+    .pill { display: inline-flex; align-items: center; gap: 7px; padding: 4px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid #2c2c33; background: #1c1c22; }
+    .pill.ok { color: #4fe08f; border-color: #1f4630; background: #13261b; }
+    .pill.wait { color: #f5c46a; border-color: #4a3a1a; background: #261f12; }
+    .pill.off { color: #b7b7c0; }
+    .account { color: #9a9aa6; margin-top: 4px; }
+    .rows { border-top: 1px solid #26262d; margin-top: 18px; padding-top: 10px; }
+    .row { display: flex; justify-content: space-between; align-items: center; padding: 9px 0; }
+    .row span:first-child { color: #b7b7c0; display: flex; align-items: center; gap: 10px; }
+    .row b { font-weight: 700; }
+    .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 16px; }
+    .foot { text-align: center; color: #85858f; font-size: 13px; margin-top: 26px; }
+
+    .back { background: none; border: 0; color: #9a9aa6; padding: 0; margin-bottom: 14px; font-weight: 600; }
+    .tabs { display: flex; gap: 6px; border-bottom: 1px solid #26262d; margin: 18px 0 22px; }
+    .tab { background: none; border: 0; padding: 10px 14px; color: #9a9aa6; font-weight: 600; border-bottom: 2px solid transparent; }
+    .tab.on { color: #ececf1; border-bottom-color: #b69cff; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; margin-bottom: 20px; }
+    .kpi { background: #17171c; border: 1px solid #26262d; border-radius: 16px; padding: 16px 18px; }
+    .kpi .k { color: #9a9aa6; font-size: 13px; }
+    .kpi .v { font-size: 28px; font-weight: 800; margin-top: 4px; }
+    .kpi .h { color: #85858f; font-size: 12px; margin-top: 2px; }
+    .grid2 { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; align-items: start; }
+    @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } }
+    .panel { background: #17171c; border: 1px solid #26262d; border-radius: 16px; padding: 18px 20px; margin-bottom: 16px; }
+    .chart { display: flex; align-items: flex-end; gap: 6px; height: 170px; padding-top: 10px; }
+    .chart .col { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 3px; height: 100%; }
+    .chart .bars { display: flex; gap: 2px; align-items: flex-end; height: 140px; }
+    .chart .bar { width: 9px; border-radius: 4px 4px 0 0; min-height: 2px; }
+    .bar.in { background: #25d366; } .bar.out { background: #b69cff; }
+    .chart .lbl { font-size: 11px; color: #85858f; }
+    .legend { display: flex; gap: 14px; font-size: 12px; color: #9a9aa6; margin-top: 8px; }
+    .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+    .list { display: flex; flex-direction: column; }
+    .item { display: flex; gap: 12px; align-items: center; padding: 10px 0; border-bottom: 1px solid #222228; }
+    .item:last-child { border-bottom: 0; }
+    .item .ic { width: 32px; height: 32px; border-radius: 9px; background: #222228; display: flex; align-items: center; justify-content: center; flex: none; }
+    .item .t { flex: 1; min-width: 0; }
+    .item .t div:first-child { font-weight: 600; }
+    .item .t div:last-child { color: #85858f; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .empty { color: #85858f; padding: 14px 0; }
+    .seg { display: inline-flex; border: 1px solid #2c2c33; border-radius: 10px; overflow: hidden; }
+    .seg button { background: none; border: 0; padding: 7px 12px; color: #9a9aa6; font-weight: 600; }
+    .seg button.on { background: #24242b; color: #ececf1; }
+    .post { display: flex; gap: 14px; padding: 12px 0; border-bottom: 1px solid #222228; }
+    .post:last-child { border-bottom: 0; }
+    .post .thumb { width: 54px; height: 54px; border-radius: 10px; background: #222228; display: flex; align-items: center; justify-content: center; font-size: 22px; flex: none; }
+    .post .body { flex: 1; min-width: 0; }
+    .post .meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .post .cap { color: #b7b7c0; font-size: 13px; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+    .post .err { color: #ff9b9b; font-size: 12px; margin-top: 4px; }
+    .post .btns { display: flex; gap: 8px; align-items: center; flex: none; }
+    .quota { height: 8px; background: #26262d; border-radius: 4px; overflow: hidden; margin-top: 8px; }
+    .quota div { height: 100%; background: linear-gradient(90deg, #fd5949, #d6249f, #285aeb); }
+    .field { margin: 12px 0; }
+    .field > span { display: block; font-weight: 600; margin-bottom: 6px; }
+    .hint { color: #85858f; font-size: 12px; margin-top: 6px; }
+    .route { display: grid; grid-template-columns: 2fr 1.4fr auto; gap: 10px; align-items: start; margin-bottom: 10px; }
+    #qr { background: #fff; border-radius: 12px; padding: 10px; width: 230px; height: 230px; }
     #qr svg { width: 100%; height: 100%; display: block; }
+    .modal { position: fixed; inset: 0; background: rgba(0,0,0,0.6); display: flex; align-items: center; justify-content: center; }
+    .modal .card { width: min(460px, 92vw); }
+    /* A altura da caixa é calculada em JS (fitInbox) para caber na tela: só a lista de mensagens
+       rola; cabeçalho da conversa e campo de resposta ficam sempre visíveis. */
+    .inbox { display: grid; grid-template-columns: 320px 1fr; gap: 16px; height: 560px; }
+    .inbox .panel { margin: 0; display: flex; flex-direction: column; min-height: 0; height: 100%; overflow: hidden; padding: 14px; }
+    .conv-back { display: none; }
+    /* Janela estreita: uma coisa de cada vez, a lista ou a conversa aberta. */
+    @media (max-width: 860px) {
+      .inbox { grid-template-columns: 1fr; }
+      .inbox.open .chats-panel { display: none; }
+      .inbox:not(.open) .conv-panel { display: none; }
+      .conv-back { display: inline-flex; }
+    }
+    .chat-filter { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+    .chat-filter button { background: #1c1c22; border: 1px solid #2c2c33; border-radius: 999px; padding: 4px 10px; font-size: 12px; color: #9a9aa6; font-weight: 600; }
+    .chat-filter button.on { color: #ececf1; border-color: #b69cff; }
+    .chat-list { overflow-y: auto; flex: 1; margin: 0 -6px; }
+    .chat-row { display: block; width: 100%; text-align: left; background: none; border: 0; border-radius: 10px; padding: 10px; }
+    .chat-row:hover { background: #1d1d23; }
+    .chat-row.sel { background: #24242b; }
+    .chat-row .top1 { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+    .chat-row .top1 b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .chat-row .top1 span { color: #85858f; font-size: 11px; flex: none; }
+    .chat-row .prev { color: #9a9aa6; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+    .chat-row .pill { margin-top: 5px; padding: 1px 8px; font-size: 11px; }
+    .pill.err { color: #ff9b9b; border-color: #4a2525; background: #2a1416; }
+    .pill.pause { color: #9cc3ff; border-color: #1f3554; background: #121d2c; }
+    .conv-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid #26262d; flex-wrap: wrap; }
+    .conv-head .who b { font-size: 16px; }
+    .conv-head .btns { display: flex; gap: 8px; flex-wrap: wrap; }
+    #conv { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+    .conv-head, .composer { flex: none; }
+    .msgs { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 4px; display: flex; flex-direction: column; gap: 8px; }
+    .bubble { max-width: 78%; padding: 8px 12px; border-radius: 14px; white-space: pre-wrap; word-wrap: break-word; }
+    .bubble .by { font-size: 11px; font-weight: 700; margin-bottom: 2px; opacity: 0.8; }
+    .bubble .meta { font-size: 11px; color: #9a9aa6; margin-top: 4px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .bubble.customer { align-self: flex-start; background: #202027; border-bottom-left-radius: 4px; }
+    .bubble.bot { align-self: flex-end; background: #2e2546; border-bottom-right-radius: 4px; }
+    .bubble.owner, .bubble.operator { align-self: flex-end; background: #173326; border-bottom-right-radius: 4px; }
+    .bubble .media { color: #b7b7c0; font-style: italic; }
+    .bubble .fail { color: #ff9b9b; }
+    .bubble .link { background: none; border: 0; color: #b69cff; padding: 0; font-size: 11px; font-weight: 700; }
+    .day { align-self: center; color: #85858f; font-size: 11px; padding: 2px 10px; border: 1px solid #26262d; border-radius: 999px; margin: 6px 0; }
+    .composer { border-top: 1px solid #26262d; padding-top: 10px; }
+    .composer .line { display: flex; gap: 8px; align-items: flex-end; }
+    .composer textarea { min-height: 44px; max-height: 140px; resize: none; }
+    .composer .hint { margin-top: 6px; }
+    [hidden] { display: none !important; }
   </style>
 </head>
 <body>
-  <h1>Messaging Agent Bridge</h1>
-  <p>Liga o WhatsApp aos bots do Orca. Roda enquanto o Orca estiver aberto.</p>
-  <p class="notice">Não oficial. O WhatsApp pode restringir ou banir a conta; prefira um número secundário.</p>
-
-  <div id="error" class="error" hidden></div>
-
-  <section>
-    <h2>O que falta fazer</h2>
-    <div class="check-item"><span id="mark-bots" class="mark">○</span><span id="text-bots">Escolher os bots e os números de cada um</span></div>
-    <div class="check-item"><span id="mark-run" class="mark">○</span><span id="text-run">Iniciar o bridge</span></div>
-    <div class="check-item"><span id="mark-phone" class="mark">○</span><span id="text-phone">Conectar o telefone (ler o QR)</span></div>
-  </section>
-
-  <section>
-    <h2>1. Bots e números</h2>
-    <p id="routes-summary">Nenhum bot configurado ainda.</p>
-    <ul id="routes-list" class="list"></ul>
-    <button id="configure" class="primary" type="button">Configurar bots</button>
-
-    <div id="wizard" hidden>
-      <div class="steps"><span id="step-1">1. Bots e números</span> · <span id="step-2">2. Revisar</span></div>
-      <div id="wizard-body"></div>
+  <header class="top">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" fill="none"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8b5cf6"/><stop offset="1" stop-color="#c4b5fd"/></linearGradient></defs><path d="M9 6h9a7 7 0 0 1 0 14h-4M23 26h-9a7 7 0 0 1 0-14h4" stroke="url(#g)" stroke-width="4" stroke-linecap="round"/></svg>
+      Messaging Agent Bridge
     </div>
-  </section>
+    <div class="top-actions">
+      <span class="live"><span id="live-dot" class="dot"></span><span id="live-text">Verificando…</span></span>
+      <button id="toggle-bridge" class="btn small" type="button">Pausar</button>
+      <button id="help" class="icon-btn" type="button" title="Ajuda">?</button>
+    </div>
+  </header>
 
-  <section>
-    <h2>2. Bridge</h2>
-    <div class="row"><span id="running-dot" class="dot"></span><span id="running-text">Verificando…</span></div>
-    <div class="row"><span id="session-dot" class="dot"></span><span id="session-text">—</span></div>
-    <button id="start" type="button">Iniciar</button>
-    <button id="stop" type="button">Parar</button>
-  </section>
+  <main>
+    <div id="error" class="error" hidden></div>
 
-  <section>
-    <h2>3. Conectar telefone</h2>
-    <p id="pair-hint" class="notice">Quando o bridge estiver rodando e sem sessão, o QR aparece aqui.</p>
-    <div id="qr" hidden></div>
-
-    <div class="card">
-      <label class="check"><input id="kb-toggle" type="checkbox" /> Usar minhas mensagens como base de conhecimento</label>
-      <p class="notice">Grava suas conversas só neste computador, na pasta <code>knowledge</code> do plugin. Nada da base vai aos bots nem faz o robô agir: só mensagens novas, de números das rotas, chegam aos bots.</p>
-      <div id="kb-confirm" hidden>
-        <p id="kb-confirm-text" class="warn"></p>
-        <button id="kb-save" class="primary" type="button">Confirmar</button>
-        <button id="kb-cancel" type="button">Cancelar</button>
+    <!-- Conexões -->
+    <section id="page-home">
+      <div class="head">
+        <div><h1>Conexões</h1><p class="sub">Gerencie os canais conectados aos bots do Orca.</p></div>
+        <button id="new-conn" class="btn primary" type="button">+ Nova conexão</button>
       </div>
-      <p id="kb-status" class="notice"></p>
-      <div id="kb-delete-area" hidden>
-        <button id="kb-delete" type="button">Apagar a base</button>
-        <span id="kb-delete-confirm" hidden>
-          Apagar todas as conversas gravadas? Não dá para desfazer.
-          <button id="kb-delete-yes" type="button">Sim, apagar</button>
-          <button id="kb-delete-no" type="button">Não</button>
-        </span>
+      <div id="cards" class="cards"></div>
+      <p class="foot">ⓘ O bridge funciona enquanto o Orca estiver aberto.</p>
+    </section>
+
+    <!-- WhatsApp -->
+    <section id="page-whatsapp" hidden>
+      <button class="back" type="button" data-go="">← Conexões</button>
+      <div class="head">
+        <div><h1 id="wa-title">WhatsApp</h1><p id="wa-sub" class="sub"></p></div>
+        <div class="seg" id="wa-range"><button data-days="7" class="on" type="button">7 dias</button><button data-days="30" type="button">30 dias</button></div>
       </div>
-    </div>
-  </section>
+      <div class="tabs"><button class="tab on" data-tab="wa-overview" type="button">Visão geral</button><button class="tab" data-tab="wa-chats" type="button">Atendimentos <span id="chats-badge" class="muted"></span></button><button class="tab" data-tab="wa-settings" type="button">Configurações</button></div>
 
-  <details>
-    <summary>Pausa entre envios pela API</summary>
-    <form id="pacing">
-      <p class="notice">Envios a números diferentes esperam essa pausa, mais uma variação aleatória, para reduzir o risco de banimento. Respostas a quem já escreveu saem na hora. Zero desliga.</p>
-      <label for="sendIntervalSecs">Pausa mínima (segundos)</label>
-      <input id="sendIntervalSecs" type="number" min="0" max="86400" step="1" />
-      <label for="sendJitterSecs">Variação aleatória (segundos)</label>
-      <input id="sendJitterSecs" type="number" min="0" max="86400" step="1" />
-      <button class="primary" type="submit">Salvar pausa</button>
-    </form>
-  </details>
+      <div id="wa-chats" hidden>
+        <div id="chats-off" class="panel" hidden>
+          <h2>Registro de atendimentos desligado</h2>
+          <p class="muted">Ligue em Configurações › Atendimentos para acompanhar aqui as conversas com os bots.</p>
+        </div>
+        <div id="chats-on" class="inbox">
+          <div class="panel chats-panel">
+            <div class="chat-filter" id="chat-filter">
+              <button data-f="all" class="on" type="button">Todas</button>
+              <button data-f="waiting" type="button">Aguardando bot</button>
+              <button data-f="failed" type="button">Falhas</button>
+              <button data-f="paused" type="button">Pausadas</button>
+            </div>
+            <div id="chat-list" class="chat-list"></div>
+          </div>
+          <div class="panel conv-panel">
+            <div id="conv-empty" class="empty">Escolha uma conversa à esquerda.</div>
+            <div id="conv" hidden>
+              <div class="conv-head">
+                <button id="conv-back" class="btn small conv-back" type="button">← Conversas</button>
+                <div class="who"><b id="conv-name"></b> <span id="conv-state"></span><div id="conv-sub" class="muted" style="font-size:12px"></div></div>
+                <div class="btns">
+                  <button id="conv-read" class="btn small" type="button" title="Tiques azuis nas mensagens do cliente">✓✓ Marcar como lida</button>
+                  <button id="conv-redeliver" class="btn small" type="button" title="Manda de novo ao bot a última mensagem do cliente">↻ Reenviar ao bot</button>
+                  <button id="conv-pause" class="btn small" type="button"></button>
+                </div>
+              </div>
+              <div id="msgs" class="msgs"></div>
+              <div class="composer">
+                <div class="line">
+                  <textarea id="reply" rows="1" placeholder="Responder como você (Enter envia, Shift+Enter quebra a linha)"></textarea>
+                  <button id="reply-send" class="btn primary" type="button">Enviar</button>
+                </div>
+                <p id="reply-hint" class="hint"></p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
 
-  <details>
-    <summary>Confirmação de leitura</summary>
+      <div id="wa-overview">
+        <div id="wa-pair" class="panel" hidden>
+          <h2>Conectar o telefone</h2>
+          <p class="muted">No celular deste número, abra o WhatsApp: Aparelhos conectados › Conectar um aparelho, e leia o código. O código muda a cada poucos segundos; esta tela acompanha.</p>
+          <div id="qr"></div>
+        </div>
+        <div id="wa-kpis" class="kpis"></div>
+        <div class="grid2">
+          <div class="panel"><h2>Mensagens por dia</h2><div id="wa-chart" class="chart"></div>
+            <div class="legend"><span><i style="background:#25d366"></i>Recebidas</span><span><i style="background:#b69cff"></i>Enviadas</span></div></div>
+          <div class="panel"><h2>Últimas ações</h2><div id="wa-recent" class="list"></div></div>
+        </div>
+      </div>
+
+      <div id="wa-settings" hidden>
+        <div class="panel">
+          <h2>Bots e números</h2>
+          <p class="muted">Cada bot do Orca recebe as mensagens privadas dos números dele. Use * para qualquer número. Um número vai só para o primeiro bot que o atende.</p>
+          <div id="routes"></div>
+          <button id="add-route" class="btn small" type="button">+ Adicionar bot</button>
+          <p class="hint">A URL do webhook fica no Orca: Configurações › Bots › (bot) › Webhooks › Copiar URL. Ela é um segredo.</p>
+          <button id="save-routes" class="btn primary" type="button">Salvar bots</button>
+        </div>
+        <div class="panel">
+          <h2>Base de conhecimento</h2>
+          <label class="check"><input id="kb" type="checkbox" /> Gravar as conversas neste computador para os bots consultarem</label>
+          <p id="kb-status" class="hint"></p>
+          <button id="kb-delete" class="btn small danger" type="button" hidden>Apagar a base</button>
+        </div>
+        <div class="panel">
+          <h2>Atendimentos</h2>
+          <label class="check"><input id="convlog" type="checkbox" /> Registrar as conversas com os bots para acompanhar no painel</label>
+          <p class="hint">Guarda o texto das mensagens que vão aos bots e das respostas por 30 dias, só neste computador (<code>conversations.jsonl</code>). Mudar reinicia o bridge; a sessão do WhatsApp continua.</p>
+        </div>
+        <div class="panel">
+          <h2>Envios</h2>
+          <div class="field"><span>Pausa mínima entre números diferentes (segundos)</span><input id="interval" type="number" min="0" max="86400" /></div>
+          <div class="field"><span>Variação aleatória (segundos)</span><input id="jitter" type="number" min="0" max="86400" /></div>
+          <label class="check"><input id="markread" type="checkbox" /> Marcar como lidas quando o bot responder</label>
+          <button id="save-sending" class="btn primary" type="button">Salvar envios</button>
+        </div>
+        <div class="panel">
+          <h2>Token do webhook (opcional)</h2>
+          <div class="field"><input id="webhook-token" type="password" autocomplete="off" placeholder="Enviado a todos os bots" /></div>
+          <button id="save-webhook-token" class="btn primary" type="button">Salvar token</button>
+          <button id="clear-webhook-token" class="btn" type="button">Remover</button>
+        </div>
+        <div id="wa-remove-box" class="panel" hidden>
+          <h2>Remover esta conexão</h2>
+          <p class="muted">Para o processo deste número e tira a conexão da lista. A sessão, a base de conhecimento e os atendimentos ficam guardados neste computador: criar de novo uma conexão com o mesmo nome volta a usá-los. Para desconectar o aparelho de vez, remova-o no celular (Aparelhos conectados).</p>
+          <button id="wa-remove" class="btn small danger" type="button">Remover esta conexão</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Instagram -->
+    <section id="page-instagram" hidden>
+      <button class="back" type="button" data-go="">← Conexões</button>
+      <div class="head"><div><h1 id="ig-title">Instagram</h1><p id="ig-sub" class="sub"></p></div></div>
+      <div class="tabs" id="ig-tabs"><button class="tab on" data-tab="ig-overview" type="button">Visão geral</button><button class="tab" data-tab="ig-settings" type="button">Configurações</button></div>
+
+      <div id="ig-overview">
+        <div id="ig-kpis" class="kpis"></div>
+        <div class="grid2">
+          <div>
+            <div class="panel"><h2>Próximos</h2><div id="ig-next" class="list"></div></div>
+            <div class="panel"><h2>Publicados</h2><div id="ig-done" class="list"></div></div>
+          </div>
+          <div class="panel"><h2>Conta</h2><div id="ig-account"></div></div>
+        </div>
+      </div>
+
+      <div id="ig-settings" hidden>
+        <div class="panel ig-main-only">
+          <h2>Canal</h2>
+          <label class="check"><input id="ig-enabled" type="checkbox" /> Ligar o Instagram (publicar e agendar posts)</label>
+          <p class="hint">API oficial da Meta, conta profissional. Ligar ou desligar reinicia o bridge; a sessão do WhatsApp continua.</p>
+        </div>
+        <div class="panel ig-main-only">
+          <h2>Token da conta principal</h2>
+          <div class="field"><span>Token (IGAA… ou EAA…)</span><input id="ig-token" type="password" autocomplete="off" /></div>
+          <div class="field"><span>ID da conta do Instagram (para token EAA…)</span><input id="ig-user" inputmode="numeric" autocomplete="off" /></div>
+          <p class="hint">Fica num arquivo só seu neste computador e não é mostrado de volta. Campo vazio mantém o que está salvo.</p>
+          <button id="save-ig-token" class="btn primary" type="button">Salvar</button>
+          <button id="clear-ig-token" class="btn" type="button">Remover token</button>
+        </div>
+        <div class="panel">
+          <h2 id="ig-conn-title">Grupos, bot e nicho desta conta</h2>
+          <p class="muted">No grupo do WhatsApp do projeto, a equipe pede posts (foto com <b>story</b> na legenda, ou em texto para o bot), e a prévia volta lá com Aprovar, Ajustar e Recusar. Sem aprovação, não publica. O nicho e as hashtags orientam o bot a sugerir temas do que está bombando.</p>
+          <div id="ig-accounts" class="list"></div>
+          <div id="ig-account-form" hidden></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="picker" class="modal" hidden>
     <div class="card">
-      <label class="check"><input id="markReadOnReply" type="checkbox" /> Marcar como lidas quando o bot responder</label>
-      <p class="notice">Quando o bot envia uma mensagem ou imagem para uma conversa, as mensagens recebidas dela aparecem como lidas (tiques azuis) no celular de quem mandou. Desligado, elas ficam como entregues até um agente usar <code>POST /messages/read</code>.</p>
+      <h2>Nova conexão</h2>
+      <div id="picker-list"></div>
+      <div style="margin-top:14px"><button id="picker-close" class="btn" type="button">Fechar</button></div>
     </div>
-  </details>
+  </div>
 
-  <details>
-    <summary>Token do webhook (opcional)</summary>
-    <form id="token">
-      <label for="webhookToken">Token enviado a todos os bots</label>
-      <input id="webhookToken" type="password" autocomplete="off" />
-      <p class="notice">Guardado nos segredos do plugin, e não é mostrado de volta.</p>
-      <button class="primary" type="submit">Salvar token</button>
-      <button id="clear-token" type="button">Remover</button>
-    </form>
-  </details>
+  <div id="helpbox" class="modal" hidden>
+    <div class="card">
+      <h2>Como funciona</h2>
+      <p class="muted">O bridge roda no seu computador enquanto o Orca estiver aberto. O WhatsApp leva as mensagens aos bots do Orca e devolve as respostas. O Instagram publica e agenda os posts que a IA cria, sempre com aprovação. Os números da visão geral mostram só tipos e horários. Em Atendimentos, o painel mostra as conversas com os bots (texto guardado por 30 dias, só neste computador; dá para desligar nas configurações): pause o bot para assumir uma conversa, responda pelo painel e reenvie ao bot uma mensagem que não chegou.</p>
+      <button id="help-close" class="btn" type="button">Entendi</button>
+    </div>
+  </div>
 
-  <script>
-    const $ = (id) => document.getElementById(id);
-    const state = {
-      busy: false,
-      savedRoutes: '',
-      running: false,
-      session: null,
-      hasWebhookToken: false,
-      draft: [],
-      step: 'bots',
-      wizardOpen: false,
-      knowledgeBase: false,
-      knowledgeChats: 0,
-      kbPending: false,
-    };
+<script>
+const $ = (id) => document.getElementById(id);
+const state = { view: null, days: 7, activity: [], posts: [], account: null, accountError: null, routesDraft: null, busy: false, chats: [], chatsOff: false, chatsError: null, chatSel: null, conv: null, chatFilter: 'all', waConns: [], waView: null, waFor: null };
 
-    /* ---------- helpers ---------- */
+/* ---------- utilidades ---------- */
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k === 'class') el.className = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'html') el.innerHTML = v;
+    else if (v !== false && v !== null && v !== undefined) el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) el.append(kid);
+  return el;
+}
+function showError(err) { $('error').textContent = err && err.message ? err.message : String(err); $('error').hidden = false; }
+function clearError() { $('error').hidden = true; }
+async function call(name, input) { clearError(); return orca.plugin.request(name, input || {}); }
+async function act(fn) {
+  state.busy = true;
+  let ok = false;
+  try { await fn(); ok = true; } catch (err) { showError(err); } finally { state.busy = false; }
+  // Recarrega tudo: a resposta pode ser de outro número que não o da tela.
+  if (ok) await refreshPage();
+}
+function maskPhone(p) {
+  if (!p) return '';
+  const d = String(p).replace(/\D/g, '');
+  if (d.length >= 12 && d.startsWith('55')) return `+55 (${d.slice(2, 4)}) ${d.length === 13 ? '9' : ''}••••-${d.slice(-4)}`;
+  return `+${d.slice(0, 2)} ••••-${d.slice(-4)}`;
+}
+function maskChat(jid) {
+  if (!jid) return 'conversa';
+  if (jid.endsWith('@g.us')) return 'grupo';
+  const d = jid.split('@')[0];
+  return jid.endsWith('@lid') ? 'contato' : maskPhone(d);
+}
+function when(secs) { return new Date(secs * 1000).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }); }
+function dayKey(secs) { const d = new Date(secs * 1000); return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`; }
 
-    function h(tag, props, ...children) {
-      const node = document.createElement(tag);
-      for (const [key, value] of Object.entries(props || {})) {
-        if (key === 'class') node.className = value;
-        else if (key === 'onclick' || key === 'oninput' || key === 'onchange') {
-          node.addEventListener(key.slice(2), value);
-        } else if (key === 'value') node.value = value;
-        else if (key === 'checked' || key === 'disabled') node[key] = value;
-        else node.setAttribute(key, value);
-      }
-      for (const child of children.flat()) {
-        if (child === null || child === undefined || child === false) continue;
-        node.append(child);
-      }
-      return node;
+const ICONS = {
+  wa: '<svg viewBox="0 0 24 24" fill="#fff"><path d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5-1.3A10 10 0 1 0 12 2zm0 18.2a8.2 8.2 0 0 1-4.2-1.2l-.3-.2-3 .8.8-2.9-.2-.3A8.2 8.2 0 1 1 12 20.2zm4.5-6.1c-.2-.1-1.5-.7-1.7-.8-.2-.1-.4-.1-.6.1l-.8 1c-.1.2-.3.2-.5.1a6.7 6.7 0 0 1-3.3-2.9c-.2-.4.2-.4.7-1.3.1-.2 0-.3 0-.5l-.8-1.8c-.2-.5-.4-.4-.6-.4h-.5a1 1 0 0 0-.7.3 3 3 0 0 0-.9 2.2 5.2 5.2 0 0 0 1.1 2.7 11.8 11.8 0 0 0 4.5 4c1.7.7 2.3.8 3.2.6.5-.1 1.5-.6 1.7-1.2.2-.6.2-1.1.2-1.2-.1-.1-.3-.2-.6-.3z"/></svg>',
+  ig: '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1" fill="#fff" stroke="none"/></svg>',
+};
+function wave(colors) {
+  const id = 'w' + Math.random().toString(36).slice(2, 7);
+  const lines = Array.from({ length: 26 }, (_, i) => {
+    const a = 18 + i * 1.1, p = i * 7;
+    return `<path d="M0 ${70 + i * 0.6} C ${140 + p} ${10 - a}, ${260 - p} ${130 + a}, 420 ${60 + i * 0.4} S ${640 - p} ${-10 + a}, 760 ${70 - i * 0.5}" stroke="url(#${id})" stroke-width="0.6" fill="none"/>`;
+  }).join('');
+  return `<svg class="wave" viewBox="0 0 760 120" preserveAspectRatio="none"><defs><linearGradient id="${id}" x1="0" x2="1"><stop offset="0" stop-color="${colors[0]}" stop-opacity="0"/><stop offset="0.4" stop-color="${colors[1]}"/><stop offset="1" stop-color="${colors[2]}"/></linearGradient></defs>${lines}</svg>`;
+}
+
+/* ---------- navegação ---------- */
+function route() { return (location.hash || '').replace('#', ''); }
+function go(page) { location.hash = page ? '#' + page : ''; }
+/** Instagram: `#instagram` é a conta principal; `#instagram/<id>`, as outras; `#instagram/nova`, o cadastro. */
+function igPage() { const r = route(); return r === 'instagram' || r.startsWith('instagram/'); }
+function igId() { const r = route(); return r.startsWith('instagram/') ? r.slice('instagram/'.length) : 'principal'; }
+function igLink(id) { return id === 'principal' ? 'instagram' : 'instagram/' + id; }
+/** WhatsApp: `#whatsapp` é o número principal; `#whatsapp/<id>`, os outros números. */
+function waPage() { const r = route(); return r === 'whatsapp' || r.startsWith('whatsapp/'); }
+function waId() { const r = route(); return r.startsWith('whatsapp/') ? r.slice('whatsapp/'.length) : 'principal'; }
+function waLink(id) { return id === 'principal' ? 'whatsapp' : 'whatsapp/' + id; }
+/** Pedido ao número da tela aberta. */
+function waReq(extra) { return { connection: waId(), ...(extra || {}) }; }
+window.addEventListener('hashchange', () => { showPage(); refreshPage(); });
+function showPage() {
+  const page = route();
+  $('page-home').hidden = page !== '';
+  $('page-whatsapp').hidden = !waPage();
+  $('page-instagram').hidden = !igPage();
+}
+document.addEventListener('click', (e) => {
+  const back = e.target.closest('[data-go]');
+  if (back) go(back.dataset.go);
+  const tab = e.target.closest('.tab');
+  if (tab) {
+    const box = tab.parentElement;
+    for (const t of box.querySelectorAll('.tab')) { t.classList.toggle('on', t === tab); $(t.dataset.tab).hidden = t !== tab; }
+  }
+});
+
+/* ---------- Conexões ---------- */
+function renderHome(v) {
+  const s = v.settings || {};
+  const waState = { connected: ['ok', 'Conectado'], awaiting_pairing: ['wait', 'Aguardando QR'], disconnected: ['off', 'Desconectado'] }[v.session] || ['off', v.running ? 'Conectando…' : 'Parado'];
+  const igChannel = (v.channels || []).find((c) => c.id === 'instagram');
+  const igState = !s.instagram ? ['off', 'Desligado'] : igChannel && igChannel.state === 'connected' ? ['ok', 'Conectado'] : igChannel && igChannel.state === 'not_configured' ? ['wait', 'Falta o token'] : ['off', 'Desconectado'];
+  const bots = (s.routes || '').split('\n').filter((l) => l.trim()).length;
+  const scheduled = state.posts.filter((p) => p.status === 'scheduled').length;
+
+  const wa = h('div', { class: 'card', html: wave(['#25d366', '#25d366', '#1fa855']) },
+    h('div', { class: 'logo wa', html: ICONS.wa }),
+    h('div', { class: 'card-title' }, h('b', {}, 'WhatsApp'), h('span', { class: 'pill ' + waState[0] }, h('span', { class: 'dot ' + waState[0] }), waState[1])),
+    h('div', { class: 'account' }, v.phone ? maskPhone(v.phone) : 'Número ainda não conectado'),
+    h('div', { class: 'rows' },
+      h('div', { class: 'row' }, h('span', {}, '🤖 Bots de atendimento'), h('b', {}, bots ? `${bots} bot(s)` : 'Nenhum')),
+      h('div', { class: 'row' }, h('span', {}, '🗂️ Base de conhecimento'), h('b', {}, s.knowledgeBase ? `${v.knowledgeChats || 0} conversas` : 'Desligada'))),
+    h('div', { class: 'actions' },
+      h('button', { class: 'btn', type: 'button', onclick: () => go('whatsapp') }, '⚙️ Abrir'),
+      h('button', { class: 'btn', type: 'button', onclick: () => showError('Para desconectar o WhatsApp, remova este aparelho no celular: Aparelhos conectados. O bridge não desconecta a sessão sozinho.') }, '⛓️ Desconectar')));
+  const waCards = [wa, ...state.waConns.filter((c) => !c.main).map((c) => {
+    const pill = { connected: ['ok', 'Conectado'], awaiting_pairing: ['wait', 'Aguardando QR'], disconnected: ['off', 'Desconectado'] }[c.session] || ['off', c.running ? 'Conectando…' : 'Parado'];
+    return h('div', { class: 'card', html: wave(['#25d366', '#25d366', '#1fa855']) },
+      h('div', { class: 'logo wa', html: ICONS.wa }),
+      h('div', { class: 'card-title' }, h('b', {}, c.name || c.id), h('span', { class: 'pill ' + pill[0] }, h('span', { class: 'dot ' + pill[0] }), pill[1])),
+      h('div', { class: 'account' }, c.phone ? maskPhone(c.phone) : 'Número ainda não conectado'),
+      h('div', { class: 'rows' }, h('div', { class: 'row' }, h('span', {}, '💬 WhatsApp'), h('b', {}, 'conexão ' + c.id))),
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn', type: 'button', onclick: () => go(waLink(c.id)) }, c.session === 'awaiting_pairing' ? '📷 Ler o QR' : '⚙️ Abrir')));
+  })];
+
+  const igCard = (title, pill, accountLine, rows, actions) => h('div', { class: 'card', html: wave(['#fd5949', '#d6249f', '#8a3ab9']) },
+    h('div', { class: 'logo ig', html: ICONS.ig }),
+    h('div', { class: 'card-title' }, h('b', {}, title), h('span', { class: 'pill ' + pill[0] }, h('span', { class: 'dot ' + pill[0] }), pill[1])),
+    h('div', { class: 'account' }, accountLine),
+    h('div', { class: 'rows' }, ...rows.map(([k, val]) => h('div', { class: 'row' }, h('span', {}, k), h('b', {}, val)))),
+    h('div', { class: 'actions' }, ...actions));
+
+  // Instagram desligado: um card só, para ligar o canal.
+  if (!s.instagram) {
+    $('cards').replaceChildren(...waCards, igCard('Instagram', igState, 'Canal desligado', [['🗓️ Publicações', '—']], [
+      h('button', { class: 'btn', type: 'button', onclick: () => go('instagram') }, '⚙️ Abrir'),
+      h('button', { class: 'btn primary', type: 'button', onclick: () => act(() => call('bridge.saveSettings', { routes: s.routes, instagram: true })) }, '🔗 Ligar'),
+    ]));
+    return;
+  }
+  // Uma conexão por conta do Instagram; a principal sempre existe.
+  const accounts = (ig.data && ig.data.accounts && ig.data.accounts.length)
+    ? ig.data.accounts
+    : [{ id: 'principal', main: true, name: '', groups: [], bot: null, hasToken: !!v.hasInstagramToken }];
+  const cards = accounts.map((a) => {
+    const main = a.main || a.id === 'principal';
+    const username = a.username || (main && igChannel && igChannel.account ? igChannel.account.replace(/^@/, '') : null);
+    const pill = main ? igState : username ? ['ok', 'Conectado'] : a.hasToken ? ['wait', 'Verificando…'] : ['wait', 'Falta o token'];
+    return igCard(a.name || (main ? 'Instagram' : a.id), pill, username ? '@' + username : (a.hasToken ? 'Conta ainda não confirmada' : 'Salve o token da conta'), [
+      ['👥 Grupos do projeto', a.groups && a.groups.length ? a.groups.map((g) => g.name || 'grupo').join(', ') : 'Nenhum'],
+      ['🤖 Bot', a.bot === null || a.bot === undefined ? 'Nenhum' : 'Bot ' + (a.bot + 1)],
+      ['🗓️ Publicações', main ? scheduled + ' agendada(s) · com aprovação' : 'com aprovação'],
+    ], [
+      h('button', { class: 'btn', type: 'button', onclick: () => go(igLink(a.id)) }, '⚙️ Abrir'),
+      h('button', { class: 'btn', type: 'button', onclick: () => openIgSettings(a.id) }, '🛠️ Configurar'),
+    ]);
+  });
+  $('cards').replaceChildren(...waCards, ...cards);
+}
+
+/* ---------- WhatsApp ---------- */
+const KIND = {
+  received: ['💬', 'Mensagem recebida'], sent_text: ['📤', 'Texto enviado'], sent_image: ['🖼️', 'Imagem enviada'],
+  sent_video: ['🎬', 'Vídeo enviado'], sent_buttons: ['🔘', 'Mensagem com botões'], read: ['✓✓', 'Marcadas como lidas'],
+  edited: ['✏️', 'Mensagem editada'], deleted: ['🗑️', 'Apagada para todos'], button_click: ['👆', 'Clique em botão'],
+};
+function renderWhatsApp(v) {
+  const conn = v.connection || { id: 'principal', main: true };
+  $('wa-title').textContent = conn.main ? 'WhatsApp' : `WhatsApp · ${conn.name || conn.id}`;
+  $('wa-remove-box').hidden = !!conn.main;
+  $('wa-sub').textContent = `${v.phone ? maskPhone(v.phone) : 'Número não conectado'} · ${{ connected: 'conectado', awaiting_pairing: 'aguardando QR', disconnected: 'desconectado' }[v.session] || 'bridge sem resposta'}`;
+  $('wa-pair').hidden = !v.qrSvg;
+  if (v.qrSvg) $('qr').innerHTML = v.qrSvg;
+
+  const ev = state.activity;
+  const count = (k) => ev.filter((e) => (Array.isArray(k) ? k.includes(e.kind) : e.kind === k)).length;
+  const sentKinds = ['sent_text', 'sent_image', 'sent_video', 'sent_buttons'];
+  const chats = new Set(ev.filter((e) => e.chat).map((e) => e.chat)).size;
+  const kpi = (k, val, hint) => h('div', { class: 'kpi' }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, String(val)), hint ? h('div', { class: 'h' }, hint) : null);
+  $('wa-kpis').replaceChildren(
+    kpi('Recebidas', count('received')),
+    kpi('Enviadas', count(sentKinds), `${count('sent_image') + count('sent_video')} com mídia`),
+    kpi('Marcadas como lidas', count('read')),
+    kpi('Cliques em botões', count('button_click')),
+    kpi('Editadas / apagadas', `${count('edited')} / ${count('deleted')}`),
+    kpi('Conversas', chats, `nos últimos ${state.days} dias`));
+
+  const days = [];
+  for (let i = state.days - 1; i >= 0; i--) { const t = Date.now() / 1000 - i * 86400; days.push({ key: dayKey(t), t, in: 0, out: 0 }); }
+  for (const e of ev) { const d = days.find((x) => x.key === dayKey(e.ts)); if (!d) continue; if (e.kind === 'received') d.in++; else if (sentKinds.includes(e.kind)) d.out++; }
+  const max = Math.max(1, ...days.map((d) => Math.max(d.in, d.out)));
+  const step = state.days > 14 ? 5 : 1;
+  $('wa-chart').replaceChildren(...days.map((d, i) => h('div', { class: 'col' },
+    h('div', { class: 'bars' },
+      h('div', { class: 'bar in', style: `height:${(d.in / max) * 100}%`, title: `${d.in} recebidas` }),
+      h('div', { class: 'bar out', style: `height:${(d.out / max) * 100}%`, title: `${d.out} enviadas` })),
+    h('div', { class: 'lbl' }, i % step === 0 || i === days.length - 1 ? new Date(d.t * 1000).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' }) : ''))));
+
+  const recent = ev.slice(-12).reverse();
+  $('wa-recent').replaceChildren(...(recent.length ? recent.map((e) => {
+    const [icon, label] = KIND[e.kind] || ['•', e.kind];
+    return h('div', { class: 'item' }, h('div', { class: 'ic' }, icon), h('div', { class: 't' }, h('div', {}, label), h('div', {}, `${maskChat(e.chat)} · ${when(e.ts)}`)));
+  }) : [h('div', { class: 'empty' }, 'Nenhuma atividade no período.')]));
+
+  renderWaSettings(v);
+  if (chatsVisible()) renderChats();
+}
+
+function parseRoutes(text) {
+  return (text || '').split('\n').map((l) => l.trim()).filter(Boolean).map((line) => {
+    const bar = line.indexOf('|');
+    return { url: bar < 0 ? line : line.slice(0, bar).trim(), numbers: bar < 0 ? '' : line.slice(bar + 1).trim() };
+  });
+}
+function renderWaSettings(v) {
+  const s = v.settings || {};
+  if (state.routesDraft === null) state.routesDraft = parseRoutes(s.routes);
+  if (!document.activeElement || !$('routes').contains(document.activeElement)) {
+    $('routes').replaceChildren(...state.routesDraft.map((r, i) => h('div', { class: 'route' },
+      h('input', { placeholder: 'https://… (URL do webhook do bot)', value: r.url, oninput: (e) => { r.url = e.target.value; } }),
+      h('input', { placeholder: '5511999999999, 5511888888888 ou *', value: r.numbers, oninput: (e) => { r.numbers = e.target.value; } }),
+      h('button', { class: 'btn small', type: 'button', onclick: () => { state.routesDraft.splice(i, 1); renderWaSettings(v); } }, 'Remover'))));
+  }
+  if (document.activeElement !== $('kb')) $('kb').checked = !!s.knowledgeBase;
+  $('kb-status').textContent = s.knowledgeBase ? `Ligada: ${v.knowledgeChats || 0} conversas gravadas. Nada da base vai aos bots sozinho.` : (v.knowledgeChats ? `Desligada. Há uma base guardada com ${v.knowledgeChats} conversas.` : 'Desligada: nada é gravado.');
+  $('kb-delete').hidden = !!s.knowledgeBase || !v.knowledgeChats;
+  for (const [id, key] of [['interval', 'sendIntervalSecs'], ['jitter', 'sendJitterSecs']]) if (document.activeElement !== $(id) && typeof s[key] === 'number') $(id).value = s[key];
+  if (document.activeElement !== $('markread')) $('markread').checked = s.markReadOnReply !== false;
+  if (document.activeElement !== $('convlog')) $('convlog').checked = s.conversationLog !== false;
+  $('clear-webhook-token').disabled = !v.hasWebhookToken;
+}
+function routesText() { return state.routesDraft.filter((r) => r.url.trim()).map((r) => `${r.url.trim()} | ${r.numbers.trim()}`).join('\n'); }
+
+/* ---------- Instagram ---------- */
+const TYPE = { image: ['🖼️', 'Foto'], carousel: ['🗂️', 'Carrossel'], reel: ['🎬', 'Reel'], story: ['⭕', 'Story'] };
+function approvalPill(p) {
+  const a = p.approval || { state: 'pending' };
+  if (a.state === 'approved') return h('span', { class: 'pill ok' }, `Aprovado · ${a.by}`);
+  if (a.state === 'rejected') return h('span', { class: 'pill off' }, `Recusado · ${a.by}`);
+  return h('span', { class: 'pill wait' }, p.approvalRequestedAt ? 'Aguardando aprovação' : 'Pede aprovação 5 min antes');
+}
+function postRow(p, withActions) {
+  const [icon, label] = TYPE[p.kind] || ['•', p.kind];
+  const status = { scheduled: null, publishing: h('span', { class: 'pill wait' }, 'Publicando…'), published: h('span', { class: 'pill ok' }, 'Publicado'), failed: h('span', { class: 'pill off' }, 'Falhou'), cancelled: h('span', { class: 'pill off' }, 'Cancelado') }[p.status];
+  return h('div', { class: 'post' },
+    h('div', { class: 'thumb' }, icon),
+    h('div', { class: 'body' },
+      h('div', { class: 'meta' }, h('b', {}, label), h('span', { class: 'muted' }, when(p.status === 'published' && p.publishedAt ? p.publishedAt : p.scheduledAt)), status || approvalPill(p)),
+      h('div', { class: 'cap' }, p.caption || '(sem legenda)'),
+      p.error ? h('div', { class: 'err' }, p.error) : null,
+      p.approval && p.approval.reason ? h('div', { class: 'err' }, `Motivo: ${p.approval.reason}`) : null),
+    h('div', { class: 'btns' },
+      p.permalink ? h('a', { href: p.permalink, target: '_blank', rel: 'noopener' }, 'Ver') : null,
+      withActions && (p.status === 'scheduled' || p.status === 'failed') ? h('button', { class: 'btn small', type: 'button', onclick: () => postAction('instagram.publishNow', p.id) }, p.status === 'failed' ? 'Tentar de novo' : 'Publicar já') : null,
+      withActions && p.status === 'scheduled' ? h('button', { class: 'btn small', type: 'button', onclick: () => postAction('instagram.cancel', p.id) }, 'Cancelar') : null));
+}
+async function postAction(name, id) { try { await call(name, { id, account: igId() }); await loadInstagram(); renderInstagram(state.lastView); } catch (err) { showError(err); } }
+function renderInstagram(v) {
+  if (!v) return;
+  const s = v.settings || {};
+  const ch = (v.channels || []).find((c) => c.id === 'instagram');
+  const here = currentAccount();
+  const isMain = igId() === 'principal';
+  $('ig-title').textContent = igId() === 'nova' ? 'Nova conexão do Instagram' : (here && here.name) || (isMain ? 'Instagram' : igId());
+  for (const el of document.querySelectorAll('.ig-main-only')) el.hidden = !isMain;
+  $('ig-tabs').hidden = igId() === 'nova';
+  if (igId() === 'nova') {
+    $('ig-overview').hidden = true; $('ig-settings').hidden = false;
+    $('ig-sub').textContent = 'Conta profissional, com token da Meta. Ela vira uma conexão própria, com grupos, bot e posts separados.';
+    if (!ig.editing) editAccount(null);
+    return;
+  }
+  $('ig-sub').textContent = !s.instagram ? 'Canal desligado'
+    : isMain ? (ch && ch.state === 'connected' ? `${ch.account} · conectado` : (ch && ch.detail) || 'Sem conexão com a conta')
+    : here && here.username ? `@${here.username} · conectado` : here && here.hasToken ? 'Token salvo, conta ainda não confirmada' : 'Falta salvar o token da conta';
+  const posts = state.posts;
+  const monthAgo = Date.now() / 1000 - 30 * 86400;
+  const published = posts.filter((p) => p.status === 'published');
+  const scheduled = posts.filter((p) => p.status === 'scheduled');
+  const kpi = (k, val, hint) => h('div', { class: 'kpi' }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, String(val)), hint ? h('div', { class: 'h' }, hint) : null);
+  $('ig-kpis').replaceChildren(
+    kpi('Publicados', published.filter((p) => (p.publishedAt || p.scheduledAt) >= monthAgo).length, 'nos últimos 30 dias'),
+    kpi('Agendados', scheduled.length),
+    kpi('Aguardando aprovação', scheduled.filter((p) => !p.approval || p.approval.state === 'pending').length),
+    kpi('Falhas', posts.filter((p) => p.status === 'failed').length));
+  const next = scheduled.slice().sort((a, b) => a.scheduledAt - b.scheduledAt);
+  $('ig-next').replaceChildren(...(next.length ? next.map((p) => postRow(p, true)) : [h('div', { class: 'empty' }, 'Nada agendado.')]));
+  const done = posts.filter((p) => p.status !== 'scheduled').slice(0, 15);
+  $('ig-done').replaceChildren(...(done.length ? done.map((p) => postRow(p, true)) : [h('div', { class: 'empty' }, 'Nenhum post ainda.')]));
+
+  const a = state.account;
+  $('ig-account').replaceChildren(...(a ? [
+    h('div', { class: 'row' }, h('span', {}, 'Conta'), h('b', {}, '@' + a.username)),
+    h('div', { class: 'row' }, h('span', {}, 'Seguidores'), h('b', {}, String(a.followers ?? '—'))),
+    h('div', { class: 'row' }, h('span', {}, 'Posts no perfil'), h('b', {}, String(a.mediaCount ?? '—'))),
+    a.quotaTotal ? h('div', {}, h('div', { class: 'row' }, h('span', {}, 'Cota de publicação (24 h)'), h('b', {}, `${a.quotaUsed ?? 0} / ${a.quotaTotal}`)), h('div', { class: 'quota' }, h('div', { style: `width:${Math.min(100, ((a.quotaUsed || 0) / a.quotaTotal) * 100)}%` }))) : null,
+  ] : [h('div', { class: 'empty' }, state.accountError || (s.instagram ? 'Carregando…' : 'Ligue o canal nas configurações.'))]));
+
+  if (document.activeElement !== $('ig-enabled')) $('ig-enabled').checked = !!s.instagram;
+  if (document.activeElement !== $('ig-user') && !$('ig-user').dataset.dirty) $('ig-user').value = v.instagramUserId || '';
+  $('clear-ig-token').disabled = !v.hasInstagramToken;
+}
+
+/* ---------- Atendimentos ---------- */
+const CHAT_STATUS = {
+  waiting: ['wait', 'Aguardando bot'], failed: ['err', 'Falha na entrega'],
+  paused: ['pause', 'Pausada · você atende'], answered: ['ok', 'Respondida'],
+};
+const AUTHOR = { customer: 'Cliente', bot: '🤖 Bot', owner: '📱 Você (celular)', operator: '🧑 Você (painel)' };
+const MEDIA = { image: '📷 imagem', video: '🎬 vídeo', audio: '🎵 áudio', voice: '🎤 áudio de voz', document: '📄 documento', sticker: '🟡 figurinha' };
+function chatsVisible() { return waPage() && !$('wa-chats').hidden; }
+function chatTitle(c) { return (c && c.name) || (c && c.phone ? maskPhone(c.phone) : maskChat(c && c.chat)); }
+function shortWhen(secs) {
+  const d = new Date(secs * 1000), now = new Date();
+  return d.toDateString() === now.toDateString() ? d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
+}
+async function loadChats() {
+  try { state.chats = await orca.plugin.request('chat.list', waReq()) || []; state.chatsOff = false; }
+  catch (err) { state.chats = []; state.chatsOff = /desligado/.test(err && err.message || ''); state.chatsError = state.chatsOff ? null : err && err.message; }
+  if (state.chatSel) {
+    try { state.conv = await orca.plugin.request('chat.messages', waReq({ chat: state.chatSel })); }
+    catch (err) { state.conv = null; state.chatsError = err && err.message; }
+  }
+}
+function renderChats() {
+  const waiting = state.chats.filter((c) => c.status === 'waiting' || c.status === 'failed').length;
+  $('chats-badge').textContent = waiting ? `(${waiting})` : '';
+  $('chats-off').hidden = !state.chatsOff;
+  $('chats-on').hidden = state.chatsOff;
+  fitInbox();
+  if (state.chatsOff) return;
+
+  for (const b of $('chat-filter').querySelectorAll('button')) b.classList.toggle('on', b.dataset.f === state.chatFilter);
+  const list = state.chats.filter((c) => state.chatFilter === 'all' || c.status === state.chatFilter);
+  $('chat-list').replaceChildren(...(list.length ? list.map((c) => {
+    const [tone, label] = CHAT_STATUS[c.status] || ['off', c.status];
+    const who = c.lastAuthor === 'customer' ? '' : `${(AUTHOR[c.lastAuthor] || '').replace(/^\S+ /, '')}: `;
+    return h('button', { class: 'chat-row' + (c.chat === state.chatSel ? ' sel' : ''), type: 'button', onclick: () => openChat(c.chat) },
+      h('div', { class: 'top1' }, h('b', {}, chatTitle(c)), h('span', {}, shortWhen(c.lastTs))),
+      h('div', { class: 'prev' }, who + (c.preview || '')),
+      h('span', { class: 'pill ' + tone }, label));
+  }) : [h('div', { class: 'empty' }, state.chatsError || (state.chats.length ? 'Nada neste filtro.' : 'Nenhuma conversa com os bots nos últimos 30 dias.'))]));
+
+  const conv = state.conv;
+  const summary = state.chats.find((c) => c.chat === state.chatSel);
+  $('conv-empty').hidden = !!conv;
+  $('conv').hidden = !conv;
+  if (!conv) return;
+  const [tone, label] = CHAT_STATUS[summary ? summary.status : conv.paused ? 'paused' : 'answered'] || ['off', ''];
+  $('conv-name').textContent = chatTitle(summary || { chat: conv.chat });
+  $('conv-state').replaceChildren(h('span', { class: 'pill ' + tone }, label));
+  $('conv-sub').textContent = `${summary && summary.phone ? maskPhone(summary.phone) : maskChat(conv.chat)} · ${conv.messages.length} mensagem(ns)`;
+  $('conv-pause').textContent = conv.paused ? '▶ Devolver ao bot' : '⏸ Pausar bot e assumir';
+  $('conv-pause').className = 'btn small' + (conv.paused ? ' primary' : '');
+  const lastCustomer = conv.messages.slice().reverse().find((m) => m.author === 'customer');
+  $('conv-redeliver').hidden = !lastCustomer || lastCustomer.delivery === 'pending';
+  $('reply-hint').textContent = conv.paused
+    ? 'Conversa pausada: o bot não recebe as mensagens do cliente nem consegue enviar aqui. Só você responde.'
+    : 'O bot continua atendendo. Para responder sozinho, pause o bot antes.';
+
+  fitInbox();
+  const box = $('msgs');
+  const key = conv.chat + ':' + conv.messages.length + ':' + conv.messages.map((m) => m.delivery || '').join('');
+  if (box.dataset.key === key) return;
+  const sameChat = box.dataset.chat === conv.chat;
+  box.dataset.key = key; box.dataset.chat = conv.chat;
+  const kids = [];
+  let lastDay = null;
+  for (const m of conv.messages) {
+    const day = new Date(m.ts * 1000).toLocaleDateString('pt-BR', { weekday: 'short', day: '2-digit', month: '2-digit' });
+    if (day !== lastDay) { kids.push(h('div', { class: 'day' }, day)); lastDay = day; }
+    const media = m.media ? h('div', { class: 'media' }, (MEDIA[m.media.kind] || m.media.kind) + (m.media.fileName ? ` · ${m.media.fileName}` : '')) : null;
+    const meta = [h('span', {}, new Date(m.ts * 1000).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }))];
+    if (m.author === 'customer') {
+      if (m.delivery === 'delivered') meta.push(h('span', {}, `✓ entregue ao bot${m.attempts > 1 ? ` (tentativa ${m.attempts})` : ''}`));
+      else if (m.delivery === 'pending') meta.push(h('span', {}, '… enviando ao bot'));
+      else if (m.delivery === 'paused') meta.push(h('span', {}, '⏸ não foi ao bot (pausada)'));
+      else if (m.delivery === 'failed') meta.push(h('span', { class: 'fail' }, `⚠ não chegou ao bot${m.error ? `: ${m.error}` : ''}`));
+      if (m.id && (m.delivery === 'failed' || m.delivery === 'paused')) meta.push(h('button', { class: 'link', type: 'button', onclick: () => chatAction('chat.redeliver', { id: m.id }) }, 'Reenviar ao bot'));
     }
+    kids.push(h('div', { class: 'bubble ' + m.author },
+      m.author === 'customer' ? null : h('div', { class: 'by' }, AUTHOR[m.author] || m.author),
+      media, m.text ? h('div', {}, m.text) : null,
+      h('div', { class: 'meta' }, ...meta)));
+  }
+  if (!kids.length) kids.push(h('div', { class: 'empty' }, 'Sem mensagens.'));
+  box.replaceChildren(...kids);
+  // Conversa nova abre no fim; na mesma conversa, só acompanha se a pessoa já estava no fim.
+  if (!sameChat || state.stick) scrollToEnd();
+}
 
-    function showError(err) {
-      $('error').textContent = err && err.message ? err.message : String(err);
-      $('error').hidden = false;
+/** Desce a lista de mensagens até a última, depois de o navegador montar a tela. */
+function scrollToEnd() {
+  state.stick = true;
+  const box = $('msgs');
+  box.scrollTop = box.scrollHeight;
+  requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; });
+}
+
+/**
+ * Faz a caixa de atendimentos caber na janela: o que sobra abaixo do cabeçalho do painel, ou a
+ * janela inteira quando sobra pouco (janela baixa). Assim cabeçalho da conversa, mensagens e
+ * campo de resposta aparecem juntos, e só as mensagens rolam.
+ */
+function fitInbox() {
+  const inbox = $('chats-on');
+  inbox.classList.toggle('open', !!state.chatSel);
+  if (!chatsVisible() || inbox.hidden) return;
+  const pageTop = inbox.getBoundingClientRect().top + window.scrollY;
+  const below = window.innerHeight - pageTop - 16;
+  const height = below >= 420 ? below : window.innerHeight - 16;
+  inbox.style.height = `${Math.max(300, Math.floor(height))}px`;
+  // Sem espaço abaixo do cabeçalho, a conversa ocupa a janela toda: traz a caixa para o topo.
+  if (below < 420 && state.chatSel && Math.abs(inbox.getBoundingClientRect().top - 8) > 2) {
+    window.scrollTo({ top: pageTop - 8 });
+  }
+}
+
+async function openChat(chat) {
+  state.chatSel = chat; state.conv = null; state.stick = true; $('msgs').dataset.key = '';
+  renderChats();
+  await loadChats(); renderChats();
+  $('reply').focus({ preventScroll: true });
+}
+function closeChat() {
+  state.chatSel = null; state.conv = null; $('msgs').dataset.key = '';
+  renderChats();
+}
+async function chatAction(name, extra) {
+  if (!state.chatSel) return;
+  try { await call(name, waReq({ chat: state.chatSel, ...(extra || {}) })); }
+  catch (err) { showError(err); }
+  await loadChats(); renderChats();
+}
+async function sendReply() {
+  const text = $('reply').value;
+  if (!text.trim() || !state.chatSel) return;
+  $('reply-send').disabled = true;
+  try { await call('chat.send', waReq({ chat: state.chatSel, text })); $('reply').value = ''; state.stick = true; }
+  catch (err) { showError(err); }
+  finally { $('reply-send').disabled = false; }
+  await loadChats(); renderChats();
+}
+
+/* ---------- dados ---------- */
+async function loadActivity() { try { state.activity = await orca.plugin.request('bridge.activity', waReq({ days: state.days })) || []; } catch { state.activity = []; } }
+async function loadInstagram() {
+  const account = igPage() ? igId() : 'principal';
+  if (account === 'nova') { state.posts = []; state.account = null; return; }
+  try { state.posts = await orca.plugin.request('instagram.posts', { account }) || []; } catch { state.posts = []; }
+  try { state.account = await orca.plugin.request('instagram.account', { account }); state.accountError = null; } catch (err) { state.account = null; state.accountError = err && err.message; }
+}
+/** Contas do Instagram para os cards e as páginas, sem mostrar erro na tela a cada volta. */
+async function loadAccountsQuiet() {
+  try { ig.data = await orca.plugin.request('instagram.accounts', {}); } catch (err) { if (!ig.data) ig.data = { accounts: [], bots: [], error: err && err.message }; }
+}
+function render(v) {
+  state.lastView = v;
+  $('live-dot').className = 'dot ' + (v.running ? 'ok' : 'off');
+  $('live-text').textContent = v.running ? 'Bridge ativo' : 'Bridge parado';
+  $('toggle-bridge').textContent = v.running ? '⏸ Pausar' : '▶ Iniciar';
+  if (v.error) showError(v.error);
+  renderHome(v);
+  if (waPage()) renderWhatsApp(state.waView || v);
+  if (igPage()) renderInstagram(v);
+}
+let tick = 0;
+async function refresh() {
+  if (state.busy) return;
+  try {
+    const v = await orca.plugin.request('bridge.status', {});
+    // Outro número na tela: o estado, a configuração e o QR vêm do processo dele.
+    state.waView = waPage() && waId() !== 'principal' ? await orca.plugin.request('bridge.status', waReq()) : v;
+    if (waPage() && state.waFor !== waId()) {
+      state.waFor = waId(); state.routesDraft = null; state.chats = []; state.chatSel = null; state.conv = null; state.activity = []; tick = 0;
     }
+    if (route() === '' || tick % 5 === 0) { try { state.waConns = await orca.plugin.request('whatsapp.connections', {}) || []; } catch { /* mantém a última lista */ } }
+    if (chatsVisible()) await loadChats();
+    if (tick % 10 === 0) { if (waPage()) await loadActivity(); if ((v.settings || {}).instagram) { await loadInstagram(); await loadAccountsQuiet(); } }
+    tick++;
+    render(v);
+  } catch (err) { showError(err); }
+}
+async function refreshPage() { tick = 0; await refresh(); }
 
-    function clearError() {
-      $('error').hidden = true;
-      $('error').textContent = '';
-    }
+/* ---------- eventos ---------- */
+$('toggle-bridge').addEventListener('click', () => act(() => call(state.lastView && state.lastView.running ? 'bridge.stop' : 'bridge.start')));
+$('help').addEventListener('click', () => { $('helpbox').hidden = false; });
+$('help-close').addEventListener('click', () => { $('helpbox').hidden = true; });
+$('new-conn').addEventListener('click', () => {
+  const s = (state.lastView && state.lastView.settings) || {};
+  const option = (icon, title, text, onclick, disabled) => h('button', { class: 'btn', style: 'width:100%;justify-content:flex-start;text-align:left;margin:6px 0;padding:12px 14px', type: 'button', disabled: !!disabled, onclick },
+    h('span', { style: 'font-size:22px' }, icon), h('span', {}, h('b', {}, title), h('div', { class: 'muted', style: 'font-weight:400;font-size:12px' }, text)));
+  $('picker-list').replaceChildren(
+    option('📸', 'Instagram', 'Outra conta profissional, com seus próprios grupos, bot e posts.', async () => {
+      $('picker').hidden = true;
+      ig.editing = null;
+      if (!s.instagram) await act(() => call('bridge.saveSettings', { routes: s.routes, instagram: true }));
+      await loadAccountsQuiet();
+      go('instagram/nova');
+    }),
+    option('💬', 'WhatsApp', 'Outro número, com QR, bots, configurações, base de conhecimento e atendimentos próprios. O número de hoje continua como está.', () => newWhatsApp()),
+  );
+  $('picker').hidden = false;
+});
+$('picker-close').addEventListener('click', () => { $('picker').hidden = true; });
+/** Nome do número novo; depois de criar, abre a tela dele com o QR para parear. */
+function newWhatsApp() {
+  const name = h('input', { placeholder: 'Ex.: Loja, Suporte, Vendas', maxlength: '60' });
+  const create = h('button', { class: 'btn primary', type: 'button' }, 'Criar e mostrar o QR');
+  const submit = async () => {
+    if (!name.value.trim()) { showError('Dê um nome para a conexão.'); return; }
+    create.disabled = true;
+    try {
+      const added = await call('whatsapp.addConnection', { name: name.value });
+      $('picker').hidden = true;
+      go(waLink(added.id));
+    } catch (err) { showError(err); } finally { create.disabled = false; }
+  };
+  create.addEventListener('click', submit);
+  name.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+  $('picker-list').replaceChildren(
+    h('div', { class: 'field' }, h('span', {}, 'Nome da conexão'), name,
+      h('p', { class: 'hint' }, 'O número novo roda num processo próprio do bridge, com sessão, bots, base de conhecimento e atendimentos separados. Depois de criar, leia o QR com o celular desse número.')),
+    h('div', { style: 'display:flex;gap:8px' }, create, h('button', { class: 'btn', type: 'button', onclick: () => $('new-conn').click() }, 'Voltar')));
+  name.focus();
+}
+$('wa-range').addEventListener('click', async (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  state.days = Number(b.dataset.days);
+  for (const x of $('wa-range').querySelectorAll('button')) x.classList.toggle('on', x === b);
+  await loadActivity(); render(state.lastView);
+});
+$('add-route').addEventListener('click', () => { state.routesDraft.push({ url: '', numbers: '' }); renderWaSettings(state.lastView); });
+/** Rotas salvas do número aberto (os outros campos de configuração mandam junto). */
+function waRoutes() { return ((state.waView || state.lastView || {}).settings || {}).routes || ''; }
+$('save-routes').addEventListener('click', () => act(async () => { await call('bridge.saveSettings', waReq({ routes: routesText() })); state.routesDraft = null; }));
+$('kb').addEventListener('change', () => act(() => call('bridge.saveSettings', waReq({ routes: waRoutes(), knowledgeBase: $('kb').checked }))));
+$('kb-delete').addEventListener('click', () => act(() => call('bridge.deleteKnowledge', waReq())));
+$('save-sending').addEventListener('click', () => act(() => call('bridge.saveSettings', waReq({ routes: waRoutes(), sendIntervalSecs: $('interval').value, sendJitterSecs: $('jitter').value, markReadOnReply: $('markread').checked }))));
+$('wa-remove').addEventListener('click', () => act(async () => { await call('whatsapp.removeConnection', waReq()); go(''); }));
+$('save-webhook-token').addEventListener('click', () => { const token = $('webhook-token').value; $('webhook-token').value = ''; act(() => call('bridge.saveWebhookToken', { token })); });
+$('clear-webhook-token').addEventListener('click', () => act(() => call('bridge.saveWebhookToken', { token: '' })));
+$('ig-enabled').addEventListener('change', () => act(() => call('bridge.saveSettings', { routes: state.lastView.settings.routes, instagram: $('ig-enabled').checked })));
+$('ig-user').addEventListener('input', () => { $('ig-user').dataset.dirty = '1'; });
+$('save-ig-token').addEventListener('click', () => {
+  const token = $('ig-token').value, userId = $('ig-user').value;
+  if (!token.trim() && !userId.trim()) { showError('Cole o token (e, se for EAA…, o ID da conta) antes de salvar.'); return; }
+  $('ig-token').value = ''; delete $('ig-user').dataset.dirty;
+  act(() => call('instagram.saveToken', { token, userId }));
+});
+$('clear-ig-token').addEventListener('click', () => act(() => call('instagram.saveToken', { token: '' })));
 
-    async function call(name, input) {
-      clearError();
-      return orca.plugin.request(name, input || {});
-    }
-
-    function digitsOf(text) {
-      return text.split(/[,;]/).map((part) => part.replace(/\D/g, '')).filter((part) => part !== '');
-    }
-
-    /** Linhas salvas (`URL | números`) viram rascunho do assistente. */
-    function parseRoutes(text) {
-      const bots = [];
-      for (const raw of text.split('\n')) {
-        const line = raw.trim();
-        if (line === '') continue;
-        const bar = line.indexOf('|');
-        const url = bar < 0 ? line : line.slice(0, bar).trim();
-        const parts = bar < 0 ? [] : line.slice(bar + 1).split(',').map((p) => p.trim()).filter((p) => p !== '');
-        const anyone = parts.includes('*');
-        bots.push({ url, numbers: parts.filter((p) => p !== '*').join(', '), anyone });
-      }
-      return bots;
-    }
-
-    function blankBot() {
-      return { url: '', numbers: '', anyone: false };
-    }
-
-    /** Primeiro problema encontrado no rascunho, em português, ou `null`. */
-    function draftProblem() {
-      if (state.draft.length === 0) return 'Adicione pelo menos um bot.';
-      for (let i = 0; i < state.draft.length; i += 1) {
-        const bot = state.draft[i];
-        const label = `Bot ${i + 1}`;
-        if (!/^https?:\/\/\S+$/.test(bot.url.trim())) {
-          return `${label}: a URL precisa começar com https:// (ou http://) e ser a URL copiada do Orca.`;
-        }
-        if (!bot.anyone && digitsOf(bot.numbers).length === 0) {
-          return `${label}: informe pelo menos um número com DDI e DDD, ou marque "qualquer número".`;
-        }
-      }
-      return null;
-    }
-
-    function draftText() {
-      return state.draft
-        .map((bot) => `${bot.url.trim()} | ${bot.anyone ? '*' : digitsOf(bot.numbers).join(', ')}`)
-        .join('\n');
-    }
-
-    /* ---------- assistente ---------- */
-
-    function botCard(bot, index) {
-      const removable = state.draft.length > 1;
-      return h('div', { class: 'card' },
-        h('div', { class: 'card-head' },
-          h('strong', {}, `Bot ${index + 1}`),
-          removable
-            ? h('button', { type: 'button', onclick: () => { state.draft.splice(index, 1); renderWizard(); } }, 'Remover')
-            : null,
-        ),
-        h('label', { for: `url-${index}` }, 'URL do webhook deste bot'),
-        h('input', {
-          id: `url-${index}`,
-          type: 'url',
-          placeholder: 'https://…',
-          value: bot.url,
-          oninput: (event) => { bot.url = event.target.value; },
-        }),
-        h('details', {},
-          h('summary', {}, 'Onde encontro essa URL?'),
-          h('ol', {},
-            h('li', {}, 'No Orca, abra Configurações › Bots › (nome do bot) › Webhooks.'),
-            h('li', {}, 'Se o bot não tiver webhook, peça ao próprio bot, no chat dele, para criar um webhook de recebimento de mensagens.'),
-            h('li', {}, 'No card do webhook, clique em Copiar URL e cole aqui.'),
-          ),
-          h('p', { class: 'warn' }, 'A URL é um segredo: quem a tiver pode mandar mensagens ao bot. Não monte a URL à mão.'),
-        ),
-        h('label', { for: `nums-${index}` }, 'Números que falam com este bot'),
-        h('input', {
-          id: `nums-${index}`,
-          placeholder: '5511999999999, 5511888888888',
-          value: bot.numbers,
-          disabled: bot.anyone,
-          oninput: (event) => { bot.numbers = event.target.value; },
-        }),
-        h('label', { class: 'check' },
-          h('input', {
-            type: 'checkbox',
-            checked: bot.anyone,
-            onchange: (event) => { bot.anyone = event.target.checked; renderWizard(); },
-          }),
-          'Qualquer número pode falar com este bot',
-        ),
-        bot.anyone ? h('p', { class: 'warn' }, 'Qualquer pessoa que mandar mensagem privada ao número chega a este bot.') : null,
-      );
-    }
-
-    function renderWizard() {
-      const body = $('wizard-body');
-      body.replaceChildren();
-      $('step-1').className = state.step === 'bots' ? 'on' : '';
-      $('step-2').className = state.step === 'review' ? 'on' : '';
-
-      if (state.step === 'bots') {
-        body.append(
-          h('p', {}, 'Cada bot do Orca recebe as mensagens dos números que você colocar nele. Um número só vai para o primeiro bot da lista que o atende.'),
-          ...state.draft.map((bot, index) => botCard(bot, index)),
-          h('button', { type: 'button', onclick: () => { state.draft.push(blankBot()); renderWizard(); } }, '+ Adicionar outro bot'),
-          h('div', { class: 'row' },
-            h('button', { type: 'button', onclick: closeWizard }, 'Cancelar'),
-            h('button', { class: 'primary', type: 'button', onclick: goToReview }, 'Próximo'),
-          ),
-        );
-        return;
-      }
-
-      body.append(
-        h('p', {}, 'Confira antes de salvar. Ao salvar, o bridge é reiniciado com essa configuração.'),
-        ...state.draft.map((bot, index) => h('div', { class: 'card' },
-          h('strong', {}, `Bot ${index + 1}`),
-          h('div', { class: 'url' }, bot.url.trim()),
-          h('div', {}, bot.anyone ? 'Atende: qualquer número' : `Atende: ${digitsOf(bot.numbers).join(', ')}`),
-        )),
-        ...(state.draft.some((bot) => bot.anyone)
-          ? [h('p', { class: 'warn' }, 'Há um bot aberto a qualquer número. Confirme que é isso mesmo.')]
-          : []),
-        h('div', { class: 'row' },
-          h('button', { type: 'button', onclick: () => { state.step = 'bots'; renderWizard(); } }, 'Voltar'),
-          h('button', { class: 'primary', type: 'button', disabled: state.busy, onclick: saveWizard }, 'Salvar e iniciar'),
-        ),
-      );
-    }
-
-    function openWizard() {
-      state.draft = parseRoutes(state.savedRoutes);
-      if (state.draft.length === 0) state.draft = [blankBot()];
-      state.step = 'bots';
-      state.wizardOpen = true;
-      $('wizard').hidden = false;
-      $('configure').hidden = true;
-      renderWizard();
-    }
-
-    function closeWizard() {
-      state.wizardOpen = false;
-      $('wizard').hidden = true;
-      $('configure').hidden = false;
-      clearError();
-    }
-
-    function goToReview() {
-      const problem = draftProblem();
-      if (problem) {
-        showError(problem);
-        return;
-      }
-      clearError();
-      state.step = 'review';
-      renderWizard();
-    }
-
-    async function saveWizard() {
-      const problem = draftProblem();
-      if (problem) {
-        state.step = 'bots';
-        showError(problem);
-        renderWizard();
-        return;
-      }
-      state.busy = true;
-      try {
-        const view = await call('bridge.saveSettings', { routes: draftText() });
-        closeWizard();
-        render(view);
-      } catch (err) {
-        showError(err);
-      } finally {
-        state.busy = false;
-        if (state.wizardOpen) renderWizard();
-      }
-    }
-
-    /* ---------- estado ---------- */
-
-    function render(view) {
-      state.running = !!view.running;
-      state.session = view.session || null;
-      state.hasWebhookToken = !!view.hasWebhookToken;
-
-      if (view.settings) {
-        state.knowledgeBase = !!view.settings.knowledgeBase;
-        if (document.activeElement !== $('markReadOnReply')) $('markReadOnReply').checked = view.settings.markReadOnReply !== false;
-        state.savedRoutes = view.settings.routes;
-        // Não sobrescreve o que a pessoa está digitando.
-        for (const id of ['sendIntervalSecs', 'sendJitterSecs']) {
-          if (document.activeElement !== $(id) && typeof view.settings[id] === 'number') $(id).value = String(view.settings[id]);
-        }
-      }
-      const bots = parseRoutes(state.savedRoutes);
-      $('routes-summary').textContent = bots.length === 0
-        ? 'Nenhum bot configurado ainda.'
-        : `${bots.length} bot(s) configurado(s).`;
-      $('routes-list').replaceChildren(...bots.map((bot, index) => h('li', {},
-        `Bot ${index + 1}: ${bot.anyone ? 'qualquer número' : bot.numbers || 'sem números'}`,
-      )));
-
-      $('running-dot').className = 'dot ' + (state.running ? 'ok' : 'off');
-      $('running-text').textContent = state.running ? 'Bridge rodando' : 'Bridge parado';
-      $('start').disabled = state.running;
-      $('stop').disabled = !state.running;
-
-      const labels = {
-        connected: ['ok', 'WhatsApp conectado'],
-        awaiting_pairing: ['wait', 'Aguardando leitura do QR'],
-        disconnected: ['off', 'WhatsApp desconectado'],
-      };
-      const [tone, text] = labels[state.session] || ['off', 'API do bridge não responde'];
-      $('session-dot').className = 'dot ' + tone;
-      $('session-text').textContent = text;
-
-      if (view.error) showError(view.error);
-
-      if (view.qrSvg) {
-        $('qr').innerHTML = view.qrSvg;
-        $('qr').hidden = false;
-        $('pair-hint').textContent = 'No WhatsApp: Aparelhos conectados > Conectar um aparelho, e leia o código.';
-      } else {
-        $('qr').hidden = true;
-        $('qr').innerHTML = '';
-        $('pair-hint').textContent = state.session === 'connected'
-          ? 'Telefone pareado.'
-          : 'Quando o bridge estiver rodando e sem sessão, o QR aparece aqui.';
-      }
-
-      const configured = bots.length > 0;
-      $('mark-bots').textContent = configured ? '✓' : '○';
-      $('mark-run').textContent = state.running ? '✓' : '○';
-      $('mark-phone').textContent = state.session === 'connected' ? '✓' : '○';
-      $('text-bots').textContent = configured
-        ? 'Bots e números escolhidos'
-        : 'Escolher os bots e os números de cada um';
-
-      $('clear-token').disabled = !state.hasWebhookToken;
-      renderKnowledge(view);
-    }
-
-    /* ---------- base de conhecimento ---------- */
-
-    function renderKnowledge(view) {
-      state.knowledgeChats = view.knowledgeChats || 0;
-      // Com uma confirmação aberta, a caixa mostra o que a pessoa escolheu.
-      if (!state.kbPending) $('kb-toggle').checked = state.knowledgeBase;
-      const chats = state.knowledgeChats;
-      $('kb-status').textContent = state.knowledgeBase
-        ? `Ligada: ${chats} conversa(s) gravada(s) até agora.`
-        : chats > 0
-          ? `Desligada. Há uma base guardada com ${chats} conversa(s).`
-          : 'Desligada: nada é gravado.';
-      $('kb-delete-area').hidden = state.knowledgeBase || chats === 0;
-    }
-
-    function knowledgeWarning(turnOn) {
-      if (!turnOn) {
-        return 'O bridge para de gravar e reinicia, sem perder a conexão com o telefone. A base que já existe continua guardada até você apagá-la.';
-      }
-      if (state.session === 'connected') {
-        return 'O telefone já está conectado. Daqui em diante, as mensagens novas são gravadas. O histórico antigo só vem numa nova conexão: seria preciso remover este aparelho em "Aparelhos conectados", no celular, e ler o QR de novo. O bridge não faz isso sozinho. Ao confirmar, ele reinicia sem perder a conexão.';
-      }
-      return 'Ao ler o QR, o bridge pede ao WhatsApp o histórico completo (o máximo que ele liberar) e grava tudo neste computador. A partir daí, grava também as mensagens novas.';
-    }
-
-    $('kb-toggle').addEventListener('change', () => {
-      const turnOn = $('kb-toggle').checked;
-      if (turnOn === state.knowledgeBase) {
-        state.kbPending = false;
-        $('kb-confirm').hidden = true;
-        return;
-      }
-      state.kbPending = true;
-      $('kb-confirm-text').textContent = knowledgeWarning(turnOn);
-      $('kb-confirm').hidden = false;
-    });
-
-    $('kb-cancel').addEventListener('click', () => {
-      state.kbPending = false;
-      $('kb-confirm').hidden = true;
-      $('kb-toggle').checked = state.knowledgeBase;
-    });
-
-    $('kb-save').addEventListener('click', () => {
-      const knowledgeBase = $('kb-toggle').checked;
-      $('kb-confirm').hidden = true;
-      act(async () => {
-        try {
-          return await call('bridge.saveSettings', { routes: state.savedRoutes, knowledgeBase });
-        } finally {
-          state.kbPending = false;
-        }
+/* ---------- contas do Instagram, grupos e bot ---------- */
+const ig = { data: null, groups: null, editing: null };
+async function loadAccounts() {
+  try { ig.data = await call('instagram.accounts'); } catch (err) { ig.data = { accounts: [], bots: [], error: err && err.message }; }
+  renderAccounts();
+}
+async function loadGroups() {
+  if (ig.groups) return;
+  try { ig.groups = await call('whatsapp.groups') || []; } catch { ig.groups = []; }
+}
+function botLabel(index) {
+  const bot = ((ig.data && ig.data.bots) || []).find((b) => b.index === index);
+  if (!bot) return 'bot removido das rotas';
+  return `Bot ${index + 1} (${bot.numbers.map((n) => (n === '*' ? 'todos' : maskPhone(n))).join(', ')})`;
+}
+function renderAccounts() {
+  const box = $('ig-accounts');
+  if (!ig.data) { box.replaceChildren(h('div', { class: 'empty' }, 'Carregando…')); return; }
+  if (ig.data.error) { box.replaceChildren(h('div', { class: 'empty' }, ig.data.error)); return; }
+  box.replaceChildren(...ig.data.accounts.filter((a) => a.id === igId()).map((a) => h('div', { class: 'panel', style: 'margin:8px 0' },
+    h('div', { class: 'row' },
+      h('span', {}, h('b', {}, a.name || (a.main ? 'Conta principal' : a.id)), a.username ? ` @${a.username}` : ''),
+      h('span', { class: 'pill ' + (a.hasToken ? 'ok' : 'wait') }, a.hasToken ? 'Token salvo' : 'Falta o token')),
+    h('div', { class: 'muted' }, a.groups.length ? '👥 ' + a.groups.map((g) => g.name || 'grupo').join(', ') : '👥 Sem grupo (a aprovação usa o padrão)'),
+    h('div', { class: 'muted' }, a.bot === null ? '🤖 Sem bot: só os comandos com foto' : '🤖 ' + botLabel(a.bot)),
+    a.niche || a.hashtags.length ? h('div', { class: 'muted' }, `🎯 ${a.niche || '—'}${a.hashtags.length ? ' · ' + a.hashtags.map((t) => '#' + t).join(' ') : ''}`) : null,
+    h('div', { style: 'margin-top:8px;display:flex;gap:8px' },
+      h('button', { class: 'btn small', type: 'button', onclick: () => editAccount(a) }, '✏️ Editar'),
+      a.main ? null : h('button', { class: 'btn small danger', type: 'button', onclick: () => removeAccount(a) }, 'Remover esta conexão')))));
+}
+async function editAccount(account) {
+  ig.editing = account || { id: '', name: '', niche: '', hashtags: [], groups: [], bot: null, main: false };
+  await loadGroups();
+  const a = ig.editing;
+  const chosen = new Set(a.groups.map((g) => g.jid));
+  const name = h('input', { value: a.name, placeholder: 'Ex.: Digital, Loja' });
+  const niche = h('input', { value: a.niche, placeholder: 'Ex.: marketing digital para pequenos negócios' });
+  const tags = h('input', { value: a.hashtags.map((t) => '#' + t).join(' '), placeholder: '#marketingdigital #empreendedorismo' });
+  const token = h('input', { type: 'password', autocomplete: 'off', placeholder: a.id ? 'vazio mantém o salvo' : 'IGAA… ou EAA…' });
+  const user = h('input', { inputmode: 'numeric', autocomplete: 'off', value: a.userId || '' });
+  const bot = h('select', {}, h('option', { value: '' }, 'Nenhum (só comandos com foto)'),
+    ...((ig.data && ig.data.bots) || []).map((b) => h('option', { value: String(b.index), selected: a.bot === b.index }, botLabel(b.index))));
+  const filter = h('input', { placeholder: 'Buscar grupo pelo nome' });
+  const groupList = h('div', { class: 'list', style: 'max-height:220px;overflow:auto' });
+  const known = [...(ig.groups || [])];
+  for (const g of a.groups) if (!known.some((k) => k.jid === g.jid)) known.push({ jid: g.jid, name: g.name || g.jid });
+  const drawGroups = () => {
+    const q = filter.value.trim().toLowerCase();
+    const shown = known.filter((g) => chosen.has(g.jid) || !q || (g.name || '').toLowerCase().includes(q)).slice(0, 60);
+    groupList.replaceChildren(...(shown.length ? shown.map((g) => {
+      const box = h('input', { type: 'checkbox', checked: chosen.has(g.jid) });
+      box.addEventListener('change', () => { if (box.checked) chosen.add(g.jid); else chosen.delete(g.jid); });
+      return h('label', { class: 'check' }, box, ` ${g.name || g.jid}`, g.members ? h('span', { class: 'muted' }, ` · ${g.members} pessoas`) : null);
+    }) : [h('p', { class: 'muted' }, ig.groups && ig.groups.length ? 'Nenhum grupo com esse nome.' : 'Conecte o WhatsApp para listar os grupos.')]));
+  };
+  filter.addEventListener('input', drawGroups);
+  drawGroups();
+  const field = (label, input, hint) => h('div', { class: 'field' }, h('span', {}, label), input, hint ? h('p', { class: 'hint' }, hint) : null);
+  const save = h('button', { class: 'btn primary', type: 'button' }, 'Salvar e reiniciar o bridge');
+  save.addEventListener('click', async () => {
+    save.disabled = true;
+    try {
+      const before = new Set(((ig.data && ig.data.accounts) || []).map((x) => x.id));
+      ig.data = await call('instagram.saveAccount', {
+        id: a.id, name: name.value, niche: niche.value, hashtags: tags.value, groups: [...chosen],
+        bot: bot.value === '' ? null : Number(bot.value), token: token.value, userId: user.value,
       });
-    });
+      ig.editing = null; $('ig-account-form').hidden = true;
+      // Conta nova: vira uma conexão própria e abre o dashboard dela.
+      const created = !a.id && ig.data.accounts.find((x) => !before.has(x.id));
+      if (created) { go(igLink(created.id)); return; }
+      renderAccounts();
+    } catch (err) { showError(err); } finally { save.disabled = false; }
+  });
+  const cancel = h('button', { class: 'btn', type: 'button', onclick: () => { ig.editing = null; $('ig-account-form').hidden = true; if (igId() === 'nova') go(''); } }, 'Cancelar');
+  $('ig-account-form').replaceChildren(h('div', { class: 'panel', style: 'margin:8px 0' },
+    h('h2', {}, a.id ? `Editar ${a.name || (a.main ? 'conta principal' : a.id)}` : 'Nova conta'),
+    field('Nome', name, a.main ? 'A conta principal usa o token salvo acima.' : null),
+    field('Nicho', niche, 'Do que o perfil fala. O bot usa para sugerir temas.'),
+    field('Hashtags do nicho', tags, 'Separadas por espaço ou vírgula. O bridge pesquisa os posts em alta nelas (a Meta permite 30 hashtags diferentes por semana).'),
+    field('Grupos do WhatsApp do projeto', h('div', {}, filter, groupList), 'Lá chegam os pedidos e as prévias para aprovar.'),
+    field('Bot que atende os grupos', bot, 'O bot recebe o que a equipe escreve no grupo, sugere temas, cria a arte e manda para aprovar.'),
+    a.main ? null : field('Token (IGAA… ou EAA…)', token, 'Fica num arquivo só seu neste computador e não é mostrado de volta.'),
+    a.main ? null : field('ID da conta do Instagram (para token EAA…)', user),
+    h('div', { style: 'display:flex;gap:8px' }, save, cancel)));
+  $('ig-account-form').hidden = false;
+  name.focus();
+}
+async function removeAccount(account) {
+  try { ig.data = await call('instagram.deleteAccount', { id: account.id }); go(''); } catch (err) { showError(err); }
+}
+/** A conta da página aberta, se já carregada. */
+function currentAccount() { return ((ig.data && ig.data.accounts) || []).find((a) => a.id === igId()) || null; }
+/** Abre as configurações de uma conta. */
+function openIgSettings(id) { go(igLink(id)); setTimeout(() => { document.querySelector('[data-tab="ig-settings"]').click(); }, 60); }
+document.querySelector('[data-tab="ig-settings"]').addEventListener('click', () => loadAccounts());
 
-    $('kb-delete').addEventListener('click', () => { $('kb-delete-confirm').hidden = false; });
-    $('kb-delete-no').addEventListener('click', () => { $('kb-delete-confirm').hidden = true; });
-    $('kb-delete-yes').addEventListener('click', () => {
-      $('kb-delete-confirm').hidden = true;
-      act(() => call('bridge.deleteKnowledge'));
-    });
+$('convlog').addEventListener('change', () => act(() => call('bridge.saveSettings', waReq({ routes: waRoutes(), conversationLog: $('convlog').checked }))));
+$('chat-filter').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; state.chatFilter = b.dataset.f; renderChats(); });
+$('conv-pause').addEventListener('click', () => chatAction(state.conv && state.conv.paused ? 'chat.resume' : 'chat.pause'));
+$('conv-read').addEventListener('click', () => chatAction('chat.read'));
+$('conv-redeliver').addEventListener('click', () => chatAction('chat.redeliver'));
+$('reply-send').addEventListener('click', sendReply);
+$('reply').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendReply(); } });
+document.querySelector('[data-tab="wa-chats"]').addEventListener('click', async () => { fitInbox(); await loadChats(); renderChats(); if (state.chatSel) scrollToEnd(); });
+$('conv-back').addEventListener('click', closeChat);
+// Está no fim? Então mensagens novas rolam junto; se a pessoa subiu para ler, a lista fica parada.
+$('msgs').addEventListener('scroll', () => { const b = $('msgs'); state.stick = b.scrollHeight - b.scrollTop - b.clientHeight < 40; });
+window.addEventListener('resize', () => { fitInbox(); if (state.stick && state.chatSel) scrollToEnd(); });
 
-    async function refresh() {
-      if (state.busy) return;
-      try {
-        render(await call('bridge.status'));
-      } catch (err) {
-        showError(err);
-      }
-    }
-
-    async function act(fn) {
-      state.busy = true;
-      try {
-        render(await fn());
-      } catch (err) {
-        showError(err);
-      } finally {
-        state.busy = false;
-      }
-    }
-
-    /* ---------- eventos ---------- */
-
-    $('configure').addEventListener('click', openWizard);
-    $('start').addEventListener('click', () => act(() => call('bridge.start')));
-    $('stop').addEventListener('click', () => act(() => call('bridge.stop')));
-
-    $('token').addEventListener('submit', (event) => {
-      event.preventDefault();
-      const token = $('webhookToken').value;
-      $('webhookToken').value = '';
-      act(() => call('bridge.saveWebhookToken', { token }));
-    });
-
-    $('pacing').addEventListener('submit', (event) => {
-      event.preventDefault();
-      act(() => call('bridge.saveSettings', {
-        routes: state.savedRoutes,
-        sendIntervalSecs: $('sendIntervalSecs').value,
-        sendJitterSecs: $('sendJitterSecs').value,
-      }));
-    });
-
-    $('markReadOnReply').addEventListener('change', () => {
-      act(() => call('bridge.saveSettings', {
-        routes: state.savedRoutes,
-        markReadOnReply: $('markReadOnReply').checked,
-      }));
-    });
-
-    $('clear-token').addEventListener('click', () => {
-      act(() => call('bridge.saveWebhookToken', { token: '' }));
-    });
-
-    refresh();
-    setInterval(refresh, 2000);
-  </script>
+showPage();
+refresh();
+setInterval(refresh, 3000);
+</script>
 </body>
 </html>

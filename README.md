@@ -1,7 +1,9 @@
 # messaging-agent-bridge
 
-Ponte local em Rust para agentes lerem e responderem mensagens de apps de conversa.
-Hoje tem o WhatsApp; a ideia é adicionar outros canais (ex.: Instagram) no mesmo modelo.
+Ponte local em Rust para agentes lerem e responderem mensagens e publicarem em redes sociais.
+Cada rede é um **canal**: hoje o WhatsApp (mensagens) e o Instagram (publicar e agendar posts).
+`GET /channels` lista os canais ligados; novos canais entram no mesmo modelo (uma porta em
+`application`, a implementação em `infra/<canal>` e as rotas em `/<canal>/...`).
 
 > **Aviso:** a conexão com o WhatsApp usa a biblioteca não oficial `whatsapp-rust`.
 > O WhatsApp pode bloquear números que façam automação. Use só um número secundário para testes.
@@ -18,8 +20,25 @@ Hoje tem o WhatsApp; a ideia é adicionar outros canais (ex.: Instagram) no mesm
 Escuta em `127.0.0.1:8080` por padrão. Exige `Authorization: Bearer <API_TOKEN>`, exceto em `/health`.
 
 - `GET /health`: `ok`
-- `GET /session`: `connected`, `awaiting_pairing` ou `disconnected`
-- `GET /messages?limit=N`: mensagens recentes recebidas (texto ou mídia)
+- `GET /channels`: canais ligados e o estado de cada um: `[{"id":"whatsapp","kind","state","features":["messages"]}, {"id":"instagram","state","features":["publish"],"account":"@usuario"}]`. `state` é `connected`, `disconnected`, `awaiting_pairing` ou `not_configured` (com o motivo em `detail`)
+
+### Vários números de WhatsApp (conexões)
+
+Cada número de WhatsApp é uma conexão, com processo, sessão, rotas de bot, configurações, base de conhecimento e atendimentos próprios. A de sempre se chama `principal`; as outras são criadas no painel (Conexões › + Nova conexão › WhatsApp).
+
+- A API de todos os números fica em `127.0.0.1:8080`, com o mesmo token. Para falar com outro número, informe a conexão de um destes jeitos: parâmetro `?connection=loja`, cabeçalho `X-Connection: loja` ou campo `"connection": "loja"` no corpo JSON. Vale para todas as rotas do WhatsApp (`/session`, `/messages`, `/messages/image`, `/messages/video`, `/messages/buttons`, `/messages/read`, `/messages/edit`, `/messages/delete`, `/contacts`, `/groups`, `/pairing`, `/activity`, `/conversations...`)
+- **Sem `connection`, o pedido vai ao número principal**, como antes: quem já usa a API não precisa mudar nada
+- Conexão desconhecida: 404 com a lista em `GET /connections`. Conexão parada: 502
+- `GET /connections`: `[{"id":"principal","name":"","state":"connected","phone":"55...","main":true}, {"id":"loja","name":"Loja","state":"awaiting_pairing","main":false}]`. `state` é `connected`, `awaiting_pairing`, `disconnected` ou `offline` (o processo do número não respondeu)
+- O webhook diz de qual número veio cada mensagem: `"connection"` e `"connectionName"` no corpo (e em cada item de `messages`). Para responder pelo mesmo número, mande o mesmo `connection` no `POST /messages`. Enquanto o principal é o único número, o corpo dele fica como sempre, sem esses campos
+- O Instagram roda só no número principal
+
+Por dentro: o principal escuta em `127.0.0.1:8080` e repassa os pedidos com `connection` ao processo do outro número (`127.0.0.1:8081`, `8082`...). Cada número guarda tudo em `<pasta de dados>/whatsapp/<id>/` (sessão, `knowledge/`, `conversations.jsonl`, `activity.jsonl`, contatos e mídia); o principal continua na pasta de dados, como sempre.
+
+### WhatsApp
+
+- `GET /session`: `{"state","connection","connectionName","phone"}`, com `state` igual a `connected`, `awaiting_pairing` ou `disconnected`
+- `GET /messages?limit=N`: mensagens recentes recebidas (texto ou mídia), cada uma com a `connection` que a recebeu
 - `POST /messages` com `{"chat": "...", "text": "..."}`: envia texto. `chat` é o JID (`5511999999999@s.whatsapp.net`) ou o `chatId` recebido. Envios a números diferentes respeitam a pausa de `SEND_INTERVAL_SECS`: a requisição fica esperando a vez. Responde `{"status":"sent","id":"..."}`, com o id da mensagem enviada (para editar ou apagar depois)
 
 - `POST /messages/image` com `{"chat": "...", "path": "C:\\caminho\\foto.png", "caption": "opcional"}`: envia uma imagem PNG ou JPEG desta máquina, de até 16 MB. O tipo é conferido pelo conteúdo, não pela extensão. Segue a mesma pausa entre envios do texto. Erros de arquivo respondem 400 antes de entrar na fila. Responde `{"status":"sent","id":"..."}`, como o texto
@@ -36,6 +55,75 @@ Mídia recebida é salva em `data/media/`.
 
 Os nomes para a busca ficam em `contacts.json`, ao lado do banco da sessão. Eles vêm da agenda do celular (sincronização de estado do WhatsApp; se ainda não houver nenhum nome da agenda, o bridge pede essa sincronização uma vez ao conectar), dos nomes das mensagens recebidas e do histórico, e dos nomes da base de conhecimento, quando ela está ligada.
 
+### Atendimentos (painel)
+
+Com `CONVERSATION_LOG` ligado (padrão), o bridge anota as conversas que passam pelos bots: cada mensagem do cliente que casou com uma rota (e se o webhook a aceitou, em quantas tentativas, ou o erro), cada envio pela API (texto, imagem, vídeo, botões) e o que o dono escrever pelo celular nessas conversas. O texto fica só nesta máquina, em `conversations.jsonl` ao lado da sessão, por 30 dias.
+
+- `GET /conversations`: `[{"chat","name","phone","lastTs","lastAuthor","preview","messages","paused","status"}]`, da mais recente para a mais antiga. `status` é `waiting` (o cliente escreveu por último), `failed` (a última dele não chegou ao bot), `paused` ou `answered`. `lastAuthor` é `customer`, `bot`, `owner` (celular) ou `operator` (painel)
+- `GET /conversations/messages?chat=...&limit=N`: `{"chat","paused","messages":[...]}`, as últimas N (padrão 200, máximo 1000). Do cliente vêm também `delivery` (`pending`, `delivered`, `failed`, `paused`), `attempts` e `error`
+- `POST /conversations/pause` com `{"chat"}`: uma pessoa assume a conversa. As mensagens do cliente ficam só no registro, sem ir ao bot, e os envios do bot para ela respondem 409. Fica gravado em `paused-chats.json`, então vale depois de reiniciar
+- `POST /conversations/resume` com `{"chat"}`: devolve a conversa ao bot
+- `POST /conversations/redeliver` com `{"chat","id"?}`: manda de novo ao bot uma mensagem do cliente (sem `id`, a última dele), mesmo com a conversa pausada. Responde 202; o resultado aparece na conversa
+- `POST /messages` aceita `"origin": "panel"`: é a resposta de uma pessoa pelo painel. Passa mesmo com a conversa pausada e aparece como `operator`
+
+`chat` pode vir como `@lid` ou como `<telefone>@s.whatsapp.net`: os dois caem na mesma conversa depois que o cliente escreve. Com o registro desligado, as rotas `/conversations` respondem 404 e nada é gravado.
+
+### Instagram
+
+Usa a API oficial da Meta (Instagram API com login do Instagram, `graph.instagram.com`, Graph API v24.0). Precisa de conta **profissional** (Empresa ou Criador) e de um token de acesso dela com `instagram_business_basic` e `instagram_business_content_publish`. O canal liga com `INSTAGRAM_TOKEN_FILE`; sem o arquivo do token, as rotas respondem 409 e o canal aparece como `not_configured`. Desligado, as rotas respondem 404.
+
+- `GET /instagram/account`: `{"userId","username","accountType","mediaCount","followers","quotaUsed","quotaTotal"}`. A cota é o limite da Meta de 100 posts pela API em 24 h
+- `POST /instagram/posts` com `{"type": "image" | "carousel" | "reel" | "story", "media": ["https://…"], "caption": "…", "scheduledAt": "2027-01-05T18:00:00-03:00", "approval": "now"}`: agenda um post. Sem `scheduledAt`, publica já. `scheduledAt` aceita ISO 8601 com fuso ou segundos Unix; no passado (mais de 2 min), 400. `"approval": "now"` manda a prévia para aprovar na hora, sem esperar a antecedência. Responde 201 com o post (`status: "scheduled"`); a publicação roda em segundo plano
+- `GET /instagram/posts?status=scheduled`: posts do mais novo para o mais antigo (filtro opcional: `scheduled`, `publishing`, `published`, `failed`, `cancelled`)
+- `GET /instagram/posts/{id}`: um post
+- `PATCH /instagram/posts/{id}` com `{"caption"?, "media"?, "scheduledAt"?, "approval"?}`: muda um post ainda agendado (409 nos outros). A mudança pede aprovação de novo
+- `DELETE /instagram/posts/{id}`: cancela um post agendado. Publicado não volta pela API
+- `POST /instagram/posts/{id}/publish`: publica já um agendado, ou tenta de novo um que falhou
+- `GET /instagram/trends?hashtags=a,b&limit=10`: posts em alta (`top_media`) nas hashtags, do mais engajado para o menos (`{"hashtags","niche","posts":[{"hashtag","id","caption","mediaType","permalink","likes","comments","timestamp"}],"errors"}`). Sem `hashtags`, usa as da conta. Só com token `EAA…`, e o app da Meta precisa do recurso *Instagram Public Content Access*. A Meta permite 30 hashtags diferentes por conta a cada 7 dias
+- `GET /instagram/accounts?group=<id>@g.us`: as contas (`{"id","name","niche","hashtags","groups","username","main","configured","hasBot"}`), ou só as de um grupo
+
+**Várias contas.** Cada rota acima também existe por conta, em `/instagram/{conta}/...` (por exemplo, `POST /instagram/loja/posts`); sem a conta, vale a principal. As contas ficam em `instagram-accounts.json`, ao lado do token, e o painel as edita:
+
+```json
+{"accounts": [
+  {"id": "principal", "name": "Digital", "niche": "marketing digital", "hashtags": ["marketingdigital"], "groups": ["1203…@g.us"], "botUrl": "https://…"},
+  {"id": "loja", "name": "Loja", "groups": ["1203…@g.us"]}
+]}
+```
+
+A `principal` usa `instagram-token.json` e `instagram-posts.json`. As outras ficam em `instagram/<id>/`, com os mesmos nomes. `groups` são os grupos do WhatsApp do projeto: lá chegam os pedidos e as prévias. `botUrl` é o webhook do bot do Orca que atende esses grupos: o que a equipe escreve lá vai a ele (de qualquer participante, inclusive do dono pelo celular). Sem o arquivo, só existe a principal, com o grupo de `instagram-approval.json`. O roteiro para o bot está em [`orca-plugin/BOT-INSTAGRAM.md`](orca-plugin/BOT-INSTAGRAM.md).
+
+Cada post vem como `{"id","kind","media":[{"url","video"}],"caption","scheduledAt","scheduledAtIso","createdAt","status"}`, mais `mediaId`, `permalink` e `publishedAt` quando publicado, e `error` quando falhou.
+
+Regras conferidas antes de agendar (erro 400 com o motivo): foto leva uma foto; reel, um vídeo; story, uma foto ou um vídeo e sem legenda; carrossel, de 2 a 10 mídias. Legenda com até 2.200 caracteres, 30 hashtags e 20 menções. Fotos em JPEG. `media` aceita a URL ou o caminho (vídeo é deduzido de `.mp4`, `.mov` e `.m4v`, e todo reel é vídeo) ou `{"url","video"}`.
+
+Cada mídia pode ser:
+
+- **Uma URL pública `https://`.** O Instagram baixa dela na hora de publicar, então ela tem que continuar no ar até lá.
+- **O caminho completo de um arquivo nesta máquina** (ex.: `C:\\artes\\post.jpg`), sem configurar nada. O bridge confere na hora de agendar se o arquivo existe e se a foto é JPEG (400 se não), e precisa que o arquivo continue lá até publicar:
+  - **Vídeo** vai direto para os servidores da Meta (upload "resumable"), sem URL pública.
+  - **Foto** precisa de URL, então o bridge a serve num link aleatório de um servidor interno (só em `127.0.0.1`, que só responde aos arquivos daquela publicação) e abre um túnel público até ele, sem cadastro: primeiro o `cloudflared`, se estiver instalado; depois o pinggy, pelo `ssh` que já vem no sistema. Antes de mandar o link ao Instagram, o bridge confere que ele abre e entrega o arquivo inteiro; se nenhum túnel funcionar, o post vira `failed` com o motivo. O túnel fecha assim que a publicação termina. O link do pinggy gratuito leva o IP público da máquina no nome; só o Instagram o vê.
+  - `CONNECTION_ID` (padrão `principal`) e `CONNECTION_NAME`: qual número este processo atende. Letras minúsculas, dígitos e `-`
+- `WHATSAPP_CONNECTIONS`: (só no principal) os outros números, para repassar os pedidos com `connection`: `[{"id":"loja","name":"Loja","bind":"127.0.0.1:8081"}]`. O plugin do Orca preenche sozinho
+- `INSTAGRAM_MEDIA_TUNNELS` escolhe os túneis e a ordem (padrão `cloudflared,pinggy`); `off` desliga e aí só valem URLs.
+
+O agendador roda dentro do bridge (a API do Instagram não agenda sozinha): olha a fila a cada 30 s e na hora em que entra um post para agora. Para publicar, cria o contêiner da mídia (os itens do carrossel primeiro), espera o Instagram processar (vídeo pode levar minutos) e publica. Se o bridge parar no meio de uma publicação, o post vira `failed` ao voltar, para não sair duplicado: confira no Instagram antes de tentar de novo. Os posts ficam em `instagram-posts.json`, na mesma pasta do arquivo do token (os 500 terminados mais recentes).
+
+**Aprovação pelo WhatsApp e comandos no grupo.** Com grupos na conta, ou com `instagram-approval.json` ao lado do token (`{"chat": "<id>@g.us", "leadMinutes": 5}`, ou `{"approvers": ["5554…"]}` para aprovar no privado), só sai post aprovado. `leadMinutes` antes do horário (ou na hora, com `"approval": "now"`), o bridge manda a prévia com os botões **Aprovar**, **Ajustar** e **Recusar**. O primeiro clique decide. Ajustar e Recusar cancelam o post e pedem o motivo, que fica gravado. Se a conta tem bot, o bridge conta a ele numa mensagem (`[bridge] … pediu ajuste …`, com a mídia e a legenda), para ele refazer. No grupo, o bridge também atende comandos de qualquer participante:
+
+- Foto ou vídeo com a legenda começando por `story` (ou `story 18h`, `story às 9:30`): story agora ou no horário
+- `post <legenda>` ou `post 18h30 <legenda>`: foto no feed (vídeo vira reel). `reel <legenda>`: reel
+- Com mais de uma conta no grupo, a legenda diz qual (`story loja`); senão, o bridge pergunta com botões
+- O bridge monta o post e manda a prévia na hora (mesmo se for agendado). Quando sai, responde com o link (ou com o erro)
+- Texto `fila`: o que está agendado. `ajuda`: os comandos
+
+O resto vai ao bot do grupo: pedidos sem foto ("story sobre a promoção", "me dá ideias"), edição de imagem, temas do que está em alta. Horários são de Brasília. Se o horário já passou hoje, fica para amanhã. Foto precisa ser JPEG (as do WhatsApp são). Carrossel ainda não sai pelos comandos com foto, só pelo bot ou pela API.
+
+O arquivo do token é JSON (`{"token","savedAt","userId"?}`) ou só o token em texto. O bridge o lê a cada chamada, então trocar o token vale na hora. O token nunca vai para o log nem para as mensagens de erro. Os dois tipos de token da Meta valem:
+
+- `IGAA…` (login do Instagram): chamadas em `graph.instagram.com`, conta de `/me`. Vence em 60 dias; o bridge o renova a cada 7 dias e grava o novo no mesmo arquivo.
+- `EAA…` (login do Facebook, ou o "login unificado" dos apps novos da Meta): chamadas em `graph.facebook.com`. A conta é a do Instagram ligada à primeira Página do token que tiver uma (`/me/accounts`), ou a de `userId` no arquivo. O bridge não renova esse token (precisaria da chave secreta do app): quando vencer, gere outro e salve no painel.
+
 ## Configuração
 
 Copie `apps/api/.env.example` e ajuste. Variáveis:
@@ -50,7 +138,10 @@ Copie `apps/api/.env.example` e ajuste. Variáveis:
 - `SEND_INTERVAL_SECS` (padrão `20`) e `SEND_JITTER_SECS` (padrão `20`): pausa mínima entre envios a números diferentes no `POST /messages`, mais uma variação aleatória de até `SEND_JITTER_SECS`. Os envios esperam numa fila. Respostas a quem já escreveu para o bot desde que o bridge subiu, e envios seguidos ao mesmo número, saem sem espera. `0` nos dois desliga
 
 - `MARK_READ_ON_REPLY` (padrão ligado): quando o bot responde numa conversa, marca como lidas as mensagens recebidas dela. `0` ou `false` desliga
+- `CONVERSATION_LOG` (padrão ligado): registro de atendimentos para o painel (texto das conversas com os bots, 30 dias). `0` ou `false` desliga. Ver "Atendimentos" acima
 - `KNOWLEDGE_DIR`: (opcional) liga a base de conhecimento local. Ver abaixo
+- `INSTAGRAM_TOKEN_FILE`: (opcional) liga o canal Instagram, com o token neste arquivo. Ver "Instagram" acima
+- `INSTAGRAM_MEDIA_TUNNELS` (padrão `cloudflared,pinggy`): túneis para entregar fotos locais ao Instagram, na ordem. `off` desliga
 
 ### Base de conhecimento (opcional)
 

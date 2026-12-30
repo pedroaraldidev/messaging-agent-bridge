@@ -5,10 +5,13 @@ use std::time::Duration;
 use crate::application::error::AppError;
 use crate::application::use_cases::send_pacer::PacerConfig;
 use crate::domain::chat::phone_digits;
+use crate::infra::instagram::media_host::Tunnel;
 
 const DEFAULT_SESSION_DB: &str = "data/whatsapp-session.db";
 /// Só localhost por padrão: quem alcança a API pode mandar mensagens pelo número.
 const DEFAULT_HTTP_BIND: &str = "127.0.0.1:8080";
+/// Conexão de WhatsApp de sempre: a que atende sem `connection` no pedido.
+pub const DEFAULT_CONNECTION: &str = "principal";
 /// Padrão do intervalo entre envios a números diferentes: 20 s mais até 20 s aleatórios.
 pub const DEFAULT_SEND_INTERVAL_SECS: u64 = 20;
 pub const DEFAULT_SEND_JITTER_SECS: u64 = 20;
@@ -45,8 +48,63 @@ pub struct Config {
     /// Marca como lidas as mensagens recebidas de uma conversa quando o bot responde nela
     /// (`MARK_READ_ON_REPLY`, ligado por padrão; `0` ou `false` desliga).
     pub mark_read_on_reply: bool,
+    /// Registro do atendimento para o painel (`CONVERSATION_LOG`, ligado por padrão; `0` ou
+    /// `false` desliga): o texto das conversas com os bots, por 30 dias.
+    pub conversation_log: bool,
     /// Rotas de webhook (`WEBHOOK_ROUTES`): cada bot com os seus números.
     pub webhook_routes: Vec<RouteConfig>,
+    /// Arquivo com o token do Instagram (`INSTAGRAM_TOKEN_FILE`). Presente: o canal do Instagram
+    /// fica ligado; o arquivo pode ainda não existir (aí o canal aparece sem configurar).
+    pub instagram_token_file: Option<PathBuf>,
+    /// Túneis para entregar fotos locais ao Instagram (`INSTAGRAM_MEDIA_TUNNELS`, padrão
+    /// `cloudflared,pinggy`; `off` desliga e aí só valem URLs `https://`).
+    pub instagram_media_tunnels: Vec<Tunnel>,
+    /// Esta conexão de WhatsApp (`CONNECTION_ID`, padrão `principal`) e o nome dela no painel
+    /// (`CONNECTION_NAME`).
+    pub connection_id: String,
+    pub connection_name: String,
+    /// As outras conexões de WhatsApp, cada uma num processo do bridge (`WHATSAPP_CONNECTIONS`, lista
+    /// JSON de `{"id", "name", "bind"}`). Pedidos com `connection` são repassados a elas.
+    pub peers: Vec<Peer>,
+}
+
+/// Outra conexão de WhatsApp: outro processo do bridge, em outro endereço local.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct Peer {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub bind: String,
+}
+
+/// `WHATSAPP_CONNECTIONS`: só endereços locais (127.0.0.1) e ids válidos.
+pub fn parse_peers(json: &str) -> Result<Vec<Peer>, AppError> {
+    let peers: Vec<Peer> = serde_json::from_str(json)
+        .map_err(|e| AppError::Config(format!("WHATSAPP_CONNECTIONS inválido: {e}")))?;
+    for peer in &peers {
+        if !valid_connection_id(&peer.id) {
+            return Err(AppError::Config(format!(
+                "conexão com id inválido: {}",
+                peer.id
+            )));
+        }
+        if !peer.bind.starts_with("127.0.0.1:") {
+            return Err(AppError::Config(format!(
+                "a conexão {} precisa estar em 127.0.0.1",
+                peer.id
+            )));
+        }
+    }
+    Ok(peers)
+}
+
+/// Letras minúsculas, números e `-`, até 40.
+pub fn valid_connection_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 40
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Um bot e quem ele atende. `anyone` vem de `"*"` na lista de números.
@@ -55,6 +113,8 @@ pub struct RouteConfig {
     pub url: String,
     pub numbers: Vec<String>,
     pub anyone: bool,
+    /// Grupos (`…@g.us`) atendidos por este bot.
+    pub groups: Vec<String>,
 }
 
 impl Config {
@@ -99,6 +159,23 @@ impl Config {
         config.knowledge_dir = non_empty_var("KNOWLEDGE_DIR").map(PathBuf::from);
         config.mark_read_on_reply =
             non_empty_var("MARK_READ_ON_REPLY").is_none_or(|value| !is_off(&value));
+        config.conversation_log =
+            non_empty_var("CONVERSATION_LOG").is_none_or(|value| !is_off(&value));
+        config.instagram_token_file = non_empty_var("INSTAGRAM_TOKEN_FILE").map(PathBuf::from);
+        if let Some(id) = non_empty_var("CONNECTION_ID") {
+            if !valid_connection_id(&id) {
+                return Err(AppError::Config(format!("CONNECTION_ID inválido: {id}")));
+            }
+            config.connection_id = id;
+        }
+        config.connection_name = non_empty_var("CONNECTION_NAME").unwrap_or_default();
+        if let Some(json) = non_empty_var("WHATSAPP_CONNECTIONS") {
+            config.peers = parse_peers(&json)?;
+        }
+        if let Ok(list) = std::env::var("INSTAGRAM_MEDIA_TUNNELS") {
+            config.instagram_media_tunnels = Tunnel::parse_list(&list)
+                .map_err(|e| AppError::Config(format!("INSTAGRAM_MEDIA_TUNNELS: {e}")))?;
+        }
         Ok(config)
     }
 
@@ -128,6 +205,12 @@ impl Config {
             webhook_routes: Vec::new(),
             knowledge_dir: None,
             mark_read_on_reply: true,
+            conversation_log: true,
+            instagram_token_file: None,
+            instagram_media_tunnels: vec![Tunnel::Cloudflared, Tunnel::Pinggy],
+            connection_id: DEFAULT_CONNECTION.into(),
+            connection_name: String::new(),
+            peers: Vec::new(),
         })
     }
 }
@@ -169,10 +252,16 @@ pub fn parse_routes(json: &str) -> Result<Vec<RouteConfig>, AppError> {
                 ));
             }
             let anyone = input.numbers.iter().any(|n| n.trim() == "*");
+            let groups = input
+                .numbers
+                .iter()
+                .map(|n| n.trim().to_string())
+                .filter(|n| n.ends_with("@g.us"))
+                .collect();
             let numbers = input
                 .numbers
                 .iter()
-                .filter(|n| n.trim() != "*")
+                .filter(|n| n.trim() != "*" && !n.trim().ends_with("@g.us"))
                 .map(|n| phone_digits(n))
                 .filter(|digits| !digits.is_empty())
                 .collect();
@@ -180,6 +269,7 @@ pub fn parse_routes(json: &str) -> Result<Vec<RouteConfig>, AppError> {
                 url: input.url,
                 numbers,
                 anyone,
+                groups,
             })
         })
         .collect()
@@ -249,6 +339,11 @@ mod tests {
     #[test]
     fn webhook_is_off_and_nothing_is_allowed_by_default() {
         let config = Config::parse(None).unwrap();
+        assert_eq!(config.instagram_token_file, None);
+        assert_eq!(
+            config.instagram_media_tunnels,
+            vec![Tunnel::Cloudflared, Tunnel::Pinggy]
+        );
         assert_eq!(config.webhook_url, None);
         assert!(config.allowed_numbers.is_empty());
     }
@@ -277,7 +372,7 @@ mod tests {
     fn routes_map_each_bot_to_its_numbers_and_star_to_anyone() {
         let routes = parse_routes(
             r#"[
-                {"url": "https://bot-a.example/hook", "numbers": ["+55 11 99900-0002"]},
+                {"url": "https://bot-a.example/hook", "numbers": ["+55 11 99900-0002", " 120363@g.us "]},
                 {"url": "http://127.0.0.1:7780/hook", "numbers": ["*"]}
             ]"#,
         )
@@ -286,6 +381,7 @@ mod tests {
         assert_eq!(routes.len(), 2);
         assert_eq!(routes[0].numbers, vec!["5511999000002".to_string()]);
         assert!(!routes[0].anyone);
+        assert_eq!(routes[0].groups, vec!["120363@g.us".to_string()]);
         assert!(routes[1].numbers.is_empty());
         assert!(routes[1].anyone);
     }
@@ -302,5 +398,32 @@ mod tests {
             parse_numbers("+55 11 99900-0002, 5511999000003,,"),
             vec!["5511999000002".to_string(), "5511999000003".to_string()]
         );
+    }
+
+    #[test]
+    fn principal_is_the_connection_by_default() {
+        let config = Config::parse(None).unwrap();
+        assert_eq!(config.connection_id, "principal");
+        assert!(config.peers.is_empty());
+    }
+
+    #[test]
+    fn connection_ids_are_short_lowercase_slugs() {
+        assert!(valid_connection_id("loja-2"));
+        assert!(!valid_connection_id(""));
+        assert!(!valid_connection_id("Loja"));
+        assert!(!valid_connection_id("../x"));
+        assert!(!valid_connection_id(&"a".repeat(41)));
+    }
+
+    #[test]
+    fn peers_must_listen_on_localhost() {
+        let peers =
+            parse_peers(r#"[{"id":"loja","name":"Loja","bind":"127.0.0.1:8081"}]"#).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].name, "Loja");
+        assert!(parse_peers(r#"[{"id":"loja","bind":"0.0.0.0:8081"}]"#).is_err());
+        assert!(parse_peers(r#"[{"id":"Loja!","bind":"127.0.0.1:8081"}]"#).is_err());
+        assert!(parse_peers("nao json").is_err());
     }
 }
