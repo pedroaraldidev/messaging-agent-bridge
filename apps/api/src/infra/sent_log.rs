@@ -74,6 +74,14 @@ impl SentLog {
         fs::rename(&tmp, &self.path)
     }
 
+    /// O bridge enviou uma mensagem com este id?
+    pub fn contains(&self, id: &str) -> bool {
+        self.records
+            .lock()
+            .map(|records| records.iter().any(|r| r.id == id))
+            .unwrap_or(false)
+    }
+
     /// A mensagem `id` enviada para uma das conversas `chats`.
     pub fn find(&self, chats: &[String], id: &str) -> Option<SentMessage> {
         let records = self.records.lock().ok()?;

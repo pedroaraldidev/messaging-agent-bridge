@@ -192,6 +192,12 @@ impl TunnelMediaHost {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // O OpenSSH do Windows trava sem ProgramData, que o Orca não repassa ao bridge.
+        if cfg!(windows) && std::env::var_os("ProgramData").is_none() {
+            let data = std::env::var_os("ALLUSERSPROFILE")
+                .unwrap_or_else(|| std::ffi::OsString::from(r"C:ProgramData"));
+            command.env("ProgramData", data);
+        }
         #[cfg(windows)]
         command.creation_flags(0x0800_0000); // sem janela de console
         let mut child = command
@@ -204,19 +210,28 @@ impl TunnelMediaHost {
         if let Some(err) = child.stderr.take() {
             tokio::spawn(forward_lines(err, lines));
         }
+        let mut last = String::new();
         let found = tokio::time::timeout(TUNNEL_START, async {
             while let Some(line) = rx.recv().await {
                 if let Some(url) = tunnel.find_url(&line) {
                     return Some(url);
                 }
+                if !line.trim().is_empty() {
+                    last = line.chars().take(160).collect();
+                }
             }
             None
         })
         .await;
+        let said = if last.is_empty() {
+            String::new()
+        } else {
+            format!(" (última linha: {last})")
+        };
         match found {
             Ok(Some(url)) => Ok((child, url)),
-            Ok(None) => Err("encerrou sem mostrar o endereço".into()),
-            Err(_) => Err("não mostrou o endereço a tempo".into()),
+            Ok(None) => Err(format!("encerrou sem mostrar o endereço{said}")),
+            Err(_) => Err(format!("não mostrou o endereço a tempo{said}")),
         }
     }
 

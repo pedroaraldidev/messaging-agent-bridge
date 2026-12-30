@@ -294,6 +294,7 @@ const STATUS_BROADCAST: &str = "status@broadcast";
 async fn forward(
     tx: &broadcast::Sender<IncomingMessage>,
     replies: &broadcast::Sender<ReplyEvent>,
+    sent: &SentLog,
     ctx: &MessageContext,
     media_dir: &Path,
     knowledge: Option<&Arc<KnowledgeStore>>,
@@ -348,7 +349,9 @@ async fn forward(
             });
         }
     }
-    if source.is_from_me {
+    // Do próprio número, só passa o que o dono escreve na conversa consigo mesmo (é o canal de
+    // comando dele com o bot). O que o bridge enviou não volta, para não virar laço.
+    if source.is_from_me && (!is_self_chat(source) || sent.contains(&ctx.info.id)) {
         tracing::info!(id = %ctx.info.id, "ignorada: enviada por este próprio número");
         return;
     }
@@ -377,6 +380,16 @@ async fn forward(
         timestamp: ctx.info.timestamp.as_secs(),
         content,
     });
+}
+
+/// Conversa do dono consigo mesmo ("Você"): a conversa é o próprio remetente.
+fn is_self_chat(source: &whatsapp_rust::wacore::types::message::MessageSource) -> bool {
+    let me = source.sender.to_non_ad();
+    source.chat.to_non_ad() == me
+        || source
+            .sender_alt
+            .as_ref()
+            .is_some_and(|alt| alt.to_non_ad() == source.chat.to_non_ad())
 }
 
 /// Telefone do remetente (só dígitos). Com endereçamento por telefone, é o próprio `sender`. Com
@@ -625,6 +638,7 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
         let client_slot = Arc::clone(&self.client);
         let incoming = self.incoming.clone();
         let replies = self.replies.clone();
+        let sent_live = Arc::clone(&self.sent);
         let media_dir = self.media_dir.clone();
         let knowledge = self.knowledge.clone();
         let history_store = self.knowledge.clone();
@@ -723,6 +737,7 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
             .on_message(move |ctx| {
                 let tx = incoming.clone();
                 let replies = replies.clone();
+                let sent = Arc::clone(&sent_live);
                 let media_dir = media_dir.clone();
                 let knowledge = knowledge.clone();
                 let contacts = Arc::clone(&contacts_live);
@@ -730,6 +745,7 @@ impl WhatsAppSessionPort for WhatsAppRustSession {
                     forward(
                         &tx,
                         &replies,
+                        &sent,
                         &ctx,
                         &media_dir,
                         knowledge.as_ref(),
