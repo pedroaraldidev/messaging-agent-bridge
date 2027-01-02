@@ -237,33 +237,28 @@ impl TunnelMediaHost {
         }
     }
 
-    /// Confere que cada link abre de fora e entrega o arquivo inteiro.
-    async fn verify(&self, urls: &[(PathBuf, String)]) -> bool {
+    /// Confere que cada link abre de fora e entrega o arquivo inteiro. O erro diz o que falhou
+    /// na última tentativa.
+    async fn verify(&self, urls: &[(PathBuf, String)]) -> Result<(), String> {
+        let mut last = String::from("sem tentativa");
         for attempt in 0..VERIFY_ATTEMPTS {
             if attempt > 0 {
                 tokio::time::sleep(VERIFY_PAUSE).await;
             }
             let agent = self.verify_agent.clone();
             let urls = urls.to_vec();
-            let ok = tokio::task::spawn_blocking(move || {
-                urls.iter().all(|(file, url)| {
-                    let expected = std::fs::metadata(file).map(|m| m.len()).ok();
-                    agent
-                        .get(url)
-                        .call()
-                        .ok()
-                        .filter(|r| r.status() == 200)
-                        .and_then(|mut r| r.body_mut().read_to_vec().ok())
-                        .is_some_and(|body| Some(body.len() as u64) == expected)
-                })
+            let result = tokio::task::spawn_blocking(move || {
+                urls.iter()
+                    .try_for_each(|(file, url)| check_link(&agent, file, url))
             })
             .await
-            .unwrap_or(false);
-            if ok {
-                return true;
+            .unwrap_or_else(|_| Err("conferência interrompida".into()));
+            match result {
+                Ok(()) => return Ok(()),
+                Err(reason) => last = reason,
             }
         }
-        false
+        Err(last)
     }
 }
 
@@ -280,7 +275,8 @@ impl PublicMediaPort for TunnelMediaHost {
                         .iter()
                         .map(|(file, path)| (file.clone(), format!("{base}{path}")))
                         .collect();
-                    if self.verify(&urls).await {
+                    let checked = self.verify(&urls).await;
+                    if checked.is_ok() {
                         tracing::info!(
                             tunnel = tunnel.name(),
                             files = urls.len(),
@@ -291,7 +287,9 @@ impl PublicMediaPort for TunnelMediaHost {
                             Box::new((Mutex::new(child), registration)),
                         ));
                     }
-                    tried.push(format!("{}: o link não abriu", tunnel.name()));
+                    if let Err(reason) = checked {
+                        tried.push(format!("{}: o link não abriu ({reason})", tunnel.name()));
+                    }
                 }
                 Err(reason) => tried.push(format!("{}: {reason}", tunnel.name())),
             }
@@ -305,6 +303,28 @@ impl PublicMediaPort for TunnelMediaHost {
             "não foi possível criar um link público para o arquivo local ({detail}). Tente de novo ou use uma URL https://"
         )))
     }
+}
+
+/// Baixa o link e confere que veio o arquivo inteiro. Conta os bytes sem guardar o corpo, e sem
+/// o limite de 10 MB do `read_to_vec` do ureq, que reprovava todo vídeo maior que isso.
+fn check_link(agent: &ureq::Agent, file: &Path, url: &str) -> Result<(), String> {
+    let expected = std::fs::metadata(file)
+        .map(|m| m.len())
+        .map_err(|e| format!("não foi possível ler o arquivo: {}", e.kind()))?;
+    let mut response = agent
+        .get(url)
+        .call()
+        .map_err(|_| "não respondeu".to_string())?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Err(format!("HTTP {status}"));
+    }
+    let got = std::io::copy(&mut response.body_mut().as_reader(), &mut std::io::sink())
+        .map_err(|_| "a resposta parou no meio".to_string())?;
+    if got != expected {
+        return Err(format!("entregou {got} de {expected} bytes"));
+    }
+    Ok(())
 }
 
 /// Arquivos registrados no servidor interno. Ao ser descartado, os links deixam de existir.
@@ -500,7 +520,15 @@ mod tests {
         let registration = host.register(std::slice::from_ref(&file)).unwrap();
         let local = format!("http://127.0.0.1:{}{}", host.port, registration.paths[0].1);
         let urls = vec![(file.clone(), local.clone())];
-        assert!(host.verify(&urls).await);
+        assert_eq!(host.verify(&urls).await, Ok(()));
+
+        // Vídeo maior que 10 MB (o limite padrão do ureq para ler o corpo inteiro).
+        let video = dir.join("reel.mp4");
+        std::fs::write(&video, vec![7u8; 12 * 1024 * 1024 + 3]).unwrap();
+        let big = host.register(std::slice::from_ref(&video)).unwrap();
+        let big_url = format!("http://127.0.0.1:{}{}", host.port, big.paths[0].1);
+        assert_eq!(host.verify(&[(video.clone(), big_url)]).await, Ok(()));
+        drop(big);
 
         let body = reqwest_like_get(&local);
         assert_eq!(body.as_deref(), Some(&b"\xFF\xD8\xFFjpeg"[..]));
