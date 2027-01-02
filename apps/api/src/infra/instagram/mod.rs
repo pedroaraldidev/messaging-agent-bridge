@@ -41,6 +41,9 @@ pub const GRAPH_VERSION: &str = "v24.0";
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// Envio de vídeo direto para a Meta.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Tentativas de envio do vídeo quando a Meta diz que dá para repetir (ou falha do servidor).
+const UPLOAD_ATTEMPTS: u32 = 2;
+const UPLOAD_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// Renova o token quando a última renovação (ou o salvamento) passou disto.
 const REFRESH_AFTER_SECS: i64 = 7 * 86_400;
 /// Depois de uma tentativa de renovação, espera isto antes de tentar de novo.
@@ -75,6 +78,8 @@ pub struct GraphInstagram {
     agent: ureq::Agent,
     /// Para enviar vídeos, que podem levar minutos.
     upload_agent: ureq::Agent,
+    /// Espera antes de repetir um envio de vídeo que falhou.
+    upload_retry_delay: Duration,
     /// Id da conta profissional, descoberto na primeira chamada. Vale para o token atual.
     user_id: Mutex<Option<(String, String)>>,
     account_cache: Mutex<Option<(i64, InstagramAccount)>>,
@@ -111,6 +116,7 @@ impl GraphInstagram {
             base,
             agent,
             upload_agent,
+            upload_retry_delay: UPLOAD_RETRY_DELAY,
             user_id: Mutex::new(None),
             account_cache: Mutex::new(None),
             last_refresh_try: Mutex::new(i64::MIN / 2),
@@ -270,39 +276,80 @@ impl GraphInstagram {
             ));
         }
         let token = self.token()?;
-        let file = fs::File::open(path).map_err(|e| {
-            AppError::Instagram(format!(
-                "não foi possível abrir {}: {}",
-                path.display(),
-                e.kind()
-            ))
-        })?;
-        let size = file
-            .metadata()
-            .map(|m| m.len())
-            .map_err(|_| AppError::Instagram(format!("não foi possível ler {}", path.display())))?;
-        let agent = self.upload_agent.clone();
-        let uri = uri.to_string();
-        let answer = tokio::task::spawn_blocking(move || {
-            read_response(
-                agent
-                    .post(&uri)
-                    .header("Authorization", format!("OAuth {token}"))
-                    .header("offset", "0")
-                    .header("file_size", size.to_string())
-                    .send(file),
-            )
-        })
-        .await
-        .map_err(|_| AppError::Instagram("envio do vídeo interrompido".into()))??;
+        let mut attempt = 0;
+        let answer = loop {
+            attempt += 1;
+            let file = fs::File::open(path).map_err(|e| {
+                AppError::Instagram(format!(
+                    "não foi possível abrir {}: {}",
+                    path.display(),
+                    e.kind()
+                ))
+            })?;
+            let size = file.metadata().map(|m| m.len()).map_err(|_| {
+                AppError::Instagram(format!("não foi possível ler {}", path.display()))
+            })?;
+            let agent = self.upload_agent.clone();
+            let uri = uri.to_string();
+            let token = token.clone();
+            let (status, json, text) = tokio::task::spawn_blocking(move || {
+                read_raw(
+                    agent
+                        .post(&uri)
+                        .header("Authorization", format!("OAuth {token}"))
+                        .header("offset", "0")
+                        .header("file_size", size.to_string())
+                        .send(file),
+                )
+            })
+            .await
+            .map_err(|_| AppError::Instagram("envio do vídeo interrompido".into()))??;
+            if (200..300).contains(&status) && json.get("error").is_none() {
+                break json;
+            }
+            let error = graph_error(status, &json, &text);
+            if attempt < UPLOAD_ATTEMPTS && retriable_upload(status, &json) {
+                tracing::warn!(%error, "envio do vídeo falhou; tentando de novo");
+                tokio::time::sleep(self.upload_retry_delay).await;
+                continue;
+            }
+            return Err(match error {
+                AppError::Instagram(msg) => {
+                    AppError::Instagram(format!("envio do vídeo para a Meta falhou: {msg}"))
+                }
+                other => other,
+            });
+        };
         if answer["success"].as_bool() == Some(false) {
             let message = answer["message"].as_str().unwrap_or("sem detalhe");
             return Err(AppError::Instagram(format!(
                 "a Meta recusou o vídeo: {message}"
             )));
         }
-        tracing::info!(bytes = size, "vídeo enviado direto para a Meta");
+        tracing::info!(attempt, "vídeo enviado direto para a Meta");
         Ok(())
+    }
+
+    /// Junta ao erro o estado do contêiner na Meta (`status_code` e `status`), quando der para ler.
+    async fn with_container_status(&self, id: &str, error: AppError) -> AppError {
+        let AppError::Instagram(message) = error else {
+            return error;
+        };
+        let state = self
+            .call(false, &format!("{id}?fields=status_code,status"), None)
+            .await
+            .ok()
+            .and_then(|state| {
+                let code = state["status_code"].as_str().filter(|c| !c.is_empty())?;
+                Some(match state["status"].as_str().filter(|s| !s.is_empty()) {
+                    Some(status) => format!("{code}: {status}"),
+                    None => code.to_string(),
+                })
+            });
+        match state {
+            Some(state) => AppError::Instagram(format!("{message}; contêiner {id}: {state}")),
+            None => AppError::Instagram(format!("{message}; contêiner {id}")),
+        }
     }
 
     /// Posts em alta de uma hashtag (`top_media`), até `limit`. Só com token do Facebook
@@ -482,6 +529,17 @@ fn text_of(value: &Value) -> Option<String> {
 fn read_response(
     result: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
 ) -> Result<Value, AppError> {
+    let (status, json, text) = read_raw(result)?;
+    if (200..300).contains(&status) && json.get("error").is_none() {
+        return Ok(json);
+    }
+    Err(graph_error(status, &json, &text))
+}
+
+/// Status, JSON (ou `Null`) e texto de uma resposta. O erro nunca traz a URL nem o token.
+fn read_raw(
+    result: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<(u16, Value, String), AppError> {
     let mut response =
         result.map_err(|_| AppError::Instagram("a API do Instagram não respondeu".into()))?;
     let status = response.status().as_u16();
@@ -490,13 +548,13 @@ fn read_response(
         .read_to_string()
         .map_err(|_| AppError::Instagram("resposta ilegível da API do Instagram".into()))?;
     let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    if (200..300).contains(&status) && json.get("error").is_none() {
-        return Ok(json);
-    }
-    Err(graph_error(status, &json))
+    Ok((status, json, text))
 }
 
-fn graph_error(status: u16, json: &Value) -> AppError {
+/// Erro da Meta com o motivo que ela deu. A Graph API usa `{"error": {...}}`; o servidor de
+/// upload de vídeo (`rupload`) usa `{"debug_info": {"type", "message"}}` ou `{"message"}`.
+/// Sem nenhum desses campos, mostra um trecho do corpo da resposta.
+fn graph_error(status: u16, json: &Value, body: &str) -> AppError {
     let error = &json["error"];
     let code = error["code"].as_i64();
     if code == Some(190) || status == 401 {
@@ -504,14 +562,71 @@ fn graph_error(status: u16, json: &Value) -> AppError {
             "token do Instagram inválido ou vencido: gere outro e salve no painel".into(),
         );
     }
-    let message = error["error_user_msg"]
-        .as_str()
-        .or_else(|| error["message"].as_str())
-        .unwrap_or("erro sem descrição");
-    match code {
-        Some(code) => AppError::Instagram(format!("{message} (HTTP {status}, código {code})")),
-        None => AppError::Instagram(format!("{message} (HTTP {status})")),
+    let debug = &json["debug_info"];
+    let mut parts: Vec<String> = Vec::new();
+    let mut add = |value: &Value| {
+        if let Some(text) = value.as_str().map(str::trim).filter(|t| !t.is_empty())
+            && !parts.iter().any(|p| p == text)
+        {
+            parts.push(text.to_string());
+        }
+    };
+    add(&error["error_user_title"]);
+    add(&error["error_user_msg"]);
+    add(&error["message"]);
+    add(&debug["message"]);
+    add(&json["message"]);
+    let kind = debug["type"].as_str().filter(|t| !t.is_empty());
+    let mut message = if parts.is_empty() {
+        match snippet(body) {
+            Some(raw) => format!("a Meta não explicou o erro; resposta: {raw}"),
+            None => "a Meta não explicou o erro (resposta vazia)".to_string(),
+        }
+    } else {
+        parts.join(" — ")
+    };
+    if let Some(kind) = kind {
+        message = format!("{message} [{kind}]");
     }
+    let mut detail = vec![format!("HTTP {status}")];
+    if let Some(code) = code {
+        detail.push(format!("código {code}"));
+    }
+    if let Some(sub) = error["error_subcode"].as_i64() {
+        detail.push(format!("subcódigo {sub}"));
+    }
+    AppError::Instagram(format!("{message} ({})", detail.join(", ")))
+}
+
+/// Trecho curto do corpo de uma resposta de erro, sem nada que pareça um token.
+fn snippet(body: &str) -> Option<String> {
+    let clean: Vec<String> = body
+        .split_whitespace()
+        .map(|word| {
+            let long_run = word
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|run| run.len() >= 40);
+            if long_run {
+                "[omitido]".to_string()
+            } else {
+                word.to_string()
+            }
+        })
+        .collect();
+    let text = clean.join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    Some(if text.chars().count() > 200 {
+        format!("{}…", text.chars().take(200).collect::<String>())
+    } else {
+        text
+    })
+}
+
+/// Se vale tentar o envio do vídeo de novo: falha do servidor ou a Meta disse que pode.
+fn retriable_upload(status: u16, json: &Value) -> bool {
+    status >= 500 || json["debug_info"]["retriable"].as_bool() == Some(true)
 }
 
 #[async_trait]
@@ -570,7 +685,9 @@ impl InstagramPort for GraphInstagram {
             .ok_or_else(|| AppError::Instagram("a API não devolveu o id do contêiner".into()))?;
         if let Some(path) = upload_file(request) {
             let uri = created["uri"].as_str().unwrap_or_default().to_string();
-            self.upload(&uri, path).await?;
+            if let Err(error) = self.upload(&uri, path).await {
+                return Err(self.with_container_status(&id, error).await);
+            }
         }
         Ok(id)
     }
@@ -586,7 +703,7 @@ impl InstagramPort for GraphInstagram {
             "ERROR" => ContainerState::Error(
                 state["status"]
                     .as_str()
-                    .unwrap_or("erro sem descrição")
+                    .unwrap_or("a Meta não explicou o erro")
                     .to_string(),
             ),
             _ => ContainerState::InProgress,
@@ -595,13 +712,17 @@ impl InstagramPort for GraphInstagram {
 
     async fn publish(&self, container_id: &str) -> Result<String, AppError> {
         let user = self.user_id().await?;
-        let published = self
+        let published = match self
             .call(
                 true,
                 &format!("{user}/media_publish"),
                 Some(json!({ "creation_id": container_id })),
             )
-            .await?;
+            .await
+        {
+            Ok(published) => published,
+            Err(error) => return Err(self.with_container_status(container_id, error).await),
+        };
         text_of(&published["id"])
             .ok_or_else(|| AppError::Instagram("a API não devolveu o id do post".into()))
     }
@@ -786,13 +907,30 @@ mod tests {
                 "/rupload/{id}",
                 post(|State(seen): State<Seen>, headers: HeaderMap, body: axum::body::Bytes| async move {
                     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-                    seen.lock().unwrap().push(json!({
-                        "auth": header("authorization"),
-                        "offset": header("offset"),
-                        "file_size": header("file_size"),
-                        "bytes": body.len(),
-                    }));
-                    Json(json!({"success": body.len() > 3, "message": "vídeo curto demais"}))
+                    let tries = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push(json!({
+                            "auth": header("authorization"),
+                            "offset": header("offset"),
+                            "file_size": header("file_size"),
+                            "bytes": body.len(),
+                        }));
+                        seen.iter().filter(|b| b["bytes"] == body.len()).count()
+                    };
+                    match &body[..] {
+                        b"boom" => (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"debug_info": {"retriable": false, "type": "ProcessingFailedError", "message": "Request processing failed"}})),
+                        ),
+                        b"flaky" if tries == 1 => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"debug_info": {"retriable": true, "type": "TransientError", "message": "try again"}})),
+                        ),
+                        _ => (
+                            StatusCode::OK,
+                            Json(json!({"success": body.len() > 3, "message": "vídeo curto demais"})),
+                        ),
+                    }
                 }),
             )
             .route(
@@ -1078,6 +1216,29 @@ mod tests {
             );
         }
 
+        // O servidor de upload recusou com o formato dele (`debug_info`), sem `error.code`:
+        // a mensagem traz o motivo, o passo e o estado do contêiner.
+        fs::write(&video, b"boom").unwrap();
+        let error = ig.create_container(&reel).await.unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "falha no Instagram: envio do vídeo para a Meta falhou: Request processing failed [ProcessingFailedError] (HTTP 400); contêiner C9: FINISHED"
+        );
+
+        // Falha passageira: tenta de novo uma vez e dá certo.
+        let mut ig = ig;
+        ig.upload_retry_delay = Duration::from_millis(1);
+        fs::write(&video, b"flaky").unwrap();
+        assert_eq!(ig.create_container(&reel).await.unwrap(), "C9");
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|b| b["bytes"] == 5)
+                .count(),
+            2
+        );
+
         // A Meta recusou o arquivo.
         fs::write(&video, b"abc").unwrap();
         let error = ig.create_container(&reel).await.unwrap_err().to_string();
@@ -1174,8 +1335,18 @@ mod tests {
             json!({"image_url": "u", "is_carousel_item": true})
         );
         assert_eq!(
-            graph_error(500, &Value::Null).to_string(),
-            "falha no Instagram: erro sem descrição (HTTP 500)"
+            graph_error(500, &Value::Null, "").to_string(),
+            "falha no Instagram: a Meta não explicou o erro (resposta vazia) (HTTP 500)"
+        );
+        let graph = json!({"error": {"message": "Invalid parameter", "error_user_title": "Mídia inválida", "error_user_msg": "O vídeo é curto demais", "code": 100, "error_subcode": 2207026}});
+        assert_eq!(
+            graph_error(400, &graph, "").to_string(),
+            "falha no Instagram: Mídia inválida — O vídeo é curto demais — Invalid parameter (HTTP 400, código 100, subcódigo 2207026)"
+        );
+        let secret = format!("<html>Bad Request {}</html>", "a".repeat(50));
+        assert_eq!(
+            graph_error(400, &Value::Null, &secret).to_string(),
+            "falha no Instagram: a Meta não explicou o erro; resposta: <html>Bad Request [omitido] (HTTP 400)"
         );
     }
 
