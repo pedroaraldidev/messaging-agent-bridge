@@ -81,6 +81,8 @@ mod tests {
             status: PostStatus::Failed { error: "x".into() },
             approval: Approval::default(),
             approval_requested_at: None,
+            cover: None,
+            cover_error: None,
         };
         store.save(std::slice::from_ref(&post)).unwrap();
         assert_eq!(JsonPostStore::new(file).load(), vec![post]);

@@ -442,10 +442,17 @@ impl GraphInstagram {
                 json!({ "media_type": "VIDEO", "is_carousel_item": true }),
                 source,
             ),
-            ContainerRequest::Reel { source, caption } => with_caption(
-                with_video(json!({ "media_type": "REELS" }), source),
+            ContainerRequest::Reel {
+                source,
                 caption,
-            ),
+                cover_url,
+            } => {
+                let mut body = with_video(json!({ "media_type": "REELS" }), source);
+                if let Some(cover) = cover_url {
+                    body["cover_url"] = json!(cover);
+                }
+                with_caption(body, caption)
+            }
             ContainerRequest::Story { source, video } => {
                 let body = json!({ "media_type": "STORIES" });
                 match (video, source) {
@@ -1202,6 +1209,7 @@ mod tests {
         let reel = ContainerRequest::Reel {
             source: Source::File(video.clone()),
             caption: Some("oi".into()),
+            cover_url: None,
         };
         assert_eq!(ig.create_container(&reel).await.unwrap(), "C9");
         {
@@ -1248,6 +1256,7 @@ mod tests {
         let elsewhere = ContainerRequest::Reel {
             source: Source::File(video.clone()),
             caption: Some("fora".into()),
+            cover_url: None,
         };
         let uploads = |seen: &Seen| {
             seen.lock()
@@ -1287,9 +1296,18 @@ mod tests {
         assert_eq!(
             body(&ContainerRequest::Reel {
                 source: url(),
-                caption: None
+                caption: None,
+                cover_url: None,
             }),
             json!({"media_type": "REELS", "video_url": "u"})
+        );
+        assert_eq!(
+            body(&ContainerRequest::Reel {
+                source: url(),
+                caption: Some("oi".into()),
+                cover_url: Some("https://t/capa.jpg".into()),
+            }),
+            json!({"media_type": "REELS", "video_url": "u", "cover_url": "https://t/capa.jpg", "caption": "oi"})
         );
         assert_eq!(
             body(&ContainerRequest::Story {

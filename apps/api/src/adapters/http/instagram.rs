@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use super::{ApiError, AppState};
 use crate::application::use_cases::instagram_posts::{NewPost, PostChanges, PostError};
 use crate::domain::instagram::{
-    InstagramAccount, MediaItem, Post, PostKind, TrendPost, format_time, parse_time,
+    COVER_HEIGHT, COVER_WIDTH, InstagramAccount, MediaItem, Post, PostKind, TrendPost, format_time,
+    jpeg_size, parse_time,
 };
 use crate::infra::instagram::GraphInstagram;
 use crate::infra::instagram::accounts::{AccountConfig, clean_hashtags};
@@ -357,6 +358,39 @@ fn checked(media: Vec<MediaItem>) -> Result<Vec<MediaItem>, ApiError> {
     Ok(media)
 }
 
+/// Confere a capa antes de agendar: o arquivo existe e é um JPEG de 1080x1920. Caminho relativo,
+/// URL ou outra extensão ficam para a validação do post, com a mensagem dela. Vazio: sem capa.
+fn checked_cover(cover: Option<String>) -> Result<Option<String>, ApiError> {
+    let Some(cover) = cover.map(|c| c.trim().to_string()) else {
+        return Ok(None);
+    };
+    let path = std::path::Path::new(&cover);
+    if cover.is_empty()
+        || cover.starts_with("https://")
+        || cover.starts_with("http://")
+        || !path.is_absolute()
+    {
+        return Ok(Some(cover));
+    }
+    let bad = |message: String| ApiError::new(StatusCode::BAD_REQUEST, message);
+    if !path.is_file() {
+        return Err(bad(format!("capa não encontrada: {}", path.display())));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| bad(format!("não foi possível ler a capa: {}", e.kind())))?;
+    match jpeg_size(&bytes) {
+        Some((COVER_WIDTH, COVER_HEIGHT)) => Ok(Some(cover)),
+        Some((width, height)) => Err(bad(format!(
+            "a capa precisa ter {COVER_WIDTH}x{COVER_HEIGHT} pixels (recebi {width}x{height}): {}",
+            path.display()
+        ))),
+        None => Err(bad(format!(
+            "a capa precisa ser JPEG de {COVER_WIDTH}x{COVER_HEIGHT}: {}",
+            path.display()
+        ))),
+    }
+}
+
 fn looks_like_video(url: &str) -> bool {
     let path = url
         .split(['?', '#'])
@@ -380,6 +414,8 @@ struct NewPostBody {
     scheduled_at: Option<TimeInput>,
     /// `"now"`: manda a prévia para aprovar já, sem esperar a antecedência configurada.
     approval: Option<String>,
+    /// Só reel: caminho completo de um JPEG 1080x1920 nesta máquina, a capa do reel.
+    cover: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -388,6 +424,8 @@ struct UpdateBody {
     caption: Option<String>,
     media: Option<Vec<MediaInput>>,
     scheduled_at: Option<TimeInput>,
+    /// Nova capa do reel; `""` tira a capa.
+    cover: Option<String>,
     /// `"now"`: a mudança pede aprovação de novo, e a prévia vai já.
     approval: Option<String>,
 }
@@ -477,6 +515,7 @@ async fn create(
         media: checked(media(body.kind, body.media))?,
         caption: body.caption,
         scheduled_at: time(body.scheduled_at)?,
+        cover: checked_cover(body.cover)?,
     };
     let post = posts.create(new, unix_now()).map_err(post_error)?;
     tracing::info!(id = %post.id, kind = ?post.kind, at = %format_time(post.scheduled_at), "post do Instagram agendado");
@@ -501,6 +540,7 @@ async fn update(
         caption: body.caption,
         media: body.media.map(|m| checked(media(kind, m))).transpose()?,
         scheduled_at: time(body.scheduled_at)?,
+        cover: checked_cover(body.cover)?,
     };
     let post = posts.update(&id, changes, unix_now()).map_err(post_error)?;
     if now_please {
@@ -600,6 +640,45 @@ mod tests {
             }])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn cover_must_be_an_existing_1080x1920_jpeg() {
+        use crate::domain::instagram::test_jpeg;
+        let dir = std::env::temp_dir().join(format!("ig-cover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = |path: &std::path::Path| Some(path.to_string_lossy().into_owned());
+        let good = dir.join("capa.jpg");
+        std::fs::write(&good, test_jpeg(1080, 1920)).unwrap();
+        let wide = dir.join("deitada.jpg");
+        std::fs::write(&wide, test_jpeg(1920, 1080)).unwrap();
+        let png = dir.join("falsa.jpg");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        assert_eq!(checked_cover(None).ok().flatten(), None);
+        assert_eq!(checked_cover(text(&good)).ok().flatten(), text(&good));
+        // `""` passa: no PATCH, tira a capa.
+        assert_eq!(
+            checked_cover(Some(" ".into())).ok().flatten(),
+            Some(String::new())
+        );
+        let error = checked_cover(text(&wide)).err().unwrap();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert!(
+            error.message.contains("recebi 1920x1080"),
+            "{}",
+            error.message
+        );
+        let error = checked_cover(text(&png)).err().unwrap();
+        assert!(error.message.contains("JPEG"), "{}", error.message);
+        let error = checked_cover(text(&dir.join("sumiu.jpg"))).err().unwrap();
+        assert!(
+            error.message.contains("não encontrada"),
+            "{}",
+            error.message
+        );
+        // Relativo ou URL fica para a validação do post.
+        assert!(checked_cover(Some("capa.jpg".into())).is_ok());
     }
 
     #[test]

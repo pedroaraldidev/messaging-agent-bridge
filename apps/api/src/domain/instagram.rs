@@ -10,6 +10,9 @@ pub const MAX_HASHTAGS: usize = 30;
 pub const MAX_MENTIONS: usize = 20;
 pub const MIN_CAROUSEL_ITEMS: usize = 2;
 pub const MAX_CAROUSEL_ITEMS: usize = 10;
+/// Tamanho da capa de reel, em pixels (largura x altura, 9:16).
+pub const COVER_WIDTH: u32 = 1080;
+pub const COVER_HEIGHT: u32 = 1920;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -88,6 +91,13 @@ pub struct Post {
     /// Quando o pedido de aprovação foi enviado (segundos Unix).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_requested_at: Option<i64>,
+    /// Capa do reel: caminho completo de um JPEG 1080x1920 nesta máquina. Ausente, o Instagram
+    /// usa o `thumb_offset` ou o primeiro quadro do vídeo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
+    /// Por que o reel saiu sem a capa pedida (o link público da capa não abriu).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_error: Option<String>,
 }
 
 /// Decisão sobre publicar um post.
@@ -169,6 +179,8 @@ pub enum ContainerRequest {
     Reel {
         source: Source,
         caption: Option<String>,
+        /// Link público da capa (`cover_url`); ausente, o Instagram escolhe o quadro.
+        cover_url: Option<String>,
     },
     /// Story com foto (sempre por URL) ou vídeo.
     Story { source: Source, video: bool },
@@ -242,6 +254,72 @@ pub fn validate(kind: PostKind, media: &[MediaItem], caption: &str) -> Result<()
         ));
     }
     Ok(())
+}
+
+/// Confere a capa: só reel tem, e ela é o caminho completo de um arquivo `.jpg`/`.jpeg` nesta
+/// máquina. O conteúdo (JPEG 1080x1920) é conferido por quem lê o disco, com [`jpeg_size`].
+pub fn validate_cover(kind: PostKind, cover: Option<&str>) -> Result<(), String> {
+    let Some(cover) = cover else {
+        return Ok(());
+    };
+    if kind != PostKind::Reel {
+        return Err("só reel tem capa (cover)".into());
+    }
+    let path = Path::new(cover);
+    if cover.starts_with("https://") || cover.starts_with("http://") || !path.is_absolute() {
+        return Err(format!(
+            "a capa precisa ser o caminho completo de um JPEG nesta máquina (recebi {})",
+            short(cover)
+        ));
+    }
+    let jpeg = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+    if !jpeg {
+        return Err(format!(
+            "a capa precisa ser um arquivo .jpg ou .jpeg (recebi {})",
+            short(cover)
+        ));
+    }
+    Ok(())
+}
+
+/// Largura e altura de um JPEG, lidas do cabeçalho do quadro (SOF). `None` se não for JPEG ou o
+/// cabeçalho não aparecer.
+pub fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.get(..2)? != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut i = 2;
+    loop {
+        if *bytes.get(i)? != 0xFF {
+            return None;
+        }
+        // Bytes 0xFF extras antes do marcador são preenchimento.
+        while *bytes.get(i)? == 0xFF {
+            i += 1;
+        }
+        let marker = *bytes.get(i)?;
+        i += 1;
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            return None;
+        }
+        let len = usize::from(u16::from_be_bytes([*bytes.get(i)?, *bytes.get(i + 1)?]));
+        let sof = (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+        if sof {
+            let height = u16::from_be_bytes([*bytes.get(i + 3)?, *bytes.get(i + 4)?]);
+            let width = u16::from_be_bytes([*bytes.get(i + 5)?, *bytes.get(i + 6)?]);
+            return Some((u32::from(width), u32::from(height)));
+        }
+        if len < 2 {
+            return None;
+        }
+        i += len;
+    }
 }
 
 /// `#tag` ou `@perfil`: o símbolo seguido de letra, número ou `_`.
@@ -367,6 +445,19 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
     (year, month, day)
+}
+
+/// JPEG mínimo (um segmento APP0 e o cabeçalho do quadro) com a largura e a altura pedidas, para
+/// os testes.
+#[cfg(test)]
+pub(crate) fn test_jpeg(width: u16, height: u16) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, b'J', b'F'];
+    bytes.extend([0xFF, 0xFF, 0xC0, 0x00, 0x11, 0x08]);
+    bytes.extend(height.to_be_bytes());
+    bytes.extend(width.to_be_bytes());
+    bytes.extend([0x03, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+    bytes.extend([0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xD9]);
+    bytes
 }
 
 #[cfg(test)]
@@ -518,13 +609,57 @@ mod tests {
             },
             approval: Approval::default(),
             approval_requested_at: None,
+            cover: None,
+            cover_error: None,
         };
         let json = serde_json::to_value(&post).unwrap();
         assert_eq!(json["status"], "published");
         assert_eq!(json["mediaId"], "M");
         assert_eq!(json["scheduledAt"], 10);
         assert!(json.get("permalink").is_none());
+        assert!(json.get("cover").is_none() && json.get("coverError").is_none());
         let back: Post = serde_json::from_value(json).unwrap();
         assert_eq!(back, post);
+
+        let reel = Post {
+            kind: PostKind::Reel,
+            cover: Some("/capas/capa.jpg".into()),
+            cover_error: Some("túnel fora".into()),
+            ..post
+        };
+        let json = serde_json::to_value(&reel).unwrap();
+        assert_eq!(json["cover"], "/capas/capa.jpg");
+        assert_eq!(json["coverError"], "túnel fora");
+        assert_eq!(serde_json::from_value::<Post>(json).unwrap(), reel);
+    }
+
+    #[test]
+    fn only_reels_take_a_full_path_jpeg_cover() {
+        let jpg = std::env::temp_dir().join("capa.JPG");
+        let jpg = jpg.to_string_lossy();
+        assert!(validate_cover(PostKind::Reel, None).is_ok());
+        assert!(validate_cover(PostKind::Image, None).is_ok());
+        assert!(validate_cover(PostKind::Reel, Some(&jpg)).is_ok());
+        assert_eq!(
+            validate_cover(PostKind::Story, Some(&jpg)).unwrap_err(),
+            "só reel tem capa (cover)"
+        );
+        let relative = validate_cover(PostKind::Reel, Some("capa.jpg")).unwrap_err();
+        assert!(relative.contains("caminho completo"), "{relative}");
+        let url = validate_cover(PostKind::Reel, Some("https://x/capa.jpg")).unwrap_err();
+        assert!(url.contains("caminho completo"), "{url}");
+        let png = std::env::temp_dir().join("capa.png");
+        let png = validate_cover(PostKind::Reel, Some(&png.to_string_lossy())).unwrap_err();
+        assert!(png.contains(".jpg"), "{png}");
+    }
+
+    #[test]
+    fn reads_jpeg_size_from_the_frame_header() {
+        assert_eq!(jpeg_size(&test_jpeg(1080, 1920)), Some((1080, 1920)));
+        assert_eq!(jpeg_size(&test_jpeg(1920, 1080)), Some((1920, 1080)));
+        assert_eq!(jpeg_size(b"\x89PNG\r\n\x1a\n"), None);
+        assert_eq!(jpeg_size(&[0xFF, 0xD8, 0xFF, 0xDA, 0, 2]), None);
+        assert_eq!(jpeg_size(&test_jpeg(1080, 1920)[..10]), None);
+        assert_eq!(jpeg_size(&[]), None);
     }
 }
