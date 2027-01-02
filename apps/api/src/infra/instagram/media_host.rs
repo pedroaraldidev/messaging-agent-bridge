@@ -32,6 +32,8 @@ use crate::application::ports::{MediaShare, PublicMediaPort};
 const TUNNEL_START: Duration = Duration::from_secs(30);
 /// Testes do link antes de desistir de um túnel, e a pausa entre eles (o DNS demora um pouco).
 const VERIFY_ATTEMPTS: u32 = 6;
+/// Cada conferência baixa o arquivo inteiro pelo túnel; vídeos levam mais que fotos.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
 const VERIFY_PAUSE: Duration = Duration::from_secs(5);
 
 /// Um serviço de túnel.
@@ -120,7 +122,7 @@ impl TunnelMediaHost {
             let _ = axum::serve(listener, app).await;
         });
         let verify_agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(20)))
+            .timeout_global(Some(VERIFY_TIMEOUT))
             .http_status_as_error(false)
             .build()
             .into();
@@ -282,7 +284,7 @@ impl PublicMediaPort for TunnelMediaHost {
                         tracing::info!(
                             tunnel = tunnel.name(),
                             files = urls.len(),
-                            "foto local disponível por link público temporário"
+                            "arquivo local disponível por link público temporário"
                         );
                         return Ok(MediaShare::new(
                             urls,
@@ -300,7 +302,7 @@ impl PublicMediaPort for TunnelMediaHost {
             tried.join("; ")
         };
         Err(AppError::Instagram(format!(
-            "não foi possível criar um link público para a foto local ({detail}). Tente de novo ou use uma URL https://"
+            "não foi possível criar um link público para o arquivo local ({detail}). Tente de novo ou use uma URL https://"
         )))
     }
 }
