@@ -17,7 +17,7 @@ use crate::application::ports::{
 };
 use crate::domain::instagram::{
     Approval, ContainerRequest, ContainerState, InstagramAccount, MediaItem, Post, PostKind,
-    PostStatus, Source, validate,
+    PostStatus, Source, validate, validate_cover,
 };
 
 /// De quanto em quanto tempo o agendador olha a fila, se nada o acordar antes.
@@ -68,6 +68,8 @@ pub struct NewPost {
     pub caption: String,
     /// Ausente: publicar agora.
     pub scheduled_at: Option<i64>,
+    /// Capa do reel: caminho completo de um JPEG 1080x1920 nesta máquina.
+    pub cover: Option<String>,
 }
 
 /// Mudanças num post ainda agendado. Campo ausente fica como está.
@@ -76,6 +78,8 @@ pub struct PostChanges {
     pub caption: Option<String>,
     pub scheduled_at: Option<i64>,
     pub media: Option<Vec<MediaItem>>,
+    /// Nova capa do reel; texto vazio tira a capa.
+    pub cover: Option<String>,
 }
 
 pub struct InstagramPostsUseCase<P: InstagramPort, R: PostRepository> {
@@ -179,6 +183,8 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
         }
         let caption = new.caption.trim().to_string();
         validate(new.kind, &new.media, &caption).map_err(PostError::Invalid)?;
+        let cover = clean_cover(new.cover);
+        validate_cover(new.kind, cover.as_deref()).map_err(PostError::Invalid)?;
         let scheduled_at = when(new.scheduled_at, now)?;
         let post = Post {
             id: self.next_id(now),
@@ -190,6 +196,8 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
             status: PostStatus::Scheduled,
             approval: Approval::default(),
             approval_requested_at: None,
+            cover,
+            cover_error: None,
         };
         let mut posts = self.lock();
         posts.push(post.clone());
@@ -223,12 +231,18 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
             .unwrap_or_else(|| post.caption.clone());
         let media = changes.media.unwrap_or_else(|| post.media.clone());
         validate(post.kind, &media, &caption).map_err(PostError::Invalid)?;
+        let cover = match changes.cover {
+            Some(cover) => clean_cover(Some(cover)),
+            None => post.cover.clone(),
+        };
+        validate_cover(post.kind, cover.as_deref()).map_err(PostError::Invalid)?;
         let scheduled_at = match changes.scheduled_at {
             Some(at) => when(Some(at), now)?,
             None => post.scheduled_at,
         };
         post.caption = caption;
         post.media = media;
+        post.cover = cover;
         post.scheduled_at = scheduled_at;
         // Mudou depois de aprovado: precisa de nova permissão.
         post.approval = Approval::Pending;
@@ -477,7 +491,11 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
     async fn publish(&self, post: &Post) -> Result<(String, Option<String>), String> {
         let caption = (!post.caption.is_empty()).then(|| post.caption.clone());
         // Arquivos locais vão por URL pública; o acesso fica aberto até o fim desta publicação.
-        let share = self.share_local_media(post).await?;
+        let (share, cover_error) = self.share_local_media(post).await?;
+        if let Some(reason) = &cover_error {
+            tracing::warn!(id = %post.id, "reel vai sem capa: {reason}");
+        }
+        self.set_cover_error(&post.id, cover_error);
         let first = &post.media[0];
         let request = match post.kind {
             PostKind::Image => ContainerRequest::Image {
@@ -488,6 +506,9 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
             PostKind::Reel => ContainerRequest::Reel {
                 source: video_source(first, share.as_ref()),
                 caption,
+                cover_url: cover_path(post)
+                    .and_then(|path| share.as_ref()?.url_for(&path))
+                    .map(str::to_string),
             },
             PostKind::Story => ContainerRequest::Story {
                 source: if first.video {
@@ -535,7 +556,13 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
     /// são URLs. Foto local só sai por URL pública: sem ela, é erro. Vídeo local prefere a URL
     /// (`video_url`), porque o envio direto à Meta (`rupload`) recusa vídeos com
     /// `ProcessingFailedError` sem guardar nenhum byte; sem link, o vídeo vai pelo envio direto.
-    async fn share_local_media(&self, post: &Post) -> Result<Option<MediaShare>, String> {
+    ///
+    /// A capa do reel vai no mesmo túnel, com a mesma conferência do link. Sem link para ela, o
+    /// reel sai sem capa: o segundo valor diz por quê, e o vídeo tenta o túnel de novo sozinho.
+    async fn share_local_media(
+        &self,
+        post: &Post,
+    ) -> Result<(Option<MediaShare>, Option<String>), String> {
         let local = |video: bool| -> Vec<PathBuf> {
             post.media
                 .iter()
@@ -545,26 +572,58 @@ impl<P: InstagramPort, R: PostRepository> InstagramPostsUseCase<P, R> {
         };
         let photos = local(false);
         let videos = local(true);
-        if photos.is_empty() && videos.is_empty() {
-            return Ok(None);
+        let cover = cover_path(post);
+        let media: Vec<PathBuf> = photos.iter().chain(&videos).cloned().collect();
+        if media.is_empty() && cover.is_none() {
+            return Ok((None, None));
         }
         let Some(host) = self.media_host.as_ref() else {
-            if photos.is_empty() {
-                return Ok(None);
+            if !photos.is_empty() {
+                return Err(
+                    "foto local precisa de URL pública, e a entrega de arquivos locais está desligada"
+                        .into(),
+                );
             }
-            return Err(
-                "foto local precisa de URL pública, e a entrega de arquivos locais está desligada"
-                    .into(),
-            );
+            let cover_error = cover.map(|_| {
+                "a capa precisa de link público, e a entrega de arquivos locais está desligada"
+                    .to_string()
+            });
+            return Ok((None, cover_error));
         };
-        let files: Vec<PathBuf> = photos.iter().chain(&videos).cloned().collect();
-        match host.share(&files).await {
-            Ok(share) => Ok(Some(share)),
+        let mut cover_error = None;
+        if let Some(cover) = cover {
+            let mut files = media.clone();
+            files.push(cover);
+            match host.share(&files).await {
+                Ok(share) => return Ok((Some(share), None)),
+                Err(e) => cover_error = Some(format!("sem link público para a capa: {e}")),
+            }
+            if media.is_empty() {
+                return Ok((None, cover_error));
+            }
+        }
+        match host.share(&media).await {
+            Ok(share) => Ok((Some(share), cover_error)),
             Err(e) if photos.is_empty() => {
                 tracing::warn!("sem link público para o vídeo; vai pelo envio direto à Meta: {e}");
-                Ok(None)
+                Ok((None, cover_error))
             }
             Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Anota no post por que a capa não foi (ou limpa, numa nova tentativa que deu certo).
+    fn set_cover_error(&self, id: &str, cover_error: Option<String>) {
+        let mut posts = self.lock();
+        let Some(post) = posts.iter_mut().find(|p| p.id == id) else {
+            return;
+        };
+        if post.cover_error == cover_error {
+            return;
+        }
+        post.cover_error = cover_error;
+        if let Err(e) = self.persist(&mut posts) {
+            tracing::warn!("{e}");
         }
     }
 
@@ -672,6 +731,21 @@ fn video_source(item: &MediaItem, share: Option<&MediaShare>) -> Source {
         },
         None => Source::Url(item.url.clone()),
     }
+}
+
+/// Arquivo da capa, quando o post é reel e tem capa.
+fn cover_path(post: &Post) -> Option<PathBuf> {
+    (post.kind == PostKind::Reel)
+        .then_some(post.cover.as_deref())
+        .flatten()
+        .map(PathBuf::from)
+}
+
+/// Capa sem espaços nas pontas; texto vazio é sem capa.
+fn clean_cover(cover: Option<String>) -> Option<String> {
+    cover
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
 }
 
 fn is_finished(status: &PostStatus) -> bool {
@@ -782,6 +856,7 @@ mod tests {
             media: photo(),
             caption: " oi ".into(),
             scheduled_at,
+            cover: None,
         }
     }
 
@@ -842,6 +917,7 @@ mod tests {
                     media,
                     caption: "álbum".into(),
                     scheduled_at: None,
+                    cover: None,
                 },
                 50,
             )
@@ -868,6 +944,7 @@ mod tests {
                     media: video.clone(),
                     caption: String::new(),
                     scheduled_at: None,
+                    cover: None,
                 },
                 10,
             )
@@ -879,6 +956,7 @@ mod tests {
                     media: video,
                     caption: String::new(),
                     scheduled_at: Some(11),
+                    cover: None,
                 },
                 10,
             )
@@ -954,6 +1032,7 @@ mod tests {
                     caption: Some("nova".into()),
                     scheduled_at: Some(600),
                     media: None,
+                    cover: None,
                 },
                 100,
             )
@@ -1081,6 +1160,8 @@ mod tests {
             status: PostStatus::Publishing,
             approval: Approval::default(),
             approval_requested_at: None,
+            cover: None,
+            cover_error: None,
         };
         repo.saved.lock().unwrap().push(stuck);
         let posts = InstagramPostsUseCase::new(
@@ -1122,6 +1203,8 @@ mod tests {
             status: PostStatus::Publishing,
             approval: Approval::default(),
             approval_requested_at: None,
+            cover: None,
+            cover_error: None,
         });
         let posts = InstagramPostsUseCase::new(api, Arc::clone(&repo), Duration::ZERO);
         let error = posts.create(new_post(None), 1).unwrap_err();
@@ -1136,6 +1219,8 @@ mod tests {
     struct FakeHost {
         open: Arc<std::sync::atomic::AtomicUsize>,
         fail: bool,
+        /// Recusa qualquer pedido que traga este arquivo (o link dele não abriu).
+        refuse: Option<&'static str>,
     }
 
     struct Closer(Arc<std::sync::atomic::AtomicUsize>);
@@ -1151,6 +1236,13 @@ mod tests {
         async fn share(&self, files: &[PathBuf]) -> Result<MediaShare, AppError> {
             if self.fail {
                 return Err(AppError::Instagram("nenhum túnel abriu".into()));
+            }
+            if let Some(refused) = self.refuse
+                && files.iter().any(|f| f.ends_with(refused))
+            {
+                return Err(AppError::Instagram(format!(
+                    "o link de {refused} não abriu"
+                )));
             }
             self.open.fetch_add(1, Ordering::SeqCst);
             let urls = files
@@ -1189,6 +1281,7 @@ mod tests {
         .with_media_host(Arc::new(FakeHost {
             open: Arc::clone(&open),
             fail: false,
+            refuse: None,
         }));
         posts
             .create(
@@ -1197,6 +1290,7 @@ mod tests {
                     media: vec![local("arte.jpg", false), local("clipe.mp4", true)],
                     caption: "oi".into(),
                     scheduled_at: None,
+                    cover: None,
                 },
                 1,
             )
@@ -1208,6 +1302,7 @@ mod tests {
                     media: vec![local("story.jpg", false)],
                     caption: String::new(),
                     scheduled_at: None,
+                    cover: None,
                 },
                 1,
             )
@@ -1239,6 +1334,7 @@ mod tests {
             media: vec![local("reel.mp4", true)],
             caption: String::new(),
             scheduled_at: None,
+            cover: None,
         };
         for (fail, expected) in [(false, "Url(\"https://tunel/reel.mp4\")"), (true, "File(")] {
             let api = Arc::new(FakeApi::default());
@@ -1250,6 +1346,7 @@ mod tests {
             .with_media_host(Arc::new(FakeHost {
                 open: Arc::default(),
                 fail,
+                refuse: None,
             }));
             let post = posts.create(reel.clone(), 1).unwrap();
             assert_eq!(posts.run_due(1).await, 1);
@@ -1260,7 +1357,148 @@ mod tests {
             let calls = api.calls.lock().unwrap();
             assert!(calls[0].starts_with("Reel"), "{calls:?}");
             assert!(calls[0].contains(expected), "{calls:?}");
+            assert!(calls[0].contains("cover_url: None"), "{calls:?}");
         }
+    }
+
+    fn reel_with_cover() -> NewPost {
+        NewPost {
+            kind: PostKind::Reel,
+            media: vec![local("reel.mp4", true)],
+            caption: "oi".into(),
+            scheduled_at: None,
+            cover: Some(local("capa.jpg", false).url),
+        }
+    }
+
+    fn with_host(
+        fail: bool,
+        refuse: Option<&'static str>,
+    ) -> (
+        Arc<FakeApi>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        InstagramPostsUseCase<FakeApi, Arc<MemoryRepo>>,
+    ) {
+        let api = Arc::new(FakeApi::default());
+        let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let posts = InstagramPostsUseCase::new(
+            Arc::clone(&api),
+            Arc::new(MemoryRepo::default()),
+            Duration::ZERO,
+        )
+        .with_media_host(Arc::new(FakeHost {
+            open: Arc::clone(&open),
+            fail,
+            refuse,
+        }));
+        (api, open, posts)
+    }
+
+    #[tokio::test]
+    async fn reel_cover_goes_by_the_same_link_as_the_video() {
+        let (api, open, posts) = with_host(false, None);
+        let post = posts.create(reel_with_cover(), 1).unwrap();
+        assert_eq!(post.cover.as_deref(), Some(&*local("capa.jpg", false).url));
+        assert_eq!(posts.run_due(1).await, 1);
+        let done = posts.get(&post.id).unwrap();
+        assert!(matches!(done.status, PostStatus::Published { .. }));
+        assert_eq!(done.cover_error, None);
+        let calls = api.calls.lock().unwrap();
+        assert!(
+            calls[0].contains("source: Url(\"https://tunel/reel.mp4\")"),
+            "{calls:?}"
+        );
+        assert!(
+            calls[0].contains("cover_url: Some(\"https://tunel/capa.jpg\")"),
+            "{calls:?}"
+        );
+        assert_eq!(open.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn reel_goes_without_cover_when_its_link_fails() {
+        // Só a capa não abriu: o vídeo vai pelo túnel sozinho, sem capa.
+        let (api, _open, posts) = with_host(false, Some("capa.jpg"));
+        let post = posts.create(reel_with_cover(), 1).unwrap();
+        posts.run_due(1).await;
+        let done = posts.get(&post.id).unwrap();
+        assert!(matches!(done.status, PostStatus::Published { .. }));
+        let reason = done.cover_error.unwrap();
+        assert!(reason.contains("capa.jpg não abriu"), "{reason}");
+        let calls = api.calls.lock().unwrap().clone();
+        assert!(
+            calls[0].contains("Url(\"https://tunel/reel.mp4\")")
+                && calls[0].contains("cover_url: None"),
+            "{calls:?}"
+        );
+
+        // Nenhum túnel: o vídeo vai direto à Meta, também sem capa, e o post sai.
+        let (api, _open, posts) = with_host(true, None);
+        let post = posts.create(reel_with_cover(), 1).unwrap();
+        posts.run_due(1).await;
+        let done = posts.get(&post.id).unwrap();
+        assert!(matches!(done.status, PostStatus::Published { .. }));
+        assert!(done.cover_error.unwrap().contains("nenhum túnel abriu"));
+        let calls = api.calls.lock().unwrap().clone();
+        assert!(
+            calls[0].contains("File(") && calls[0].contains("cover_url: None"),
+            "{calls:?}"
+        );
+
+        // Entrega de arquivos locais desligada: o mesmo, com o motivo.
+        let (api, _repo, posts) = setup(FakeApi::default());
+        let post = posts.create(reel_with_cover(), 1).unwrap();
+        posts.run_due(1).await;
+        let done = posts.get(&post.id).unwrap();
+        assert!(matches!(done.status, PostStatus::Published { .. }));
+        assert!(done.cover_error.unwrap().contains("desligada"));
+        assert!(api.calls.lock().unwrap()[0].contains("cover_url: None"));
+    }
+
+    #[tokio::test]
+    async fn cover_is_only_for_reels_and_can_be_changed_or_removed() {
+        let (_api, _repo, posts) = setup(FakeApi::default());
+        let mut story = reel_with_cover();
+        story.kind = PostKind::Story;
+        story.caption = String::new();
+        assert!(matches!(
+            posts.create(story, 1),
+            Err(PostError::Invalid(e)) if e.contains("só reel")
+        ));
+        let mut relative = reel_with_cover();
+        relative.cover = Some("capa.jpg".into());
+        assert!(matches!(
+            posts.create(relative, 1),
+            Err(PostError::Invalid(_))
+        ));
+        // Capa em branco é sem capa.
+        let mut blank = reel_with_cover();
+        blank.cover = Some("  ".into());
+        blank.scheduled_at = Some(100);
+        let post = posts.create(blank, 1).unwrap();
+        assert_eq!(post.cover, None);
+
+        let other = local("outra.jpeg", false).url;
+        let changes = PostChanges {
+            cover: Some(other.clone()),
+            ..PostChanges::default()
+        };
+        let post = posts.update(&post.id, changes, 1).unwrap();
+        assert_eq!(post.cover.as_deref(), Some(other.as_str()));
+        // Mudar só a legenda mantém a capa.
+        let changes = PostChanges {
+            caption: Some("nova".into()),
+            ..PostChanges::default()
+        };
+        assert_eq!(
+            posts.update(&post.id, changes, 1).unwrap().cover,
+            Some(other)
+        );
+        let changes = PostChanges {
+            cover: Some(String::new()),
+            ..PostChanges::default()
+        };
+        assert_eq!(posts.update(&post.id, changes, 1).unwrap().cover, None);
     }
 
     #[tokio::test]
@@ -1273,6 +1511,7 @@ mod tests {
                     media: vec![local("arte.jpg", false)],
                     caption: String::new(),
                     scheduled_at: None,
+                    cover: None,
                 },
                 1,
             )
@@ -1291,6 +1530,7 @@ mod tests {
         .with_media_host(Arc::new(FakeHost {
             open: Arc::default(),
             fail: true,
+            refuse: None,
         }));
         let post = posts
             .create(
@@ -1299,6 +1539,7 @@ mod tests {
                     media: vec![local("arte.jpg", false)],
                     caption: String::new(),
                     scheduled_at: None,
+                    cover: None,
                 },
                 1,
             )

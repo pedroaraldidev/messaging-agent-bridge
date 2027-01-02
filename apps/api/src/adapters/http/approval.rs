@@ -48,6 +48,8 @@ const PICK: &str = "conta:";
 /// Fuso das mensagens (horário de Brasília).
 const LOCAL_OFFSET_SECS: i64 = -3 * 3600;
 pub const DEFAULT_LEAD_SECS: i64 = 5 * 60;
+/// Legenda da capa do reel na prévia.
+const COVER_CAPTION: &str = "Capa do reel";
 /// Quanto tempo uma mídia espera a escolha da conta.
 const PICK_TTL_SECS: i64 = 30 * 60;
 
@@ -226,6 +228,22 @@ impl WhatsAppApproval {
                 }
             }
         }
+        if let Some(cover) = post
+            .cover
+            .as_deref()
+            .filter(|_| post.kind == PostKind::Reel)
+        {
+            // A capa é só um extra da prévia: se não abrir, a pergunta vai mesmo assim.
+            let path = Path::new(cover);
+            let caption = Some(COVER_CAPTION.to_string());
+            match load_image(path, caption).await {
+                Ok(image) => {
+                    let id = self.session.send_image(chat, image).await?;
+                    self.note(chat, &id, Some(COVER_CAPTION), Some(("image", path)));
+                }
+                Err(e) => tracing::warn!(id = %post.id, "capa fora da prévia: {e}"),
+            }
+        }
         Ok(())
     }
 
@@ -244,9 +262,14 @@ impl WhatsAppApproval {
             None => "📣 *Posso publicar?*".to_string(),
         };
         let text = format!(
-            "{title}\n\n{} agendado para *{}*.\n\nLegenda:\n{}",
+            "{title}\n\n{} agendado para *{}*{}.\n\nLegenda:\n{}",
             kind_label(post.kind),
             local_time(post.scheduled_at),
+            if post.kind == PostKind::Reel && post.cover.is_some() {
+                ", com a capa acima"
+            } else {
+                ""
+            },
             caption
         );
         let buttons = [
@@ -733,6 +756,7 @@ impl Desk {
             }],
             caption: command.caption,
             scheduled_at: command.at.map(|(h, m)| next_local(h, m, now)),
+            cover: None,
         };
         let posts = &account.posts;
         let post = match posts.create(new, now) {
@@ -1227,6 +1251,8 @@ mod tests {
             status: PostStatus::Scheduled,
             approval: Default::default(),
             approval_requested_at: None,
+            cover: None,
+            cover_error: None,
         };
         let q = WhatsAppApproval::question(&post, "loja", Some("Loja"));
         assert!(
@@ -1240,6 +1266,13 @@ mod tests {
             q.text
         );
         assert!(q.text.ends_with('…'));
+        assert!(!q.text.contains("capa"), "{}", q.text);
+        let with_cover = Post {
+            cover: Some("/capas/capa.jpg".into()),
+            ..post.clone()
+        };
+        let text = WhatsAppApproval::question(&with_cover, "loja", None).text;
+        assert!(text.contains("*05/01 18:00*, com a capa acima."), "{text}");
         let ids: Vec<&str> = q.buttons.iter().map(|b| b.0.as_str()).collect();
         assert_eq!(
             ids,
