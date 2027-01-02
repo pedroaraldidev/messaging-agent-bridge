@@ -110,7 +110,7 @@ Cada mídia pode ser:
 
 - **Uma URL pública `https://`.** O Instagram baixa dela na hora de publicar, então ela tem que continuar no ar até lá.
 - **O caminho completo de um arquivo nesta máquina** (ex.: `C:\\artes\\post.jpg`), sem configurar nada. O bridge confere na hora de agendar se o arquivo existe e se a foto é JPEG (400 se não), e precisa que o arquivo continue lá até publicar:
-  - **Vídeo** vai direto para os servidores da Meta (upload "resumable"), sem URL pública.
+  - **Vídeo** vai pelo mesmo link público temporário das fotos (`video_url`), porque o envio direto aos servidores da Meta (upload "resumable") passou a recusar reels com `ProcessingFailedError`. Se nenhum túnel abrir (ou com `INSTAGRAM_MEDIA_TUNNELS=off`), o vídeo vai pelo envio direto, como antes.
   - **Foto** precisa de URL, então o bridge a serve num link aleatório de um servidor interno (só em `127.0.0.1`, que só responde aos arquivos daquela publicação) e abre um túnel público até ele, sem cadastro: primeiro o `cloudflared`, se estiver instalado; depois o pinggy, pelo `ssh` que já vem no sistema. Antes de mandar o link ao Instagram, o bridge confere que ele abre e entrega o arquivo inteiro; se nenhum túnel funcionar, o post vira `failed` com o motivo. O túnel fecha assim que a publicação termina. O link do pinggy gratuito leva o IP público da máquina no nome; só o Instagram o vê.
   - `CONNECTION_ID` (padrão `principal`) e `CONNECTION_NAME`: qual número este processo atende. Letras minúsculas, dígitos e `-`
 - `WHATSAPP_CONNECTIONS`: (só no principal) os outros números, para repassar os pedidos com `connection`: `[{"id":"loja","name":"Loja","bind":"127.0.0.1:8081"}]`. O plugin do Orca preenche sozinho
